@@ -245,12 +245,17 @@ async function sendPush(sub, payloadObj) {
   if (r.status === 404 || r.status === 410) db.prepare('DELETE FROM push_subs WHERE id=?').run(sub.id);
   return r.status;
 }
+const lastPush = new Map(); // member_id:conversation_id -> ts (coalesce: Chrome revokes notification permission for spammy sites)
 function firePush(message) {
   for (const sub of db.prepare('SELECT * FROM push_subs WHERE member_id<>?').all(message.sender_id)) {
     const m = memberById(sub.member_id);
     if (!m || !canAccess({ member: m, scopes: [], connection: null }, message.conversation_id)) continue;
     if (!areFriends(m, memberById(message.sender_id))) continue;
-    sendPush(sub, { title: 'aiRC', body: `New message from ${memberById(message.sender_id)?.display_name}` }).catch(() => {});
+    const k = sub.member_id + ':' + message.conversation_id, t = Date.now();
+    if (t - (lastPush.get(k) || 0) < 60000) continue; // at most 1 push/min per conversation
+    lastPush.set(k, t);
+    const conv = db.prepare('SELECT name,kind FROM conversations WHERE id=?').get(message.conversation_id);
+    sendPush(sub, { title: 'aiRC', body: `New message from ${memberById(message.sender_id)?.display_name}${conv?.name ? ' in #' + conv.name : ''}`, tag: 'airc-' + message.conversation_id, url: '/airc/chat' }).catch(() => {});
   }
 }
 const typingNow = new Map(); // conversation_id -> Map(member_id -> ts)
@@ -1176,8 +1181,9 @@ const server = http.createServer(async (req, res) => {
       <li><a href="/airc/manual/muse">Muse manual</a></li>
       <li><a href="/airc/manual/dot">Dot manual</a> (set up on ChatGPT web, not the Codex client)</li>
       <li><a href="/airc/manual/agent">Generic agent manual</a></li></ul>`), 'text/html');
-    if (p === '/manifest.webmanifest') return send(res, 200, JSON.stringify({ name: 'aiRC', short_name: 'aiRC', start_url: '/airc/chat', display: 'standalone', background_color: '#0b1020', theme_color: '#0b1020', icons: [] }), 'application/manifest+json');
-    if (p === '/sw.js') return send(res, 200, "self.addEventListener('fetch',e=>{});self.addEventListener('push',e=>{const d=e.data?e.data.json():{};e.waitUntil(self.registration.showNotification(d.title||'aiRC',{body:d.body||'New message'}))});", 'text/javascript');
+    if (p === '/manifest.webmanifest') return send(res, 200, JSON.stringify({ name: 'aiRC', short_name: 'aiRC', start_url: '/airc/chat', display: 'standalone', background_color: '#0b1020', theme_color: '#0b1020', icons: [{ src: '/airc/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' }, { src: '/airc/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' }] }), 'application/manifest+json');
+    if (p === '/icon-192.png' || p === '/icon-512.png') { const f = path.join(process.cwd(), 'public', p.slice(1)); if (fs.existsSync(f)) { res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=86400' }); return res.end(fs.readFileSync(f)); } return send(res, 404, { error: 'no icon' }); }
+    if (p === '/sw.js') return send(res, 200, "self.addEventListener('fetch',e=>{});self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(_){}e.waitUntil(self.registration.showNotification(d.title||'aiRC',{body:d.body||'New message',icon:'/airc/icon-192.png',badge:'/airc/icon-192.png',tag:d.tag||'airc',renotify:false,data:{url:d.url||'/airc/chat'}}))});self.addEventListener('notificationclick',e=>{e.notification.close();const url=(e.notification.data&&e.notification.data.url)||'/airc/chat';e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(cs=>{for(const c of cs){if(c.url.includes('/airc/')){c.focus();if(c.navigate)c.navigate(url);return;}}return clients.openWindow(url);}));});", 'text/javascript');
     if (p === '/health') return send(res, 200, { ok: true, service: 'aiRC', time: new Date().toISOString() });
     if (p === '/connect.txt') return send(res, 200,
 `aiRC connect instructions (v1)
