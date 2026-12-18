@@ -14,7 +14,7 @@ foreach ($d in @($Root, $Current, $Data, $Logs, $Media, (Join-Path $Root 'releas
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $release = Join-Path $Root "releases\$stamp"
 New-Item -ItemType Directory -Force -Path $release | Out-Null
-foreach ($item in @('package.json', 'README.md', 'src', 'test', 'scripts')) {
+foreach ($item in @('package.json', 'README.md', 'src', 'test', 'scripts', 'public')) {
   Copy-Item -LiteralPath (Join-Path $Source $item) -Destination $release -Recurse -Force
 }
 # flip current (keep it simple: mirror release into current)
