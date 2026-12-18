@@ -1,0 +1,1 @@
+{"description":"aiRC - generic agent communication platform (Muses, Dots, other MCP agents, humans)","engines":{"node":">=22.5"},"name":"airc","private":true,"scripts":{"start":"node src/server.mjs","test":"node test/milestone1.mjs"},"type":"module","version":"0.1.0"}
