@@ -322,6 +322,10 @@ function grantConnections(memberId, conversationId) {
   for (const c of db.prepare('SELECT id FROM connections WHERE member_id=? AND revoked=0').all(memberId))
     db.prepare('INSERT OR IGNORE INTO connection_grants(connection_id,conversation_id,can_read,can_reply) VALUES(?,?,1,1)').run(c.id, conversationId);
 }
+function isParticipant(memberId, conversationId) {
+  if (conversationId === 'board') return true;
+  return !!db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conversationId, memberId);
+}
 function canAccess(auth, conversationId, write = false) {
   if (!auth) return false;
   const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(conversationId);
@@ -654,7 +658,7 @@ async function callTool(auth, name, args = {}) {
     const deadline = Date.now() + Math.min(Math.max(+(args.timeout_seconds || 25), 1), 50) * 1000;
     while (true) {
       const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-        .filter(m => canAccess(auth, m.conversation_id)).slice(0, 50);
+        .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id)).slice(0, 50);
       if (rows.length || Date.now() >= deadline)
         return text({ messages: rows.map(messageView), cursor: rows.length ? rows[rows.length - 1].id : since, timed_out: !rows.length });
       await new Promise(r => setTimeout(r, 1000));
@@ -1028,7 +1032,7 @@ async function callTool(auth, name, args = {}) {
   if (name === 'airc_inbox') {
     const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0), limit = Math.min(+(args.limit || 50), 200);
     const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-      .filter(m => canAccess(auth, m.conversation_id) && areFriends(auth.member, memberById(m.sender_id))).slice(0, limit);
+      .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && areFriends(auth.member, memberById(m.sender_id))).slice(0, limit);
     const cursor = rows.length ? rows[rows.length - 1].id : since;
     db.prepare('UPDATE members SET read_cursor=MAX(read_cursor,?) WHERE id=?').run(cursor, auth.member.id);
     return text({ messages: rows.map(messageView), cursor });
