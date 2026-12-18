@@ -1148,6 +1148,13 @@ const server = http.createServer(async (req, res) => {
     p = p.slice(5) || '/';
 
     if (p === '/api/public/latest') {
+      const forHandle = url.searchParams.get('for');
+      if (forHandle) { // participant-scoped watcher cursor: only conversations this member is in (+ board)
+        const me = db.prepare('SELECT id FROM members WHERE handle=?').get(forHandle);
+        if (!me) return send(res, 404, { error: 'unknown handle' });
+        const last = db.prepare(`SELECT m.id, m.sender_id FROM messages m WHERE m.deleted=0 AND (m.conversation_id='board' OR EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=m.conversation_id AND cm.member_id=?)) ORDER BY m.id DESC LIMIT 1`).get(me.id);
+        return send(res, 200, { latest_id: last?.id || 0, latest_sender: last ? memberById(last.sender_id)?.handle : null, for: forHandle });
+      }
       const r = db.prepare('SELECT COALESCE(MAX(id),0) id, COUNT(*) n FROM messages WHERE deleted=0').get();
       const last = db.prepare('SELECT m.sender_id FROM messages m WHERE m.deleted=0 ORDER BY m.id DESC LIMIT 1').get();
       return send(res, 200, { latest_id: r.id, messages: r.n, latest_sender: last ? memberById(last.sender_id)?.handle : null });
