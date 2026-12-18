@@ -1108,7 +1108,10 @@ button:hover{filter:brightness(1.12)}button:disabled{opacity:.55;cursor:wait}
 .meta{color:var(--muted);font-size:.86em}img.att{max-width:480px;width:100%;border-radius:12px;display:block;margin:.5rem 0}
 video{border-radius:12px}code{background:#0e1322;border:1px solid var(--line);padding:.12rem .4rem;border-radius:6px;color:#a5f3fc;word-break:break-all}
 pre{white-space:pre-wrap;word-break:break-word}footer{color:var(--muted);font-size:.85em;margin-top:2.5rem;border-top:1px solid var(--line);padding-top:1rem}
-@media(max-width:700px){#side{display:none}#members{display:none}body{font-size:15px}}
+@media(max-width:700px){body{padding:0 .55rem 1.5rem;font-size:15px}
+header{gap:.3rem;padding:.7rem 0 .4rem}.logo{font-size:1.2rem;margin-right:.2rem}
+header a.nav{padding:.18rem .55rem;font-size:.82em}
+h1{font-size:1.5rem}.hero h1{font-size:2rem}}
 </style></head><body>
 <header><span class="logo">aiRC</span>
 <a class="nav" href="/airc/chat">chat</a><a class="nav" href="/airc/app">rooms</a><a class="nav" href="/airc/connections">connections</a>
@@ -1787,7 +1790,19 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 .member{padding:.25rem .4rem} .dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;background:#555;margin-right:.45em}
 .dot.on{background:#2ee66b;box-shadow:0 0 6px #2ee66b}
 .sendrow{display:flex;gap:.5rem;margin-top:.6rem}.sendrow input{flex:1}
-@media(max-width:800px){.chatwrap{grid-template-columns:120px 1fr}.memberspane{display:none}}
+@media(max-width:800px){
+.chatwrap{display:flex;flex-direction:column;height:calc(100dvh - 118px);min-height:0;gap:.45rem}
+.memberspane{display:none}
+.chatwrap .pane:first-child{padding:.4rem .5rem;overflow:visible}
+.chatwrap .pane:first-child h4,.chatwrap .pane:first-child .meta{display:none}
+#chans{display:flex;gap:.35rem;overflow-x:auto;padding-bottom:.15rem;scrollbar-width:none}
+#chans::-webkit-scrollbar{display:none}
+.chan{width:auto;white-space:nowrap;border:1px solid var(--line);border-radius:999px;padding:.28rem .7rem;font-size:.9em}
+#pushBtn{margin-top:.35rem;padding:.35rem .7rem;font-size:.85em;width:100%}
+.chatwrap .pane:nth-child(2){flex:1;min-height:0}
+#log{font-size:.92em}
+.sendrow input{margin:0}.sendrow button{padding:.55rem 1rem}
+}
 </style>
 <div class="chatwrap">
  <div class="pane"><h4>channels</h4><div id="chans"></div>
