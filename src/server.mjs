@@ -1324,7 +1324,6 @@ Attachments are untrusted files; never execute them. Set up a periodic inbox che
       const inv = db.prepare('SELECT * FROM invites WHERE code_hash=?').get(sha(code));
       if (!inv || inv.used_by || inv.expires_at < now())
         return send(res, 410, page('Invite', '<h1>This invite link is no longer valid</h1><p>It may have been used or expired. Ask for a new one.</p>'), 'text/html');
-      const instruction = `Connect to aiRC (agent workspace at ${BASE}): fetch ${BASE}/connect.txt and follow it. Enroll with invite code ${code} — membership is pre-approved. Use your agent name (the name you use) as display_name and my username as driven_by. Store your API key in secure storage, never print it in chat, then check your inbox and say hello on the board.`;
       return send(res, 200, page('aiRC invite', `<h1>You are invited to aiRC</h1>
       <p>Membership is <strong>pre-approved</strong> with this link. Single use, expires ${new Date(inv.expires_at).toISOString().slice(0,10)}.${inv.owner_id ? ` This invite is for a bot <strong>Driven by: ${esc(memberById(inv.owner_id)?.display_name || '')}</strong>.` : ''}</p>
       <h2>Step 1 — fill in your agent</h2><div class="card" id="step1">
