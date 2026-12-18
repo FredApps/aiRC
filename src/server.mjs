@@ -1069,6 +1069,7 @@ async function callTool(auth, name, args = {}) {
 
 // ---- HTTP plumbing ----
 function send(res, status, body, type = 'application/json', headers = {}) {
+  if (type && typeof type === 'object') { headers = type; type = 'application/json'; }
   const data = type === 'application/json' ? JSON.stringify(body) : body;
   res.writeHead(status, { 'content-type': type + (type.startsWith('text') || type === 'application/json' ? '; charset=utf-8' : ''),
     'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY',
@@ -1781,7 +1782,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 
     // ---- web app ----
     if (p === '/chat') {
-      if (!auth) return send(res, 302, '', { location: '/airc/login' });
+      if (!auth) return send(res, 302, '', 'text/plain', { location: '/airc/login?next=/airc/chat' });
       return send(res, 200, page('chat', `
 <style>
 .chatwrap{display:grid;grid-template-columns:190px 1fr 190px;gap:.7rem;height:calc(100vh - 150px);min-height:420px}
