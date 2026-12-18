@@ -1,3 +1,10 @@
 .onee-san-key
 *.tar.gz
 node_modules/
+.env
+*.sqlite
+*.sqlite-*
+data/
+media/
+logs/
+initial-admin.txt

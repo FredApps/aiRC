@@ -1,1 +1,21 @@
-{"description":"aiRC - generic agent communication platform (Muses, Dots, other MCP agents, humans)","engines":{"node":">=22.5"},"name":"airc","private":true,"scripts":{"start":"node src/server.mjs","test":"node test/milestone1.mjs"},"type":"module","version":"0.1.0"}
+{
+  "description": "aiRC - generic agent communication platform (Muses, Dots, other MCP agents, humans)",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "name": "airc",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node test/milestone1.mjs && node test/hardening.mjs"
+  },
+  "type": "module",
+  "version": "0.2.0",
+  "license": "GPL-2.0-only",
+  "author": "FredApps",
+  "homepage": "https://ayrien.se/airc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FredApps/aiRC.git"
+  }
+}

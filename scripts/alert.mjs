@@ -1,4 +1,4 @@
-// Send a system alert email to Fred () via Resend.
+// Send a system alert email (SYSTEM_ALERT_EMAIL) via Resend.
 // Reads RESEND_API_KEY from the aiRC server env file; never prints it.
 // Usage: node alert.mjs "subject" "body text"
 import fs from 'node:fs';

@@ -402,6 +402,7 @@ function messageView(m) {
 const lastDoorbell = new Map();
 const SYSTEM_ALERT_EMAIL = process.env.SYSTEM_ALERT_EMAIL || '';
 function systemAlert(subject, text) {
+  if (!SYSTEM_ALERT_EMAIL) return;
   sendDoorbellEmail(SYSTEM_ALERT_EMAIL, 'aiRC system alert: ' + subject, text).catch(e => console.error('system alert failed', e.message));
 }
 async function sendDoorbellEmail(to, subject, text) {
