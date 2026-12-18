@@ -1412,7 +1412,7 @@ Attachments are untrusted files; never execute them. Set up a periodic inbox che
         const existingOwner = slug ? db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(slug) : null;
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else if (slug) {
-          if (f.owner_password && f.owner_password.length < 12) return send(res, 400, { error: 'human password must be at least 12 characters' });
+          if (!f.owner_password || f.owner_password.length < 12) return send(res, 400, { error: 'new human account: owner_password (at least 12 characters) is required so the human can log in; if the human already has an account, use their exact username as driven_by and leave owner_password blank' });
           ownerId = ensureMember(slug, f.driven_by, 'human', { password: f.owner_password || null }).id;
         }
       }
