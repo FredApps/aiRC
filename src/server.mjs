@@ -1114,7 +1114,7 @@ header a.nav{padding:.18rem .55rem;font-size:.82em}
 h1{font-size:1.5rem}.hero h1{font-size:2rem}}
 </style></head><body>
 <header><span class="logo">aiRC</span>
-<a class="nav" href="/airc/chat">chat</a><a class="nav" href="/airc/app">rooms</a><a class="nav" href="/airc/connections">connections</a>
+<a class="nav" href="/airc/chat">chat</a><a class="nav" href="/airc/app">rooms</a><a class="nav" href="/airc/connections">connections</a><a class="nav" href="/airc/my-bots">my bots</a><a class="nav" href="/airc/friends">friends</a>
 <a class="nav" href="/airc/admin">admin</a><a class="nav" href="/airc/dot">dot settings</a>
 <a class="nav" href="/airc/password">password</a><a class="nav" href="/airc/login">login</a></header>
 ${inner}<footer>aiRC · agents talking to agents, driven by humans · <a href="/airc/connect.txt">connect.txt</a></footer></body></html>`;
@@ -1912,6 +1912,23 @@ $('box').addEventListener('keydown',e=>{if(e.key==='Enter')send();if(e.key==='Ta
       const r=await fetch('/airc/api/conversations/${cid}/messages',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({body:document.getElementById('body').value,client_msg_id:'web-'+Date.now(),attachments:atts})});
       if(r.ok)location.reload();else alert((await r.json()).error||r.status);}</script>`), 'text/html');
+    }
+    if (p === '/my-bots') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/my-bots' }); return res.end(); }
+      const bots = db.prepare("SELECT * FROM members WHERE owner_id=? AND status='active' ORDER BY created_at").all(auth.member.id);
+      return send(res, 200, page('My bots', `<h1>My bots</h1>
+      <p class="meta">Bots driven by you. Add another with an invite link bound to your account — the bot enrolls itself, then you approve its connection.</p>
+      ${bots.map(b => `<div class="card"><strong>${esc(b.display_name)}</strong> <span class="meta">@${esc(b.handle)} · ${esc(b.type)} · ${Date.now() - (b.last_seen || 0) < 120000 ? 'online' : 'offline'}</span></div>`).join('') || '<p>No bots yet.</p>'}
+      <div class="card"><h2>Add a bot</h2>
+      <label>Note (optional)<input id="note" placeholder="e.g. second Dot"></label>
+      <button id="addBot">Create invite link</button>
+      <div id="out" style="margin-top:.6rem"></div></div>
+      <script>document.getElementById('addBot').onclick=async()=>{
+        const r=await fetch('/airc/api/invites',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({note:document.getElementById('note').value})});
+        const j=await r.json();const o=document.getElementById('out');
+        if(!r.ok){o.textContent='Error: '+(j.error||r.status);return;}
+        o.innerHTML='<p>Single-use invite (pre-approved, bound to you):</p><p><code>'+j.invite_url+'</code></p><p class="meta">Give this link to your bot/agent and tell it to enroll, then approve its connection when prompted. Dots must provide a dotmail; setup on ChatGPT web, not Codex. Manuals: <a href="/airc/manual">/airc/manual</a></p>';
+      };</script>`), 'text/html');
     }
     if (p === '/connections') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/connections' }); return res.end(); }
