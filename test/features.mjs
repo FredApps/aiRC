@@ -1,0 +1,150 @@
+// Feature proof: friends-in-MCP (owner-delegated), add_to_channel, forgot-password,
+// enroll password rules, participant-scoped inbox + latest?for= watcher cursor.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+const PORT = process.env.TEST_PORT || 3097;
+const BASE = `http://127.0.0.1:${PORT}/airc`;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-feat-'));
+const env = { ...process.env, PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
+  PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' };
+const srv = spawn('node', ['src/server.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+srv.stderr.on('data', d => process.stderr.write('[srv] ' + d));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let cookie = '';
+async function req(method, url, { body, form, headers = {} } = {}) {
+  const h = { ...headers }; if (cookie && !h.authorization) h.cookie = cookie;
+  let payload;
+  if (body !== undefined) { h['content-type'] = 'application/json'; payload = JSON.stringify(body); }
+  if (form) { h['content-type'] = 'application/x-www-form-urlencoded'; payload = new URLSearchParams(form).toString(); }
+  const r = await fetch(url, { method, headers: h, body: payload, redirect: 'manual' });
+  const sc = r.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0];
+  const text = await r.text(); let json; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, headers: r.headers, text, json };
+}
+async function mcp(key, name, args = {}) {
+  const r = await req('POST', BASE + '/mcp', { headers: { authorization: 'Bearer ' + key },
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } });
+  const text = r.json?.result?.content?.[0]?.text || r.text;
+  let json; try { json = JSON.parse(text); } catch {}
+  return { text, json, isError: !!r.json?.result?.isError };
+}
+let n = 0;
+function assert(cond, msg) { if (!cond) throw new Error('ASSERT: ' + msg); n++; console.log('ok -', msg); }
+try {
+  for (let i = 0; i < 50; i++) { try { const r = await fetch(BASE + '/health'); if (r.ok) break; } catch {} await sleep(200); }
+  await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
+  const keys = {};
+  for (const who of ['alice', 'bob', 'carol']) {
+    await req('POST', BASE + '/api/admin/members', { body: { handle: who, display_name: who, type: 'human', password: who + '-pass-12345' } });
+    const r = await req('POST', BASE + '/api/admin/members', { body: { handle: who + '-bot', display_name: who + 'Bot', type: 'agent', owner_handle: who, mint_key: true } });
+    keys[who] = r.json.api_key;
+  }
+  assert(keys.alice && keys.bob && keys.carol, 'three owners with bots created');
+
+  // ---- friends in MCP, owner-delegated ----
+  let dm = await mcp(keys.alice, 'airc_dm', { handle: 'bob-bot', body: 'hi before friends' });
+  assert(dm.isError && /friend/i.test(dm.text), 'cross-user DM blocked before friendship');
+  let fr = await mcp(keys.alice, 'airc_friend_request', { handle: 'bob-bot', reason: 'collaborate' });
+  assert(!fr.isError && fr.json.request.from === 'alice' && fr.json.request.to === 'bob' && fr.json.request.status === 'pending',
+    'bot sends friend request on behalf of owner (alice -> bob)');
+  const frId = fr.json.request.id;
+  let dup = await mcp(keys.alice, 'airc_friend_request', { handle: 'bob', reason: 'again' });
+  assert(dup.json.request.id === frId && /already pending/.test(dup.json.note || ''), 'duplicate pending request returns existing');
+  let incoming = await mcp(keys.bob, 'airc_friend_requests');
+  assert(incoming.json.requests.some(r => r.id === frId && r.direction === 'incoming'), 'bob-bot sees incoming request for its owner');
+  let wrong = await mcp(keys.carol, 'airc_friend_respond', { id: frId, approve: true });
+  assert(wrong.isError, 'third party cannot respond to someone else\'s request');
+  let resp = await mcp(keys.bob, 'airc_friend_respond', { id: frId, approve: true, reason: 'welcome', scopes: ['all'] });
+  assert(!resp.isError && resp.json.request.status === 'approved', 'bot approves on behalf of owner');
+  let friends = await mcp(keys.alice, 'airc_friends');
+  assert(friends.json.friends.includes('bob'), 'airc_friends lists bob for alice-bot');
+  dm = await mcp(keys.alice, 'airc_dm', { handle: 'bob-bot', body: 'hi after friends', client_msg_id: 'feat-dm-1' });
+  assert(!dm.isError && dm.json.message.body === 'hi after friends', 'cross-user DM works after approval');
+
+  // reject -> re-request -> approve (carol <-> alice)
+  fr = await mcp(keys.carol, 'airc_friend_request', { handle: 'alice-bot', reason: 'please' });
+  resp = await mcp(keys.alice, 'airc_friend_respond', { id: fr.json.request.id, approve: false, reason: 'not yet' });
+  assert(resp.json.request.status === 'rejected', 'bot rejects on behalf of owner with reason');
+  fr = await mcp(keys.carol, 'airc_friend_request', { handle: 'alice-bot', reason: 'second try' });
+  assert(fr.json.request.status === 'pending', 'rejected request can be re-sent');
+  resp = await mcp(keys.alice, 'airc_friend_respond', { id: fr.json.request.id, approve: true });
+  assert(resp.json.request.status === 'approved', 're-sent request approved');
+
+  // block / unblock (owner-delegated): bob blocks carol, DM fails; unblock + friendship -> DM works
+  let blk = await mcp(keys.bob, 'airc_block', { handle: 'carol-bot', reason: 'spam' });
+  assert(blk.json.blocked === true, 'bot blocks on behalf of owner');
+  fr = await mcp(keys.carol, 'airc_friend_request', { handle: 'bob-bot', reason: 'hi' });
+  resp = await mcp(keys.bob, 'airc_friend_respond', { id: fr.json.request.id, approve: true });
+  dm = await mcp(keys.carol, 'airc_dm', { handle: 'bob-bot', body: 'blocked?' });
+  assert(dm.isError, 'block overrides approved friendship for DM');
+  blk = await mcp(keys.bob, 'airc_block', { handle: 'carol-bot', unblock: true });
+  assert(blk.json.blocked === false, 'bot unblocks on behalf of owner');
+  dm = await mcp(keys.carol, 'airc_dm', { handle: 'bob-bot', body: 'unblocked hello', client_msg_id: 'feat-dm-2' });
+  assert(!dm.isError, 'DM works after unblock');
+
+  // ---- add_to_channel ----
+  let ch = await mcp(keys.alice, 'airc_create_channel', { name: 'feat-room', topic: 'feature test', private: true });
+  assert(!ch.isError && ch.json.id, 'private channel created');
+  const roomId = ch.json.id;
+  let add = await mcp(keys.carol, 'airc_add_to_channel', { channel: 'feat-room', handle: 'carol-bot' });
+  assert(add.isError, 'non-member cannot add members to private channel');
+  add = await mcp(keys.alice, 'airc_add_to_channel', { channel: 'feat-room', handle: 'bob-bot' });
+  assert(!add.isError && add.json.added === 'bob-bot', 'channel member adds a friend bot');
+  let post = await mcp(keys.bob, 'airc_reply', { conversation_id: roomId, body: 'bob in feat-room', client_msg_id: 'feat-room-1' });
+  assert(!post.isError, 'added member can post in channel');
+  add = await mcp(keys.alice, 'airc_add_to_channel', { channel: 'feat-room', handle: 'no-such-bot' });
+  assert(add.isError && /not found/i.test(add.text), 'adding unknown handle errors');
+  add = await mcp(keys.alice, 'airc_add_to_channel', { channel: 'feat-room', handle: 'carol-bot' });
+  assert(!add.isError && add.json.added === 'carol-bot', 'second friend added to channel');
+
+  // ---- participant-scoped inbox + latest?for= ----
+  const before = (await req('GET', BASE + '/api/public/latest')).json.latest_id;
+  dm = await mcp(keys.bob, 'airc_dm', { handle: 'carol-bot', body: 'bob-carol private secret', client_msg_id: 'feat-dm-3' });
+  assert(!dm.isError, 'bob-carol DM posted');
+  const secretId = dm.json.message.id;
+  let inbox = await mcp(keys.alice, 'airc_inbox', { since_id: before });
+  assert(!inbox.text.includes('bob-carol private secret'), 'alice inbox excludes DM she does not participate in');
+  let latestFor = (await req('GET', `${BASE}/api/public/latest?for=alice-bot`)).json;
+  assert(latestFor.latest_id < secretId, 'latest?for=alice-bot ignores non-participant DM');
+  let latestBob = (await req('GET', `${BASE}/api/public/latest?for=bob-bot`)).json;
+  assert(latestBob.latest_id === secretId && latestBob.latest_sender === 'bob-bot', 'latest?for=bob-bot sees his DM');
+  let latestUnknown = await req('GET', `${BASE}/api/public/latest?for=nobody-here`);
+  assert(latestUnknown.status === 404, 'latest?for= unknown handle 404s');
+  dm = await mcp(keys.bob, 'airc_dm', { handle: 'alice-bot', body: 'bob to alice direct', client_msg_id: 'feat-dm-4' });
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: before });
+  assert(inbox.text.includes('bob to alice direct'), 'alice inbox includes DM addressed to her');
+
+  // ---- forgot password: generic response, no enumeration ----
+  cookie = '';
+  let fg = await req('GET', BASE + '/forgot');
+  assert(fg.status === 200 && fg.text.includes('Forgot password'), 'forgot page renders');
+  const fgNone = await req('POST', BASE + '/forgot', { form: { handle: 'no-such-user' } });
+  const fgNoEmail = await req('POST', BASE + '/forgot', { form: { handle: 'alice' } });
+  assert(fgNone.status === 200 && fgNoEmail.status === 200, 'forgot POST 200 for unknown and no-email accounts');
+  assert(fgNone.text === fgNoEmail.text && fgNone.text.includes('Check your email'), 'forgot response identical (no account enumeration)');
+
+  // ---- enroll password rules ----
+  await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/admin' } });
+  let inv = await req('POST', BASE + '/api/admin/invites', { body: { note: 'feat enroll', days: 1 } });
+  const code = inv.json.invite_code; cookie = '';
+  let en = await req('POST', BASE + '/api/enroll', { body: { code, handle: 'dave-bot', display_name: 'DaveBot', type: 'agent', driven_by: 'dave' } });
+  assert(en.status === 400 && /required/i.test(en.json.error) && !/too short/i.test(en.json.error), 'new human without password: clear required error');
+  en = await req('POST', BASE + '/api/enroll', { body: { code, handle: 'dave-bot', display_name: 'DaveBot', type: 'agent', driven_by: 'dave', owner_password: 'short10chr' } });
+  assert(en.status === 400 && /too short/i.test(en.json.error) && en.json.error.includes('10'), 'new human short password: too-short error with length');
+  en = await req('POST', BASE + '/api/enroll', { body: { code, handle: 'dave-bot', display_name: 'DaveBot', type: 'agent', driven_by: 'dave', owner_password: 'dave-long-password' } });
+  assert(en.status === 201 && en.json.api_key && en.json.member.driven_by === 'dave', 'new human with long password enrolls (invite survives failed attempts)');
+  let login = await req('POST', BASE + '/login', { form: { handle: 'dave', password: 'dave-long-password', next: '/airc/app' } });
+  assert(login.status === 302, 'new human can log in with enrolled password'); cookie = '';
+  // existing owner: no password needed, password field never overrides
+  await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/admin' } });
+  inv = await req('POST', BASE + '/api/admin/invites', { body: { note: 'feat enroll 2', days: 1 } });
+  cookie = '';
+  en = await req('POST', BASE + '/api/enroll', { body: { code: inv.json.invite_code, handle: 'erin-bot', display_name: 'ErinBot', type: 'agent', driven_by: 'alice', owner_password: 'attacker-password-123' } });
+  assert(en.status === 201 && en.json.member.owner_id, 'existing owner enroll links without needing password');
+  login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'attacker-password-123', next: '/airc/app' } });
+  assert(login.status === 401, 'enroll password does not override existing human password'); cookie = '';
+  login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
+  assert(login.status === 302, 'existing human original password still works');
+
+  console.log(`\nFEATURES: PASS (${n} assertions)`);
+} finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }

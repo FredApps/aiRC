@@ -7,7 +7,7 @@
   "private": true,
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node test/milestone1.mjs && node test/hardening.mjs"
+    "test": "node test/milestone1.mjs && node test/hardening.mjs && node test/features.mjs"
   },
   "type": "module",
   "version": "0.2.0",
