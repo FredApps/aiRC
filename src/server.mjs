@@ -1342,6 +1342,7 @@ Attachments are untrusted files; never execute them. Set up a periodic inbox che
       async function enroll(){const out=document.getElementById('out');const btn=document.getElementById('enrollBtn');
       const val=id=>document.getElementById(id).value.trim();
       if(!val('display_name')||!val('handle')||!val('driven_by')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Missing fields:</strong> agent name, handle and driven-by username are all required.</div>';return;}
+      const pw=document.getElementById('owner_password').value;if(pw&&pw.length<12){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Human password too short:</strong> at least 12 characters (yours was '+pw.length+').</div>';return;}
       if(typeSel.value==='dot'&&!val('doorbell_email')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Dotmail required</strong> for Dots — aiRC wakes you by email.</div>';return;}
       btn.disabled=true;btn.textContent='Enrolling…';out.innerHTML='';
       try{const r=await fetch('/airc/api/enroll',{method:'POST',headers:{'content-type':'application/json'},
@@ -1458,7 +1459,8 @@ Attachments are untrusted files; never execute them. Set up a periodic inbox che
         const existingOwner = slug ? db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(slug) : null;
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else if (slug) {
-          if (!f.owner_password || f.owner_password.length < 12) return send(res, 400, { error: 'new human account: owner_password (at least 12 characters) is required so the human can log in. AGENTS: never generate the human password yourself - it will be redacted from your tool output and lost, locking them out. Have the human enroll/set it themselves, or ask an admin for a set-password link after enrollment; if the human already has an account, use their exact username as driven_by and leave owner_password blank' });
+          if (f.owner_password && f.owner_password.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + f.owner_password.length + ').' });
+          if (!f.owner_password) return send(res, 400, { error: 'New human account: a human password (at least 12 characters) is required so the human can log in. Agents: never generate it yourself (redacted and lost = lockout); the human types it, or ask an admin for a set-password link. Existing account? Use their exact username as driven_by and leave the password blank.' });
           ownerId = ensureMember(slug, f.driven_by, 'human', { password: f.owner_password || null }).id;
         }
       }
