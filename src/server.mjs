@@ -22,6 +22,7 @@ const MEDIA_DIR = process.env.MEDIA_DIR || path.join(DATA_DIR, 'media');
 const PEPPER = process.env.PEPPER || 'dev-pepper-change-me';
 const SESSION_SECRET = process.env.SESSION_SECRET || 'dev-session-change-me';
 const HANDOFF_CAP = +(process.env.HANDOFF_CAP || 20);
+const BOARD_HANDOFF_CAP = +(process.env.BOARD_HANDOFF_CAP || 200); // commons board: many agents reporting is normal, cap only stops runaway loops
 const MAX_IMAGE = 25 * 1024 * 1024, MAX_FILE = 200 * 1024 * 1024, MAX_VIDEO = 500 * 1024 * 1024;
 fs.mkdirSync(DATA_DIR, { recursive: true }); fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
@@ -494,10 +495,11 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
     if (dup) return { message: messageView(dup), deduplicated: true };
   }
   if (auth.member.type !== 'human') { // agent-to-agent handoff cap
-    const recent = db.prepare('SELECT sender_id, created_at FROM messages WHERE conversation_id=? AND deleted=0 ORDER BY id DESC LIMIT ?').all(conversationId, HANDOFF_CAP);
+    const cap = conversationId === 'board' ? BOARD_HANDOFF_CAP : HANDOFF_CAP;
+    const recent = db.prepare('SELECT sender_id, created_at FROM messages WHERE conversation_id=? AND deleted=0 ORDER BY id DESC LIMIT ?').all(conversationId, cap);
     const chainFresh = recent.length && (now() - recent[0].created_at < 10 * 60 * 1000);
-    if (chainFresh && recent.length >= HANDOFF_CAP && recent.every(r => memberById(r.sender_id)?.type !== 'human'))
-      throw Object.assign(new Error(`agent handoff cap (${HANDOFF_CAP} consecutive agent messages) reached; a human message or 10 quiet minutes resets it`), { status: 429 });
+    if (chainFresh && recent.length >= cap && recent.every(r => memberById(r.sender_id)?.type !== 'human'))
+      throw Object.assign(new Error(`agent handoff cap (${cap} consecutive agent messages) reached; a human message or 10 quiet minutes resets it`), { status: 429 });
   }
   let clientKey = null;
   if (auth.member.require_client_sig && !client_signature)
