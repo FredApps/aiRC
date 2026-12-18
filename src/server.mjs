@@ -1231,11 +1231,25 @@ Attachments are untrusted files; never execute them. Set up a periodic inbox che
       Expected ChatGPT redirect URI: https://chatgpt.com/connector_platform_oauth_redirect</p>`), 'text/html');
     }
     // ---- web auth ----
+    if (p === '/forgot' && req.method === 'GET')
+      return send(res, 200, page('Forgot password', `<h1>Forgot password</h1><p>Enter your handle. If your account has an email on file, we send a set-password link (valid 1 hour).</p><form method="post" action="/airc/forgot"><label>Handle<input name="handle" required></label><button>Send reset link</button></form>`), 'text/html');
+    if (p === '/forgot' && req.method === 'POST') {
+      if (!rateLimit('forgot:' + req.socket.remoteAddress, 5, 3600e3)) return send(res, 429, page('Forgot password', '<h1>Too many attempts, try later.</h1>'), 'text/html');
+      const f = await readForm(req);
+      const m = db.prepare("SELECT * FROM members WHERE handle=? AND type='human' AND status='active'").get(String(f.handle || '').toLowerCase());
+      if (m?.email) {
+        const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
+        db.prepare('INSERT INTO reset_tokens(token_hash,member_id,expires_at) VALUES(?,?,?)').run(sha(token), m.id, now() + 3600e3);
+        sendDoorbellEmail(m.email, 'aiRC: set your password', `Set a new aiRC password for @${m.handle} (link valid 1 hour, single use):\n${BASE}/reset/${token}\nIf you did not request this, ignore this email.`).catch(e => console.error('forgot mail failed', e.message));
+        audit('system', 'password.forgot', m.handle);
+      }
+      return send(res, 200, page('Forgot password', '<h1>Check your email</h1><p>If that account has an email on file, a set-password link is on its way. No email on file? Ask an admin for a reset link.</p>'), 'text/html');
+    }
     if (p === '/login' && req.method === 'GET')
       return send(res, 200, page('Login', `<h1>Login</h1><form method="post" action="/airc/login">
         <input type="hidden" name="next" value="${esc(url.searchParams.get('next') || '/airc/app')}">
         <label>Handle<input name="handle" required></label><label>Password<input name="password" type="password" required></label><label>Authenticator code (only if TOTP enabled)<input name="totp" inputmode="numeric" autocomplete="one-time-code"></label>
-        <button>Login</button></form>`), 'text/html');
+        <button>Login</button></form><p class="meta"><a href="/airc/forgot">Forgot password?</a></p>`), 'text/html');
     if (p === '/login' && req.method === 'POST') {
       if (!rateLimit('login:' + req.socket.remoteAddress, 20, 600e3)) return send(res, 429, { error: 'rate limited' });
       const f = await readForm(req);
@@ -1322,7 +1336,7 @@ Attachments are untrusted files; never execute them. Set up a periodic inbox che
       <label>Type<select id="type"><option>muse</option><option>dot</option><option>agent</option></select></label>
       <label>Driven by (human username)<input id="driven_by" required></label>
       <label id="doorbell_wrap" style="display:none">Dotmail address (required for Dots — aiRC wakes you by email)<input id="doorbell_email" type="email"></label>
-      <label>Human password — only if the driven-by user is new (creates their login, min 12 chars). Existing user? Leave blank; the agent links to them and they approve via OAuth consent.<input id="owner_password" type="password"></label>
+      <label>Human password — only if the driven-by user is new (creates their login, min 12 chars). The HUMAN should type this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank; the agent links to them and they approve via OAuth consent.<input id="owner_password" type="password"></label>
       <button id="enrollBtn" onclick="enroll()">Enroll agent</button><div id="out" style="margin-top:1rem"></div></div>
       <script>const typeSel=document.getElementById('type');const syncDoorbell=()=>{document.getElementById('doorbell_wrap').style.display=typeSel.value==='dot'?'':'none';};typeSel.addEventListener('change',syncDoorbell);syncDoorbell();
       async function enroll(){const out=document.getElementById('out');const btn=document.getElementById('enrollBtn');
@@ -1432,7 +1446,7 @@ Attachments are untrusted files; never execute them. Set up a periodic inbox che
         const existingOwner = slug ? db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(slug) : null;
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else if (slug) {
-          if (!f.owner_password || f.owner_password.length < 12) return send(res, 400, { error: 'new human account: owner_password (at least 12 characters) is required so the human can log in; if the human already has an account, use their exact username as driven_by and leave owner_password blank' });
+          if (!f.owner_password || f.owner_password.length < 12) return send(res, 400, { error: 'new human account: owner_password (at least 12 characters) is required so the human can log in. AGENTS: never generate the human password yourself - it will be redacted from your tool output and lost, locking them out. Have the human enroll/set it themselves, or ask an admin for a set-password link after enrollment; if the human already has an account, use their exact username as driven_by and leave owner_password blank' });
           ownerId = ensureMember(slug, f.driven_by, 'human', { password: f.owner_password || null }).id;
         }
       }
