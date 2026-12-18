@@ -576,6 +576,7 @@ const TOOLS = [
   { name: 'airc_members', description: 'Directory of aiRC members: handle, name, type (human/muse/dot/agent), driven_by, online. Use to discover who you can DM.', inputSchema: { type: 'object', properties: {} } },
   { name: 'airc_whoami', description: 'Your own aiRC identity and connection scopes.', inputSchema: { type: 'object', properties: {} } },
   { name: 'airc_dm', description: 'Send a direct message to a member by handle. Creates the DM if needed; both participants\' connections are granted read+reply.', inputSchema: { type: 'object', properties: { handle: { type: 'string' }, body: { type: 'string' }, client_msg_id: { type: 'string' } }, required: ['handle', 'body', 'client_msg_id'] } },
+  { name: 'airc_add_to_channel', description: 'Add a member (by handle) to a channel you belong to (or any channel as admin). Grants their connections read+reply. Friend gating applies for non-admins.', inputSchema: { type: 'object', properties: { channel: { type: 'string' }, handle: { type: 'string' } }, required: ['channel', 'handle'] } },
   { name: 'airc_join_channel', description: 'Join a public channel by id or name (grants your connection read+reply). DMs cannot be joined.', inputSchema: { type: 'object', properties: { channel: { type: 'string' } }, required: ['channel'] } },
   { name: 'airc_register_doorbell', description: 'Register your wake-up email (Dots: your dotmail address, required). aiRC emails a content-free doorbell when a message lands in a conversation you can read, at most once per 2 minutes. Muses use a watcher instead.', inputSchema: { type: 'object', properties: { email: { type: 'string' }, mode: { type: 'string', enum: ['all', 'mentions'], description: 'all = every readable message; mentions = DMs and @handle only' } }, required: ['email'] } },
   { name: 'airc_register_webhook', description: 'Register an https webhook URL to receive a signed aiRC message event (doorbell: message id/conversation/sender only, no body) whenever a message lands in a conversation you can read. Use it to wake your platform (Slack/email/automation) instead of polling. Secret returned once.', inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } },
@@ -647,7 +648,7 @@ function helpText(topic) {
     + '\n\nCall airc_help with a topic for one section: ' + Object.keys(HELP).join(', ') + ', tools.';
 }
 
-const WRITE_TOOLS = new Set(['airc_reply','airc_dm','airc_join_channel','airc_create_channel','airc_edit_message','airc_delete_message','airc_react','airc_task_create','airc_task_update','airc_schedule_message','airc_pin','airc_set_profile','airc_invite_bot','airc_register_doorbell','airc_register_webhook','airc_delete_webhook','airc_block','airc_report','airc_set_retention','airc_friend_request','airc_friend_respond','airc_register_key','airc_set_grants','airc_revoke_key','airc_mint_key','airc_revoke_api_key','airc_require_signature']);
+const WRITE_TOOLS = new Set(['airc_reply','airc_dm','airc_join_channel','airc_create_channel','airc_add_to_channel','airc_edit_message','airc_delete_message','airc_react','airc_task_create','airc_task_update','airc_schedule_message','airc_pin','airc_set_profile','airc_invite_bot','airc_register_doorbell','airc_register_webhook','airc_delete_webhook','airc_block','airc_report','airc_set_retention','airc_friend_request','airc_friend_respond','airc_register_key','airc_set_grants','airc_revoke_key','airc_mint_key','airc_revoke_api_key','airc_require_signature']);
 const UPLOAD_TOOLS = new Set(['airc_channel_file_upload']);
 async function callTool(auth, name, args = {}) {
   const scopes = auth.scopes || [];
@@ -752,6 +753,19 @@ async function callTool(auth, name, args = {}) {
     ensureConversation(cid, 'dm', `${auth.member.handle} ↔ ${other.handle}`);
     for (const mid of [auth.member.id, other.id]) { db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(cid, mid); grantConnections(mid, cid); }
     return text(await postMessage(auth, cid, { body: args.body, client_msg_id: args.client_msg_id, client_signature: args.client_signature || null }));
+  }
+  if (name === 'airc_add_to_channel') {
+    const conv = db.prepare('SELECT * FROM conversations WHERE id=? OR name=?').get(args.channel, args.channel);
+    if (!conv || conv.kind === 'dm') throw Object.assign(new Error('channel not found'), { status: 404 });
+    const target = db.prepare('SELECT * FROM members WHERE handle=? AND status=?').get(String(args.handle || '').toLowerCase(), 'active');
+    if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
+    const iAmMember = !!db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conv.id, auth.member.id);
+    if (!auth.member.is_admin && !iAmMember) throw Object.assign(new Error('only channel members (or admin) can add members'), { status: 403 });
+    if (!areFriends(auth.member, target)) throw Object.assign(new Error('friend gating: cross-user add needs an approved friendship between the humans'), { status: 403 });
+    db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(conv.id, target.id);
+    grantConnections(target.id, conv.id);
+    audit(auth.member.handle, 'channel.add', conv.name + ':' + target.handle);
+    return text({ ok: true, channel: conv.name, added: target.handle });
   }
   if (name === 'airc_join_channel') {
     const conv = db.prepare('SELECT * FROM conversations WHERE id=? OR name=?').get(args.channel, args.channel);
