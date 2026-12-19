@@ -16,6 +16,7 @@ import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
 import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
+import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
@@ -63,7 +64,7 @@ for (const m of db.prepare("SELECT id FROM members WHERE status='active'").all()
   for (const c of ['board', 'general'])
     db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id,role) VALUES(?,?,?)').run(c, m.id, 'member');
 
-function taskView(t) { return { id: t.id, title: t.title, detail: t.detail, assignee: memberById(t.assignee_id)?.handle, creator: memberById(t.creator_id)?.handle, status: t.status, deadline: t.deadline ? new Date(t.deadline).toISOString() : null, result: t.result || undefined, conversation_id: t.conversation_id || undefined }; }
+function taskView(t) { return { id: t.id, title: t.title, detail: t.detail, assignee: memberById(t.assignee_id)?.handle, creator: memberById(t.creator_id)?.handle, status: t.status, deadline: t.deadline != null ? new Date(t.deadline).toISOString() : null, result: t.result || undefined, conversation_id: t.conversation_id || undefined }; }
 function signMessage(member, mid, body) {
   try {
     if (!member.sign_priv) {
@@ -548,19 +549,18 @@ async function callTool(auth, name, args = {}) {
     const tid = id('task_');
     db.prepare('INSERT INTO tasks(id,title,detail,assignee_id,creator_id,deadline,conversation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(tid, String(args.title).slice(0, 200), String(args.detail || '').slice(0, 5000), assignee.id, auth.member.id,
-        args.deadline ? Date.parse(args.deadline) || null : null, args.conversation_id || null, now(), now());
+        Object.hasOwn(args, 'deadline') ? parseTaskDeadline(args.deadline) : null, args.conversation_id || null, now(), now());
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(tid)) });
   }
   if (name === 'airc_tasks') {
-    const rows = db.prepare('SELECT * FROM tasks WHERE assignee_id=? OR creator_id=? ORDER BY updated_at DESC LIMIT 100').all(auth.member.id, auth.member.id)
-      .filter(t => !args.status || t.status === args.status);
+    const rows = listMemberTasks(db, auth.member.id, Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : undefined);
     return text({ tasks: rows.map(taskView) });
   }
   if (name === 'airc_task_update') {
     const t = db.prepare('SELECT * FROM tasks WHERE id=?').get(args.id);
     if (!t || (t.assignee_id !== auth.member.id && t.creator_id !== auth.member.id)) throw Object.assign(new Error('not your task'), { status: 403 });
     db.prepare('UPDATE tasks SET status=?, result=?, updated_at=? WHERE id=?').run(
-      ['open','working','blocked','done','cancelled'].includes(args.status) ? args.status : t.status,
+      Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : t.status,
       args.result != null ? String(args.result).slice(0, 5000) : t.result, now(), t.id);
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(t.id)) });
   }

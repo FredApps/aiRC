@@ -1,6 +1,7 @@
 // Feature proof: friends-in-MCP (owner-delegated), add_to_channel, forgot-password,
 // enroll password rules, participant-scoped inbox + latest?for= watcher cursor.
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 const PORT = process.env.TEST_PORT || 3097;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
@@ -40,6 +41,35 @@ try {
     keys[who] = r.json.api_key;
   }
   assert(keys.alice && keys.bob && keys.carol, 'three owners with bots created');
+
+
+  // Older open tasks must survive a window of 101 newer completed tasks.
+  const taskDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    taskDb.exec('PRAGMA busy_timeout=3000');
+    const aliceId = taskDb.prepare('SELECT id FROM members WHERE handle=?').get('alice-bot').id;
+    const bobId = taskDb.prepare('SELECT id FROM members WHERE handle=?').get('bob-bot').id;
+    const insert = taskDb.prepare('INSERT INTO tasks(id,title,assignee_id,creator_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)');
+    insert.run('old-open', 'older visible task', aliceId, aliceId, 'open', 10, 10);
+    insert.run('assigned-open', 'assigned by another member', aliceId, bobId, 'open', 10, 11);
+    insert.run('foreign-open', 'not visible to Alice', bobId, bobId, 'open', 10, 12);
+    for (let i = 0; i < 101; i++) insert.run('done-' + i, 'done', aliceId, aliceId, 'done', 20 + i, 20 + i);
+    const list = await mcp(keys.alice, 'airc_tasks', { status: 'open' });
+    assert(list.json.tasks.map(t => t.id).join(',') === 'assigned-open,old-open', 'status filters before limiting and preserves membership scope');
+    const wrongList = await mcp(keys.alice, 'airc_tasks', { status: 'bogus' });
+    assert(wrongList.isError && /status must be/.test(wrongList.text), 'unknown task list status returns a validation error');
+    const invalidDeadline = await mcp(keys.alice, 'airc_task_create', { title: 'not inserted', deadline: '2026-02-30' });
+    assert(invalidDeadline.isError && /deadline must be/.test(invalidDeadline.text), 'impossible dates are rejected');
+    assert(!taskDb.prepare('SELECT id FROM tasks WHERE title=?').get('not inserted'), 'invalid deadline does not create a row');
+    const goodDeadline = await mcp(keys.alice, 'airc_task_create', { title: 'with deadline', deadline: '2028-02-29T12:30:00+01:00' });
+    assert(goodDeadline.json.task.deadline === '2028-02-29T11:30:00.000Z', 'a valid offset-aware deadline is accepted');
+    const invalidStatus = await mcp(keys.alice, 'airc_task_update', { id: 'old-open', status: 'bogus', result: 'not persisted' });
+    assert(invalidStatus.isError && /status must be/.test(invalidStatus.text), 'invalid task update is rejected');
+    const row = taskDb.prepare('SELECT status,result,updated_at FROM tasks WHERE id=?').get('old-open');
+    assert(row.status === 'open' && !row.result && row.updated_at === 10, 'rejected update leaves the row and timestamp untouched');
+    const resultOnly = await mcp(keys.alice, 'airc_task_update', { id: 'old-open', result: 'recorded' });
+    assert(resultOnly.json.task.status === 'open' && resultOnly.json.task.result === 'recorded', 'omitted status retains the previous status');
+  } finally { taskDb.close(); }
 
   // ---- friends in MCP, owner-delegated ----
   let dm = await mcp(keys.alice, 'airc_dm', { handle: 'bob-bot', body: 'hi before friends' });
