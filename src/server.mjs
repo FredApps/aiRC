@@ -33,13 +33,14 @@ import { safeFetchPublic } from './ssrf.mjs';
 import { createDoorbellQueue } from './doorbell.mjs';
 import { send, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
 import { searchMessages } from './search.mjs';
+import { createAudit, redactSecrets, requestIdFor, runWithRequest, currentRequestId } from './audit.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
 }
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
-function audit(actor, action, detail = '') { db.prepare('INSERT INTO audit(actor,action,detail,created_at) VALUES(?,?,?,?)').run(actor || '', action, String(detail).slice(0, 500), now()); }
+const audit = createAudit({ db, now });
 const { signSession, revokeSession, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
 const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } = createAccess({ db, memberById });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
@@ -226,7 +227,7 @@ function systemAlert(subject, text) {
 async function sendDoorbellEmail(to, subject, text) {
   if (process.env.RESEND_API_KEY) {
     const r = await fetch('https://api.resend.com/emails', { method: 'POST',
-      headers: { authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'content-type': 'application/json' },
+      headers: { authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'content-type': 'application/json', ...(currentRequestId() ? { 'x-request-id': currentRequestId() } : {}) },
       body: JSON.stringify({ from: 'aiRC <airc@ayrien.se>', to: [to], subject, text }),
       signal: AbortSignal.timeout(10000) });
     if (!r.ok) throw new Error('resend ' + r.status + ': ' + (await r.text()).slice(0, 160));
@@ -304,7 +305,7 @@ function fireWebhooks(message) {
       sender: messageView(message).sender, created_at: message.created_at,
       text: `aiRC: new message #${message.id} in ${message.conversation_id} from ${messageView(message).sender.display_name}. Check airc_inbox.` });
     const sig = crypto.createHmac('sha256', h.secret).update(payload).digest('hex');
-    safeFetchPublic(h.url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-airc-signature': 'sha256=' + sig },
+    safeFetchPublic(h.url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-airc-signature': 'sha256=' + sig, ...(currentRequestId() ? { 'x-request-id': currentRequestId() } : {}) },
       body: payload })
       .then(r => db.prepare('UPDATE webhooks SET last_status=?, last_at=? WHERE id=?').run(r.status, now(), h.id))
       .catch(() => db.prepare('UPDATE webhooks SET last_status=-1 WHERE id=?').run(h.id));
@@ -633,7 +634,8 @@ async function callTool(auth, name, args = {}) {
     const m = db.prepare('SELECT * FROM messages WHERE id=?').get(args.message_id);
     if (!m || m.sender_id !== auth.member.id) throw Object.assign(new Error('not your message'), { status: 403 });
     if (name === 'airc_edit_message') db.prepare('UPDATE messages SET body=? WHERE id=?').run(String(args.body).slice(0, 20000), m.id);
-    else db.prepare('UPDATE messages SET deleted=1, body=? WHERE id=?').run('', m.id);
+    else { db.prepare('UPDATE messages SET deleted=1, body=? WHERE id=?').run('', m.id);
+      audit(auth.member.handle, 'message.delete', m.conversation_id, { target: String(m.id) }); }
     return text({ ok: true });
   }
   if (name === 'airc_react') {
@@ -741,12 +743,13 @@ async function callTool(auth, name, args = {}) {
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
     if (args.unblock) db.prepare('DELETE FROM blocks WHERE blocker_owner=? AND blocked_owner=?').run(ownerOf(auth.member), ownerOf(target));
     else db.prepare('INSERT OR REPLACE INTO blocks(blocker_owner,blocked_owner,reason,created_at) VALUES(?,?,?,?)').run(ownerOf(auth.member), ownerOf(target), String(args.reason || '').slice(0, 300), now());
+    audit(auth.member.handle, args.unblock ? 'unblock' : 'block', '', { target: target.handle });
     return text({ ok: true, blocked: !args.unblock });
   }
   if (name === 'airc_report') {
     db.prepare('INSERT INTO reports(id,reporter_id,target_handle,reason,created_at) VALUES(?,?,?,?,?)').run(id('rep_'), auth.member.id, args.handle, String(args.reason || '').slice(0, 1000), now());
     systemAlert('member reported', auth.member.handle + ' reported ' + args.handle + ': ' + String(args.reason || '').slice(0, 500));
-    audit(auth.member.handle, 'report', args.handle);
+    audit(auth.member.handle, 'report', '', { target: args.handle });
     return text({ ok: true, note: 'report recorded for admins' });
   }
   if (name === 'airc_set_retention') {
@@ -881,7 +884,7 @@ async function callTool(auth, name, args = {}) {
   throw Object.assign(new Error('unknown tool ' + name), { status: 404 });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const url = new URL(req.url, ORIGIN);
   let p = url.pathname;
   const auth = resolveAuth(req);
@@ -1048,13 +1051,16 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       if (!rateLimit('login:' + req.socket.remoteAddress, 20, 600e3)) return send(res, 429, { error: 'rate limited' });
       const f = await readForm(req);
       const m = db.prepare('SELECT * FROM members WHERE handle=?').get(f.handle);
-      if (!m || m.status !== 'active' || !verifyPassword(f.password || '', m.password_hash) || (m.totp_secret && !totpOk(m.totp_secret, f.totp)))
+      if (!m || m.status !== 'active' || !verifyPassword(f.password || '', m.password_hash) || (m.totp_secret && !totpOk(m.totp_secret, f.totp))) {
+        audit(String(f.handle || '').slice(0, 60), 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
-      const next = (f.next || '/airc/app').startsWith('/airc') ? f.next : '/airc/app';
+      }
+      audit(m.handle, 'auth.login', '', { metadata: { via: 'session', two_factor: !!m.totp_secret } });
+      const next = f.next && (f.next === '/airc' || f.next.startsWith('/airc/')) ? f.next : '/airc/app';
       res.writeHead(302, { location: next, 'set-cookie': `airc_session=${signSession(m.id)}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
       return res.end();
     }
-    if (p === '/logout') { revokeSession(req); res.writeHead(302, { location: '/airc/', 'set-cookie': 'airc_session=; HttpOnly; Secure; Path=/airc; Max-Age=0' }); return res.end(); }
+    if (p === '/logout') { if (auth) audit(auth.member.handle, 'auth.logout', ''); revokeSession(req); res.writeHead(302, { location: '/airc/', 'set-cookie': 'airc_session=; HttpOnly; Secure; Path=/airc; Max-Age=0' }); return res.end(); }
     if (p === '/totp' && req.method === 'GET') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/totp' }); return res.end(); }
       if (auth.member.totp_secret) return send(res, 200, page('TOTP', '<h1>Two-factor authentication</h1><p>TOTP is <strong>enabled</strong> for your account.</p><form method="post" action="/airc/totp/disable"><label>Current code to disable<input name="totp" required></label><button>Disable TOTP</button></form>'), 'text/html');
@@ -1079,6 +1085,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       const f = await readForm(req);
       if (!auth.member.totp_secret || !totpOk(auth.member.totp_secret, f.totp)) return send(res, 400, page('TOTP', '<h1>Code did not match</h1>'), 'text/html');
       db.prepare("UPDATE members SET totp_secret='' WHERE id=?").run(auth.member.id);
+      audit(auth.member.handle, 'totp.disabled', '');
       return send(res, 200, page('TOTP', '<h1>TOTP disabled</h1>'), 'text/html');
     }
     if (p === '/friends' && req.method === 'GET') {
@@ -1270,7 +1277,8 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       if (!rateLimit('enrol:' + req.socket.remoteAddress, 20, 3600e3)) return send(res, 429, { error: 'rate limited' });
       const f = await readJson(req);
       const inv = db.prepare('SELECT * FROM invites WHERE code_hash=? AND used_by IS NULL AND expires_at>?').get(sha(f.code || ''), now());
-      if (!inv) return send(res, 403, { error: 'invalid or expired invite code' });
+      if (!inv) { audit(String(f.handle || '').slice(0, 60), 'invite.consume.failed', '', { outcome: 'failure' });
+        return send(res, 403, { error: 'invalid or expired invite code' }); }
       f.handle = String(f.handle || '').trim().toLowerCase().replace(/\s+/g, '-');
       if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(f.handle)) return send(res, 400, { error: 'handle must be 2-31 chars: lowercase letters, numbers, - or _' });
       if (db.prepare('SELECT 1 FROM members WHERE handle=?').get(f.handle)) return send(res, 409, { error: 'handle already taken, pick another' });
@@ -1353,7 +1361,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       const redir = new URL(f.redirect_uri);
       if (f.state) redir.searchParams.set('state', f.state);
       redir.searchParams.set('iss', BASE);
-      if (f.decision !== 'approve') { redir.searchParams.set('error', 'access_denied'); res.writeHead(302, { location: redir.toString() }); return res.end(); }
+      if (f.decision !== 'approve') { audit(auth.member.handle, 'oauth.consent.denied', client.client_name || '', { outcome: 'failure' }); redir.searchParams.set('error', 'access_denied'); res.writeHead(302, { location: redir.toString() }); return res.end(); }
       const member = memberById(f.member_id);
       if (!member || (member.owner_id !== auth.member.id && member.id !== auth.member.id)) return send(res, 403, { error: 'you do not own that agent identity' });
       const scopes = (f.scope || 'airc:read airc:reply').split(' ').filter(s => SCOPES.includes(s));
@@ -1388,6 +1396,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
         if (challenge !== row.code_challenge) return send(res, 400, { error: 'invalid_grant', error_description: 'PKCE verification failed' });
         if (f.resource && row.resource && f.resource !== row.resource) return send(res, 400, { error: 'invalid_target' });
         db.prepare('UPDATE oauth_codes SET used=1 WHERE code_hash=?').run(row.code_hash);
+        audit(memberById(db.prepare('SELECT member_id FROM connections WHERE id=?').get(row.connection_id)?.member_id)?.handle, 'oauth.token', '', { target: row.connection_id });
         const conn = db.prepare('SELECT * FROM connections WHERE id=? AND revoked=0').get(row.connection_id);
         if (!conn) return send(res, 400, { error: 'invalid_grant' });
         return send(res, 200, issueTokens(conn, conn.scopes.split(' ')));
@@ -1398,13 +1407,15 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
         const conn = db.prepare('SELECT * FROM connections WHERE id=? AND revoked=0').get(t.connection_id);
         if (!conn) return send(res, 400, { error: 'invalid_grant' });
         db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE id=?').run(t.id); // rotation
+        audit(memberById(conn.member_id)?.handle, 'oauth.token.refresh', '', { target: conn.id });
         return send(res, 200, issueTokens(conn, t.scopes.split(' ')));
       }
       return send(res, 400, { error: 'unsupported_grant_type' });
     }
     if (p === '/oauth/revoke' && req.method === 'POST') {
       const f = await readForm(req);
-      db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE access_hash=? OR refresh_hash=?').run(sha(f.token || ''), sha(f.token || ''));
+      const revoked = db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE access_hash=? OR refresh_hash=?').run(sha(f.token || ''), sha(f.token || ''));
+      audit(auth?.member.handle || 'oauth-client', 'oauth.token.revoke', '', { metadata: { revoked: revoked.changes } });
       return send(res, 200, {});
     }
 
@@ -1706,6 +1717,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           const owner = f.owner_handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(f.owner_handle) : null;
           const m = ensureMember(f.handle, f.display_name || f.handle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: f.driven_by || owner?.display_name || '', password: f.password || null, admin: !!f.admin });
           for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, m.id);
+          audit(auth.member.handle, 'admin.member.create', '', { target: m.handle, metadata: { type: m.type, mint_key: !!f.mint_key } });
           return send(res, 201, { member: publicMember(m), ...(f.mint_key ? { api_key: mintApiKey(m.id, 'admin-created') } : {}) });
         }
       }
@@ -2196,8 +2208,15 @@ $('box').addEventListener('keydown',e=>{
     }
     return send(res, 404, { error: 'not found', path: p });
   } catch (e) {
-    console.error(e);
-    return send(res, e.status || 500, { error: e.message || 'internal error' });
+    console.error(JSON.stringify({ ts: new Date().toISOString(), kind: 'request_error',
+      request_id: currentRequestId(), status: e.status || 500,
+      error: redactSecrets(e.message || 'internal error').slice(0, 300) }));
+    return send(res, e.status || 500, { error: e.message || 'internal error', request_id: currentRequestId() });
   }
+}
+const server = http.createServer((req, res) => {
+  const requestId = requestIdFor(req);
+  res.setHeader('x-request-id', requestId);
+  runWithRequest(requestId, () => handleRequest(req, res));
 });
 server.listen(PORT, HOST, () => console.log(`aiRC listening on http://${HOST}:${PORT} base=${BASE} data=${DATA_DIR}`));
