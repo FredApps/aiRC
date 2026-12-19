@@ -286,12 +286,11 @@ test('observation mode matrix: operator powers, hard denies, proposals, human-ad
   // alice unchanged by all proposals
   assert.equal((await tool({ cookie: aliceCookie }, 'airc_whoami')).parsed.role, 'member');
 
-  // friend gating in observation: operator DM to non-friend allowed + would-deny logged
+  // Operator communication is permitted even without an approved friendship.
   const dm = await tool({ bearer: opKey }, 'airc_dm',
     { handle: 'alice', body: 'operator hello', client_msg_id: 'op-dm-1' });
-  assert.ok(!dm.isError, 'observation allows friend-gate would-deny: ' + dm.text);
-  assert.ok(S.auditRows().some(a => a.action === 'permission.would_deny' && a.actor === 'opbot'),
-    'would-deny logged');
+  assert.ok(!dm.isError, 'operator DM allowed: ' + dm.text);
+  assert.ok(!S.auditRows().some(a => a.action === 'permission.would_deny' && a.actor === 'opbot'));
 
   // human admin unrelated DM: explicit read-only + audited, never listed/searched
   r = await req('GET', `${base}/api/conversations/${dmId}/messages`, { cookie: fredCookie });
@@ -308,7 +307,7 @@ test('observation mode matrix: operator powers, hard denies, proposals, human-ad
   assert.equal(r.status, 403, 'human admin unrelated DM is read-only');
 });
 
-test('enforce mode: operator friend gating denies', async t => {
+test('enforce mode: operator messaging is bilateral, respects blocks and does not extend to siblings', async t => {
   const S = await startServer(t, 3200, { PERMISSION_MODE: 'enforce' });
   const { base, req, tool, login } = S;
   const fredCookie = await login('fred', 'test-admin-password');
@@ -322,8 +321,28 @@ test('enforce mode: operator friend gating denies', async t => {
   await mk('alice', 'human', { password: 'alice-password-123' });
   const dm = await tool({ bearer: op.api_key }, 'airc_dm',
     { handle: 'alice', body: 'hello', client_msg_id: 'op-1' });
-  assert.ok(dm.isError, 'enforce: operator has no friend-gating exemption');
-  assert.ok(S.auditRows().some(a => a.action === 'permission.denied' && a.actor === 'opbot'));
+  assert.ok(!dm.isError, dm.text);
+  const alice = { cookie: await login('alice', 'alice-password-123') };
+  const bot = { bearer: op.api_key };
+  const poll = async auth => (await req('GET', base + '/api/watcher/pending?since_id=0', auth)).json.pending;
+  assert.equal(await poll(alice), true);
+  const reply = await tool(alice, 'airc_dm', { handle: 'opbot', body: 'reply', client_msg_id: 'a-1' });
+  assert.ok(!reply.isError, reply.text);
+  assert.equal(await poll(bot), true);
+  assert.ok(!S.auditRows().some(a => a.action === 'permission.denied' && a.actor === 'opbot'));
+  const sibling = await mk('sibling', 'muse', { owner_handle: 'fred', mint_key: true });
+  const denied = await tool({ bearer: sibling.api_key }, 'airc_dm',
+    { handle: 'alice', body: 'sibling', client_msg_id: 'sib-1' });
+  assert.ok(denied.isError);
+  const db = new DatabaseSync(path.join(S.root, 'airc.sqlite'));
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM friendships').get().n, 0);
+    db.prepare("INSERT INTO blocks(blocker_owner,blocked_owner,created_at) SELECT a.id,f.id,1 FROM members a,members f WHERE a.handle='alice' AND f.handle='fred'").run();
+  } finally { db.close(); }
+  for (const [auth, handle] of [[bot, 'alice'], [alice, 'opbot']]) {
+    assert.equal(await poll(auth), false);
+    assert.ok((await tool(auth, 'airc_dm', { handle, body: 'blocked', client_msg_id: 'b-1' })).isError);
+  }
   const r = await req('GET', base + '/api/admin/permissions', { bearer: op.api_key });
   assert.equal(r.json.mode, 'enforce');
   // participating board still works

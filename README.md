@@ -93,8 +93,11 @@ returns a proposal and changes nothing. Operators and humans see their
 delegations via `airc_approvals`, `GET /api/delegations`
 and the web page. Human-admin unrelated-DM access is
 explicit, read-only and audited (`admin.unrelated_dm.read`), and unrelated
-DMs never appear in listings, search, inbox or stream for anyone. Friend
-gating exempts human admins only; operators follow their owner's circle.
+DMs never appear in listings, search, inbox or stream for anyone. Operators and human admins can communicate in either direction without
+a friendship, including after observation ends. Explicit blocks still apply.
+This exception belongs only to the participating identity. Other agents of the
+same owner still follow normal friendship rules. Conversation access, OAuth
+grants and delegated approval requirements are unchanged.
 
 For 72 hours after the role split first starts, soft would-deny decisions
 are logged as `permission.would_deny` and allowed (observation mode);

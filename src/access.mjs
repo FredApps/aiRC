@@ -1,32 +1,25 @@
 // aiRC access control: friend gating (user layer), channel participation,
 // grants, and the admin/operator/member role split (see roles.mjs).
-import { roleOf, isHumanAdminRole, isOperator } from './roles.mjs';
+import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator } from './roles.mjs';
 
 export function createAccess({ db, memberById, gate = null, onAdminDmRead = null }) {
   function ownerOf(m) { return !m ? null : (m.type === 'human' ? m.id : (m.owner_id || m.id)); }
-  function areFriends(a, b, scope = 'all', { explicit = false } = {}) {
+  function areFriends(a, b, scope = 'all') {
     const oa = ownerOf(a), ob = ownerOf(b);
     if (!oa || !ob) return false;
     if (oa === ob) return true;
     if (db.prepare('SELECT 1 FROM blocks WHERE (blocker_owner=? AND blocked_owner=?) OR (blocker_owner=? AND blocked_owner=?)').get(oa, ob, ob, oa)) return false;
-    // Admin exemption is human-admin only. Operators follow their owner's
-    // circle; during the 72h observation window a would-deny is logged
-    // (explicit actions only) and allowed, then enforcement begins.
-    if (isHumanAdminRole(a) || isHumanAdminRole(b)) return true;
+    // This exception belongs to the communicating identity, never to its owner's other agents.
+    if (isAdminOrOperator(a) || isAdminOrOperator(b)) return true;
     const f = db.prepare("SELECT scopes FROM friendships WHERE status='approved' AND ((from_owner=? AND to_owner=?) OR (from_owner=? AND to_owner=?))").get(oa, ob, ob, oa);
     if (f) {
       const scopes = (f.scopes || 'all').split(',');
       if (scopes.includes('all') || scopes.includes(scope)) return true;
     }
-    const operator = isOperator(a) ? a : isOperator(b) ? b : null;
-    if (operator && gate)
-      return !gate.wouldDeny(operator, 'friend_gate',
-        { target: (operator === a ? b : a)?.handle || '', explicit,
-          detail: 'operator has no blanket friend-gating exemption' });
     return false;
   }
   function friendGate(auth, other) {
-    if (!areFriends(auth.member, other, 'all', { explicit: true }))
+    if (!areFriends(auth.member, other))
       throw Object.assign(new Error(`not friends: ${other.display_name} is driven by a different user. Send a friend request first with airc_friend_request(handle="${other.handle}", reason="..."); their user (or their bot) approves or rejects with a reason via airc_friend_respond.`), { status: 403 });
   }
   function friendView(r, me) {

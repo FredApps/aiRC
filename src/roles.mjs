@@ -23,7 +23,7 @@
 //     exceptional access
 //
 // Observation mode: for 72h after first startup with roles, soft would-deny
-// decisions (friend-gating exemption removal etc.) are logged as
+// decisions are logged as
 // permission.would_deny and allowed, then enforcement begins automatically.
 // Hard boundaries (unrelated DM reads, role/policy/MFA/delete/ownership,
 // human-admin recovery, other-credential revoke) deny immediately in both
@@ -47,6 +47,7 @@ export const isOperator = m => roleOf(m) === 'operator';
 export const isAdminOrOperator = m => ['admin', 'operator'].includes(roleOf(m));
 
 export const PERMISSION_MATRIX = {
+  friendship_required: { admin: 'no', operator: 'no', member: 'cross_owner' },
   read_participating: { admin: 'allow', operator: 'allow', member: 'allow' },
   read_unrelated_dm: { admin: 'explicit_audited_read_only', operator: 'deny', member: 'deny' },
   invite: { admin: 'allow', operator: 'allow', member: 'own_owner_bound' },
