@@ -1,6 +1,7 @@
 // Feature proof: friends-in-MCP (owner-delegated), add_to_channel, forgot-password,
 // enroll password rules, participant-scoped inbox + latest?for= watcher cursor.
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 const PORT = process.env.TEST_PORT || 3097;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
@@ -33,6 +34,46 @@ function assert(cond, msg) { if (!cond) throw new Error('ASSERT: ' + msg); n++; 
 try {
   for (let i = 0; i < 50; i++) { try { const r = await fetch(BASE + '/health'); if (r.ok) break; } catch {} await sleep(200); }
   await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
+  // Open the stream after posting to simulate the delay after initial history.
+  const streamHistory = await req('GET', BASE + '/api/conversations/board/messages?stream_cursor=1');
+  assert(streamHistory.status === 200 && streamHistory.json.stream_cursor === 0,
+    'empty chat history provides a zero stream cursor');
+  const streamUrl = BASE + '/api/stream?since_id=' + streamHistory.json.stream_cursor;
+  async function nextStreamMessage(lastEventId) {
+    const headers = { cookie };
+    if (lastEventId !== undefined) headers['Last-Event-ID'] = lastEventId;
+    const r = await fetch(streamUrl, { headers, signal: AbortSignal.timeout(5000) });
+    assert(r.ok && r.headers.get('content-type') === 'text/event-stream', 'chat stream opens');
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('chat stream ended before delivering a message');
+        pending += decoder.decode(value, { stream: true });
+        let boundary;
+        while ((boundary = pending.indexOf('\n\n')) !== -1) {
+          const event = pending.slice(0, boundary);
+          pending = pending.slice(boundary + 2);
+          if (!/^event: message$/m.test(event)) continue;
+          const id = event.match(/^id: (\d+)$/m)?.[1];
+          const message = JSON.parse(event.match(/^data: (.+)$/m)[1]);
+          assert(id === String(message.id), 'SSE event ID matches the chat message');
+          return message;
+        }
+      }
+    } finally {
+      await reader.cancel();
+    }
+  }
+  await req('POST', BASE + '/api/conversations/board/messages', { body: { body: 'during chat handoff' } });
+  const handoff = await nextStreamMessage();
+  assert(handoff.body === 'during chat handoff', 'stream replays posts after the history cursor');
+  await req('POST', BASE + '/api/conversations/board/messages', { body: { body: 'during disconnect' } });
+  const resumed = await nextStreamMessage(handoff.id);
+  assert(resumed.body === 'during disconnect', 'Last-Event-ID overrides the original history cursor on reconnect');
+
   const keys = {};
   for (const who of ['alice', 'bob', 'carol']) {
     await req('POST', BASE + '/api/admin/members', { body: { handle: who, display_name: who, type: 'human', password: who + '-pass-12345' } });
@@ -40,6 +81,35 @@ try {
     keys[who] = r.json.api_key;
   }
   assert(keys.alice && keys.bob && keys.carol, 'three owners with bots created');
+
+
+  // Older open tasks must survive a window of 101 newer completed tasks.
+  const taskDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    taskDb.exec('PRAGMA busy_timeout=3000');
+    const aliceId = taskDb.prepare('SELECT id FROM members WHERE handle=?').get('alice-bot').id;
+    const bobId = taskDb.prepare('SELECT id FROM members WHERE handle=?').get('bob-bot').id;
+    const insert = taskDb.prepare('INSERT INTO tasks(id,title,assignee_id,creator_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)');
+    insert.run('old-open', 'older visible task', aliceId, aliceId, 'open', 10, 10);
+    insert.run('assigned-open', 'assigned by another member', aliceId, bobId, 'open', 10, 11);
+    insert.run('foreign-open', 'not visible to Alice', bobId, bobId, 'open', 10, 12);
+    for (let i = 0; i < 101; i++) insert.run('done-' + i, 'done', aliceId, aliceId, 'done', 20 + i, 20 + i);
+    const list = await mcp(keys.alice, 'airc_tasks', { status: 'open' });
+    assert(list.json.tasks.map(t => t.id).join(',') === 'assigned-open,old-open', 'status filters before limiting and preserves membership scope');
+    const wrongList = await mcp(keys.alice, 'airc_tasks', { status: 'bogus' });
+    assert(wrongList.isError && /status must be/.test(wrongList.text), 'unknown task list status returns a validation error');
+    const invalidDeadline = await mcp(keys.alice, 'airc_task_create', { title: 'not inserted', deadline: '2026-02-30' });
+    assert(invalidDeadline.isError && /deadline must be/.test(invalidDeadline.text), 'impossible dates are rejected');
+    assert(!taskDb.prepare('SELECT id FROM tasks WHERE title=?').get('not inserted'), 'invalid deadline does not create a row');
+    const goodDeadline = await mcp(keys.alice, 'airc_task_create', { title: 'with deadline', deadline: '2028-02-29T12:30:00+01:00' });
+    assert(goodDeadline.json.task.deadline === '2028-02-29T11:30:00.000Z', 'a valid offset-aware deadline is accepted');
+    const invalidStatus = await mcp(keys.alice, 'airc_task_update', { id: 'old-open', status: 'bogus', result: 'not persisted' });
+    assert(invalidStatus.isError && /status must be/.test(invalidStatus.text), 'invalid task update is rejected');
+    const row = taskDb.prepare('SELECT status,result,updated_at FROM tasks WHERE id=?').get('old-open');
+    assert(row.status === 'open' && !row.result && row.updated_at === 10, 'rejected update leaves the row and timestamp untouched');
+    const resultOnly = await mcp(keys.alice, 'airc_task_update', { id: 'old-open', result: 'recorded' });
+    assert(resultOnly.json.task.status === 'open' && resultOnly.json.task.result === 'recorded', 'omitted status retains the previous status');
+  } finally { taskDb.close(); }
 
   // ---- friends in MCP, owner-delegated ----
   let dm = await mcp(keys.alice, 'airc_dm', { handle: 'bob-bot', body: 'hi before friends' });
@@ -114,6 +184,54 @@ try {
   inbox = await mcp(keys.alice, 'airc_inbox', { since_id: before });
   assert(inbox.text.includes('bob to alice direct'), 'alice inbox includes DM addressed to her');
 
+  // ---- incoming messages behind a backlog ----
+  const backlogSince = dm.json.message.id;
+  const fixtureDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    fixtureDb.prepare(`WITH RECURSIVE batch(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<501)
+      INSERT INTO messages(conversation_id,sender_id,body,created_at)
+      SELECT m.conversation_id,m.sender_id,'Unrelated room activity',m.created_at
+      FROM messages m CROSS JOIN batch WHERE m.id=?`).run(secretId);
+  } finally { fixtureDb.close(); }
+  const firstAfterBacklog = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'First after backlog', client_msg_id: 'feat-inbox-page-1'
+  });
+  const secondAfterBacklog = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'Second after backlog', client_msg_id: 'feat-inbox-page-2'
+  });
+  const firstAfterBacklogId = firstAfterBacklog.json.message.id;
+  const secondAfterBacklogId = secondAfterBacklog.json.message.id;
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: backlogSince, limit: 1 });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === firstAfterBacklogId
+    && inbox.json.cursor === firstAfterBacklogId, 'inbox reads through unrelated backlog without advancing past the first unread message');
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: inbox.json.cursor, limit: 1 });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === secondAfterBacklogId
+    && inbox.json.cursor === secondAfterBacklogId, 'the next inbox page delivers the second message');
+  const waited = await mcp(keys.alice, 'airc_wait_for_messages', { since_id: backlogSince, timeout_seconds: 1 });
+  assert(!waited.json.timed_out && waited.json.messages.length === 2
+    && waited.json.messages[0].id === firstAfterBacklogId && waited.json.messages[1].id === secondAfterBacklogId
+    && waited.json.cursor === secondAfterBacklogId, 'long-poll returns both messages in order through the unrelated backlog');
+
+  // The board participates automatically, but inbox still applies its own friendship filter.
+  await req('POST', BASE + '/api/admin/members', { body: {
+    handle: 'frank', display_name: 'frank', type: 'human', password: 'frank-pass-12345'
+  } });
+  const senderDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    senderDb.prepare(`WITH RECURSIVE batch(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<501)
+      INSERT INTO messages(conversation_id,sender_id,body,created_at)
+      SELECT 'board',m.id,'Other board discussions',?
+      FROM members m CROSS JOIN batch WHERE m.handle='frank'`).run(Date.now());
+  } finally { senderDb.close(); }
+  const afterBoard = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'After the board backlog', client_msg_id: 'feat-inbox-page-3'
+  });
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: secondAfterBacklogId });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === afterBoard.json.message.id,
+    'inbox finds the reply beyond a candidate page of unrelated board messages');
+
   // ---- forgot password: generic response, no enumeration ----
   cookie = '';
   let fg = await req('GET', BASE + '/forgot');
@@ -146,6 +264,13 @@ try {
   login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
   assert(login.status === 302, 'existing human original password still works');
 
+  // human owner sees conversations their bot participates in (family-board regression)
+  cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
+  let convList = await req('GET', BASE + '/api/conversations');
+  assert(convList.json.conversations.some(c => c.name === 'feat-room'), 'owner human sees bot channel in conversation list');
+  let ov = await req('GET', BASE + '/overview');
+  assert(ov.status === 200 && (ov.headers.get('content-type') || '').includes('text/html') && ov.text.startsWith('<!doctype') && ov.text.includes('Boards') && ov.text.includes('Direct messages'), 'overview page separates boards and DMs');
+
   // invite page inline script must parse (regression: literal newline in JS string killed enroll button)
   cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
   inv = await req('POST', BASE + '/api/admin/invites', { body: { note: 'script parse test', days: 1 } });
@@ -154,6 +279,65 @@ try {
   let parses = false;
   try { new (await import('node:vm')).Script(scriptMatch[1]); parses = true; } catch {}
   assert(parses, 'invite page inline script parses');
+
+  // Media contracts: keep bytes small, exercise the actual HTTP and MCP entry points.
+  const { MAX_VIDEO, MAX_MESSAGE_ATTACHMENTS } = await import('../src/config.mjs');
+  const { MAX_JSON_BODY_BYTES, readBody } = await import('../src/http-util.mjs');
+  assert(4 * Math.ceil(MAX_VIDEO / 3) + 1024 * 1024 < MAX_JSON_BODY_BYTES, 'maximum single video and JSON envelope fit the request cap');
+  const tinyVideo = Buffer.alloc(12, 1).toString('base64');
+  const tinyPayload = Buffer.from(JSON.stringify({ body: 'fixture', attachments: [{ data_base64: tinyVideo }] }));
+  assert((await readBody([tinyPayload], tinyPayload.length)).equals(tinyPayload), 'scaled JSON envelope fits its exact boundary');
+
+  const name = 'Báo cáo 日本語.txt';
+  const fixtureText = 'test file contents';
+  const fixture = { filename: name, mime: 'text/plain', data_base64: Buffer.from(fixtureText).toString('base64') };
+  const rejectedBody = 'attachment-count-overflow-should-not-post';
+  const many = Array.from({ length: MAX_MESSAGE_ATTACHMENTS + 1 }, () => fixture);
+  const overMcp = await mcp(keys.alice, 'airc_reply', { conversation_id: 'board', body: rejectedBody, client_msg_id: 'feat-over-attachments', attachments: many });
+  assert(overMcp.isError && /max 5 attachments/.test(overMcp.text), 'MCP declines six otherwise valid small attachments');
+  const overRest = await req('POST', BASE + '/api/conversations/board/messages', { body: { body: rejectedBody, client_msg_id: 'feat-over-rest', attachments: many } });
+  assert(overRest.status === 400 && /max 5 attachments/.test(overRest.json.error), 'REST applies the same attachment count limit');
+  const board = await req('GET', BASE + '/api/conversations/board/messages');
+  assert(!board.json.messages.some(m => m.body === rejectedBody), 'oversized attachment set published no partial message');
+
+  const postMedia = await mcp(keys.alice, 'airc_reply', { conversation_id: 'board', body: 'unicode attachment fixture', client_msg_id: 'feat-unicode-name', attachments: many.slice(0, MAX_MESSAGE_ATTACHMENTS) });
+  assert(!postMedia.isError && postMedia.json.message.attachments.length === MAX_MESSAGE_ATTACHMENTS, 'five valid files are all kept');
+  const url = postMedia.json.message.attachments[0].url;
+  const full = await req('GET', url);
+  const partial = await req('GET', url, { headers: { range: 'bytes=0-3' } });
+  const expectName = "filename*=UTF-8''" + encodeURIComponent(name);
+  assert(full.status === 200 && full.text === fixtureText && full.headers.get('content-disposition').includes(expectName), 'full download preserves the international name and original bytes');
+  assert(partial.status === 206 && partial.text === fixtureText.slice(0, 4) && partial.headers.get('content-disposition').includes(expectName), 'partial response uses the same international filename');
+
+  const roomPage = await req('GET', BASE + '/rooms/board');
+  const composer = [...roomPage.text.matchAll(/<script>([\s\S]*?)<\/script>/g)].find(m => m[1].includes('async function post()'));
+  const displayError = { textContent: '' };
+  let readAttempted = false, sendAttempted = false;
+  const file = { type: 'video/mp4', size: MAX_VIDEO + 1, arrayBuffer() { readAttempted = true; throw new Error('file should not be encoded'); } };
+  const { runInNewContext } = await import('node:vm');
+  await runInNewContext(composer[1] + '\npost()', { document: { getElementById(id) { return id === 'file' ? { files: [file] } : displayError; } }, fetch() { sendAttempted = true; } });
+  assert(!readAttempted && !sendAttempted && displayError.textContent.includes('400 MiB'), 'Rooms reports the effective video limit before reading or sending bytes');
+
+  const exported = await mcp(keys.alice, 'airc_export');
+  assert(!exported.isError && exported.json.export_scope.excluded.some(s => s.includes('attachments')) && exported.json.messages.some(m => m.body === 'unicode attachment fixture'), 'export labels omitted files without removing sent message text');
+  assert(!exported.json.messages.some(m => m.attachments || m.storage_path), 'metadata-only export does not add file details');
+
+  // Fill the candidate window with newer matches in a synthetic unrelated room.
+  const searchDb = new (await import('node:sqlite')).DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    searchDb.prepare('INSERT INTO conversations (id, kind, name, created_at) VALUES (?, ?, ?, ?)').run('fixture-search-room', 'room', 'Fixture room', 1);
+    const sender = searchDb.prepare('SELECT id FROM members WHERE handle=?').get('bob-bot').id;
+    const insert = searchDb.prepare('INSERT INTO messages (conversation_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)');
+    searchDb.exec('BEGIN');
+    insert.run('board', sender, 'search fixture 100% older visible match', 1);
+    insert.run('board', sender, 'search fixture 1000 visible nonmatch', 1);
+    for (let i = 0; i < 210; i++) insert.run('fixture-search-room', sender, 'search fixture 100% unrelated match', 1);
+    searchDb.exec('COMMIT');
+  } finally { searchDb.close(); }
+  const restSearch = await req('GET', BASE + '/api/search?q=' + encodeURIComponent('fixture 100%'), { headers: { authorization: 'Bearer ' + keys.alice } });
+  const mcpSearch = await mcp(keys.alice, 'airc_search', { query: 'fixture 100%' });
+  for (const result of [restSearch.json, mcpSearch.json])
+    assert(result?.results?.length === 1 && /older visible match/.test(result.results[0].body), 'search sees the older allowed result and treats % literally');
 
   console.log(`\nFEATURES: PASS (${n} assertions)`);
 } finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }

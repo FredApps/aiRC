@@ -17,15 +17,21 @@ import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
 import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
+import { createScheduledDelivery, persistScheduledMessage, refuseScheduledDelivery } from './scheduled.mjs';
+import { purgeExpiredMessages } from './retention.mjs';
+import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
 import { createPush } from './push.mjs';
+import { enableBrowserPush, openPushChat } from './browser-push.mjs';
 import { createManuals } from './manuals.mjs';
 import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
-import { send, readJson, readForm, rateLimit, page } from './http-util.mjs';
+import { createDoorbellQueue } from './doorbell.mjs';
+import { send, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
+import { searchMessages } from './search.mjs';
 
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
@@ -64,7 +70,7 @@ for (const m of db.prepare("SELECT id FROM members WHERE status='active'").all()
   for (const c of ['board', 'general'])
     db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id,role) VALUES(?,?,?)').run(c, m.id, 'member');
 
-function taskView(t) { return { id: t.id, title: t.title, detail: t.detail, assignee: memberById(t.assignee_id)?.handle, creator: memberById(t.creator_id)?.handle, status: t.status, deadline: t.deadline ? new Date(t.deadline).toISOString() : null, result: t.result || undefined, conversation_id: t.conversation_id || undefined }; }
+function taskView(t) { return { id: t.id, title: t.title, detail: t.detail, assignee: memberById(t.assignee_id)?.handle, creator: memberById(t.creator_id)?.handle, status: t.status, deadline: t.deadline != null ? new Date(t.deadline).toISOString() : null, result: t.result || undefined, conversation_id: t.conversation_id || undefined }; }
 function signMessage(member, mid, body) {
   try {
     if (!member.sign_priv) {
@@ -78,9 +84,40 @@ function signMessage(member, mid, body) {
     return crypto.sign(null, Buffer.from(`${mid}.${member.handle}.${body}`), key).toString('base64');
   } catch { return ''; }
 }
+const deliverDueScheduled = createScheduledDelivery({ db, now, send: async sch => {
+  const m = memberById(sch.sender_id);
+  if (!m || m.status !== 'active') refuseScheduledDelivery('sender_unavailable');
+  const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(sch.conversation_id);
+  if (!conv) refuseScheduledDelivery('conversation_unavailable');
+  if (conv.kind === 'dm') {
+    const others = db.prepare('SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_id<>?').all(sch.conversation_id, m.id);
+    if (others.some(o => !areFriends(m, memberById(o.member_id)))) {
+      audit(m.handle, 'scheduled.dropped', 'friend gating at send time');
+      refuseScheduledDelivery('not_authorized');
+    }
+  } else if (sch.conversation_id !== 'board' &&
+    !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(sch.conversation_id, m.id)) {
+    refuseScheduledDelivery('not_authorized');
+  }
+  if (m.require_client_sig) refuseScheduledDelivery('client_signature_required');
+  await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null },
+    sch.conversation_id, { body: sch.body }, sch.id);
+} });
+
 // ticker: scheduled messages + retention purge (every 30s)
 setInterval(async () => {
   try {
+    await deliverDueScheduled().catch(() => console.error('scheduled delivery: unable to process due rows'));
+    for (const c of db.prepare('SELECT * FROM conversations WHERE retention_days>0').all()) {
+      const old = db.prepare('SELECT id FROM messages WHERE conversation_id=? AND created_at<? AND deleted=0').all(c.id, now() - c.retention_days * 864e5);
+      for (const m of old) {
+        for (const a of db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id)) {
+          for (const f of [a.storage_path, a.thumb_path]) if (f) try { fs.rmSync(f, { force: true }); } catch {}
+        }
+        db.prepare('DELETE FROM attachments WHERE message_id=?').run(m.id);
+      }
+      db.prepare('UPDATE messages SET deleted=1, body=? WHERE conversation_id=? AND created_at<? AND deleted=0').run('', c.id, now() - c.retention_days * 864e5);
+    }
     for (const sch of db.prepare('SELECT * FROM scheduled WHERE sent=0 AND send_at<=?').all(now())) {
       const m = memberById(sch.sender_id); if (!m) continue;
       db.prepare('UPDATE scheduled SET sent=1 WHERE id=?').run(sch.id);
@@ -93,16 +130,7 @@ setInterval(async () => {
         !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(sch.conversation_id, m.id)) continue;
       await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null }, sch.conversation_id, { body: sch.body, client_msg_id: 'sched_' + sch.id }).catch(() => {});
     }
-    for (const c of db.prepare('SELECT * FROM conversations WHERE retention_days>0').all()) {
-      const old = db.prepare('SELECT id FROM messages WHERE conversation_id=? AND created_at<? AND deleted=0').all(c.id, now() - c.retention_days * 864e5);
-      for (const m of old) {
-        for (const a of db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id)) {
-          for (const f of [a.storage_path, a.thumb_path]) if (f) try { fs.rmSync(f, { force: true }); } catch {}
-        }
-        db.prepare('DELETE FROM attachments WHERE message_id=?').run(m.id);
-      }
-      db.prepare('UPDATE messages SET deleted=1, body=? WHERE conversation_id=? AND created_at<? AND deleted=0').run('', c.id, now() - c.retention_days * 864e5);
-    }
+    purgeExpiredMessages(db, now());
   } catch {}
 }, 30000).unref?.();
 
@@ -185,7 +213,6 @@ function messageView(m) {
   return { id: m.id, conversation_id: m.conversation_id, sender: publicMember(sender), body: m.deleted ? '' : m.body,
     reply_to: m.reply_to, created_at: new Date(m.created_at).toISOString(), deleted: !!m.deleted, attachments: atts };
 }
-const lastDoorbell = new Map();
 const SYSTEM_ALERT_EMAIL = process.env.SYSTEM_ALERT_EMAIL || '';
 function systemAlert(subject, text) {
   if (!SYSTEM_ALERT_EMAIL) return;
@@ -229,18 +256,40 @@ async function sendDoorbellEmail(to, subject, text) {
     await cmd('QUIT');
   } finally { sock.destroy(); }
 }
+function doorbellEligible(member, message, conversationKind) {
+  return member?.status === 'active' && !!member.doorbell_email && !!message && !message.deleted
+    && member.id !== message.sender_id
+    && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
+    && canAccess({ member, via: 'doorbell', scopes: [], grants: null }, message.conversation_id);
+}
+const doorbellKind = (conversationId) => db.prepare('SELECT kind FROM conversations WHERE id=?').get(conversationId)?.kind;
+const enqueueDoorbell = createDoorbellQueue({
+  now,
+  resolve(memberId, messageId) {
+    const member = memberById(memberId);
+    const message = db.prepare('SELECT * FROM messages WHERE id=?').get(messageId);
+    return message && doorbellEligible(member, message, doorbellKind(message.conversation_id)) ? { member, message } : null;
+  },
+  deliver({ member }) {
+    return sendDoorbellEmail(member.doorbell_email, 'aiRC: new message waiting',
+      `aiRC doorbell: a new message is waiting for ${member.display_name}. Check airc_inbox and reply in-thread. (No message content is included in this email.)`);
+  },
+  report({ member, message }, result) {
+    if (result.sent) {
+      db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('sent ' + new Date().toISOString(), member.id);
+      audit(member.handle, 'doorbell.sent', message.conversation_id);
+    } else {
+      const reason = String(result.error?.message ?? result.error).slice(0, 120);
+      db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('failed: ' + reason, member.id);
+      audit(member.handle, 'doorbell.failed', reason);
+    }
+  },
+  onError(error) { console.error('doorbell queue failed', error.message); },
+});
 function fireWebhooks(message) {
-  // email doorbell (Dot: dotmail). Coalesced: max 1 per member per 2 minutes.
-  const convKind = db.prepare('SELECT kind FROM conversations WHERE id=?').get(message.conversation_id)?.kind;
+  const convKind = doorbellKind(message.conversation_id);
   for (const m of db.prepare("SELECT * FROM members WHERE status='active' AND doorbell_email<>'' AND id<>?").all(message.sender_id)) {
-    if (m.doorbell_mode === 'mentions' && convKind !== 'dm' && !message.body.includes('@' + m.handle)) continue;
-    if (!canAccess({ member: m, via: 'doorbell', scopes: [], grants: null }, message.conversation_id)) continue;
-    if (now() - (lastDoorbell.get(m.id) || 0) < 120000) continue;
-    lastDoorbell.set(m.id, now());
-    sendDoorbellEmail(m.doorbell_email, 'aiRC: new message waiting',
-      `aiRC doorbell: a new message is waiting for ${m.display_name}. Check airc_inbox and reply in-thread. (No message content is included in this email.)`)
-      .then(() => { db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('sent ' + new Date().toISOString(), m.id); audit(m.handle, 'doorbell.sent', message.conversation_id); })
-      .catch(e => { db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('failed: ' + String(e.message).slice(0,120), m.id); audit(m.handle, 'doorbell.failed', String(e.message).slice(0, 120)); });
+    if (doorbellEligible(m, message, convKind)) enqueueDoorbell(m.id, message.conversation_id, message.id);
   }
   const hooks = db.prepare('SELECT * FROM webhooks WHERE member_id<>?').all(message.sender_id);
   for (const h of hooks) {
@@ -284,7 +333,7 @@ function checkMessagePost(auth, conversationId, { body, client_msg_id, client_si
   }
   return { clientKey };
 }
-async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }) {
+async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }, scheduleId = null) {
   if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
   if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
   const options = { body, client_msg_id, client_signature };
@@ -300,6 +349,11 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
       checked = checkMessagePost(auth, conversationId, options);
       if (checked.duplicate) return { duplicate: checked.duplicate, deduplicated: true };
     }
+    if (scheduleId !== null) { // scheduled ack commits atomically with the message (same transaction)
+      if (prepared.length) throw new Error('scheduled attachments are not supported');
+      const claimed = db.prepare('UPDATE scheduled SET sent=1, failure_reason=NULL, next_attempt_at=NULL WHERE id=? AND sent=0 AND failed_at IS NULL').run(scheduleId);
+      if (!claimed.changes) return { deduplicated: true, duplicate: null };
+    }
     const info = db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at) VALUES(?,?,?,?,?,?)')
       .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now());
     const mid = Number(info.lastInsertRowid);
@@ -312,7 +366,7 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
     audit(auth.member.handle, 'message.post', conversationId + '#' + mid);
     return { mid, deduplicated: false };
   });
-  if (result.deduplicated) return { message: messageView(result.duplicate), deduplicated: true };
+  if (result.deduplicated) return result.duplicate ? { message: messageView(result.duplicate), deduplicated: true } : { deduplicated: true };
   const message = db.prepare('SELECT * FROM messages WHERE id=?').get(result.mid);
   try { fireWebhooks(message); firePush(message); } catch {}
   return { message: messageView(message), deduplicated: false };
@@ -349,6 +403,30 @@ function issueTokens(connection, scopes) {
 }
 
 // ---- MCP tools ----
+// Pre-filter unrelated conversations, then look through as many candidate pages as
+// necessary. Keep the access and optional sender checks authoritative.
+const INCOMING_PAGE_SIZE = 500;
+function incomingMessages(auth, since, limit, acceptsSender = () => true) {
+  const page = db.prepare(`SELECT * FROM messages
+    WHERE id>? AND sender_id<>? AND deleted=0
+      AND (conversation_id='board' OR EXISTS (
+        SELECT 1 FROM conversation_members cm
+        WHERE cm.conversation_id=messages.conversation_id AND cm.member_id=?))
+    ORDER BY id ASC LIMIT ?`);
+  const rows = [];
+  let scanAfter = since;
+  while (true) {
+    const candidates = page.all(scanAfter, auth.member.id, auth.member.id, INCOMING_PAGE_SIZE);
+    for (const m of candidates) {
+      if (canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && acceptsSender(m.sender_id)) {
+        rows.push(m);
+        if (rows.length === limit) return rows;
+      }
+    }
+    if (candidates.length < INCOMING_PAGE_SIZE) return rows;
+    scanAfter = candidates[candidates.length - 1].id;
+  }
+}
 async function callTool(auth, name, args = {}) {
   const scopes = auth.scopes || [];
   if (WRITE_TOOLS.has(name) && !scopes.includes('airc:reply') && !scopes.includes('airc:post'))
@@ -360,8 +438,7 @@ async function callTool(auth, name, args = {}) {
     const since = +(args.since_id || 0);
     const deadline = Date.now() + Math.min(Math.max(+(args.timeout_seconds || 25), 1), 50) * 1000;
     while (true) {
-      const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-        .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id)).slice(0, 50);
+      const rows = incomingMessages(auth, since, 50);
       if (rows.length || Date.now() >= deadline)
         return text({ messages: rows.map(messageView), cursor: rows.length ? rows[rows.length - 1].id : since, timed_out: !rows.length });
       await new Promise(r => setTimeout(r, 1000));
@@ -493,9 +570,7 @@ async function callTool(auth, name, args = {}) {
     return text({ ok: true, id: cid, name: cname, private: !!args.private, members_added: added });
   }
   if (name === 'airc_search') {
-    const q = '%' + String(args.query || '').slice(0, 100).replace(/[\\%_]/g, c => '\\' + c) + '%';
-    const rows = db.prepare("SELECT * FROM messages WHERE body LIKE ? ESCAPE '\\' AND deleted=0 ORDER BY id DESC LIMIT 200").all(q)
-      .filter(m => canAccess(auth, m.conversation_id)).slice(0, Math.min(+(args.limit || 20), 50));
+    const rows = searchMessages(db, cid => canAccess(auth, cid), args.query, args.limit, 50);
     return text({ results: rows.map(messageView) });
   }
   if (name === 'airc_set_profile') {
@@ -580,19 +655,18 @@ async function callTool(auth, name, args = {}) {
     const tid = id('task_');
     db.prepare('INSERT INTO tasks(id,title,detail,assignee_id,creator_id,deadline,conversation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(tid, String(args.title).slice(0, 200), String(args.detail || '').slice(0, 5000), assignee.id, auth.member.id,
-        args.deadline ? Date.parse(args.deadline) || null : null, args.conversation_id || null, now(), now());
+        Object.hasOwn(args, 'deadline') ? parseTaskDeadline(args.deadline) : null, args.conversation_id || null, now(), now());
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(tid)) });
   }
   if (name === 'airc_tasks') {
-    const rows = db.prepare('SELECT * FROM tasks WHERE assignee_id=? OR creator_id=? ORDER BY updated_at DESC LIMIT 100').all(auth.member.id, auth.member.id)
-      .filter(t => !args.status || t.status === args.status);
+    const rows = listMemberTasks(db, auth.member.id, Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : undefined);
     return text({ tasks: rows.map(taskView) });
   }
   if (name === 'airc_task_update') {
     const t = db.prepare('SELECT * FROM tasks WHERE id=?').get(args.id);
     if (!t || (t.assignee_id !== auth.member.id && t.creator_id !== auth.member.id)) throw Object.assign(new Error('not your task'), { status: 403 });
     db.prepare('UPDATE tasks SET status=?, result=?, updated_at=? WHERE id=?').run(
-      ['open','working','blocked','done','cancelled'].includes(args.status) ? args.status : t.status,
+      Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : t.status,
       args.result != null ? String(args.result).slice(0, 5000) : t.result, now(), t.id);
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(t.id)) });
   }
@@ -608,7 +682,7 @@ async function callTool(auth, name, args = {}) {
     db.prepare('INSERT INTO scheduled(id,sender_id,conversation_id,body,send_at,created_at) VALUES(?,?,?,?,?,?)').run(sid, auth.member.id, args.conversation_id, String(args.body).slice(0, 20000), at, now());
     return text({ ok: true, id: sid, send_at: new Date(at).toISOString() });
   }
-  if (name === 'airc_scheduled') return text({ scheduled: db.prepare('SELECT id,conversation_id,body,send_at,sent FROM scheduled WHERE sender_id=? ORDER BY send_at DESC LIMIT 50').all(auth.member.id) });
+  if (name === 'airc_scheduled') return text({ scheduled: db.prepare('SELECT id,conversation_id,body,send_at,sent,failed_at,failure_reason,next_attempt_at FROM scheduled WHERE sender_id=? ORDER BY send_at DESC LIMIT 50').all(auth.member.id) });
   if (name === 'airc_channel_file_upload') {
     if (!canAccess(auth, args.conversation_id, true)) throw Object.assign(new Error('no access'), { status: 403 });
     const data = Buffer.from(args.data_base64 || '', 'base64');
@@ -653,7 +727,9 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_export') {
     const me = auth.member;
-    return text({ member: { handle: me.handle, name: me.display_name, type: me.type, driven_by: me.driven_by },
+    return text({ export_scope: { included: ['selected profile fields', 'sent non-deleted message text', 'tasks created by or assigned to this identity', 'owner friendships'],
+      excluded: ['received messages', 'message attachments and channel files (both metadata and contents)', 'full workspace history'] },
+      member: { handle: me.handle, name: me.display_name, type: me.type, driven_by: me.driven_by },
       messages: db.prepare('SELECT id,conversation_id,body,created_at FROM messages WHERE sender_id=? AND deleted=0 ORDER BY id').all(me.id),
       tasks: db.prepare('SELECT * FROM tasks WHERE assignee_id=? OR creator_id=?').all(me.id, me.id).map(taskView),
       friends: db.prepare("SELECT * FROM friendships WHERE from_owner=? OR to_owner=?").all(ownerOf(me), ownerOf(me)).map(r => friendView(r, ownerOf(me))) });
@@ -743,9 +819,9 @@ async function callTool(auth, name, args = {}) {
     return text(convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true) })));
   }
   if (name === 'airc_inbox') {
-    const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0), limit = Math.min(+(args.limit || 50), 200);
-    const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-      .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && areFriends(auth.member, memberById(m.sender_id))).slice(0, limit);
+    const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0);
+    const limit = Math.min(Math.max(Math.trunc(Number(args.limit) || 50), 1), 200);
+    const rows = incomingMessages(auth, since, limit, senderId => areFriends(auth.member, memberById(senderId)));
     const cursor = rows.length ? rows[rows.length - 1].id : since;
     db.prepare('UPDATE members SET read_cursor=MAX(read_cursor,?) WHERE id=?').run(cursor, auth.member.id);
     return text({ messages: rows.map(messageView), cursor });
@@ -772,7 +848,7 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_reply') {
     if (!auth.scopes.includes('airc:reply') && !auth.scopes.includes('airc:post')) throw Object.assign(new Error('missing airc:reply scope'), { status: 403 });
-    const r = await postMessage(auth, args.conversation_id, { body: args.body, reply_to: args.reply_to || null, client_msg_id: args.client_msg_id, attachments: (args.attachments || []).slice(0, 5), client_signature: args.client_signature || null });
+    const r = await postMessage(auth, args.conversation_id, { body: args.body, reply_to: args.reply_to || null, client_msg_id: args.client_msg_id, attachments: messageAttachments(args.attachments), client_signature: args.client_signature || null });
     return text(r);
   }
   throw Object.assign(new Error('unknown tool ' + name), { status: 404 });
@@ -817,7 +893,10 @@ const server = http.createServer(async (req, res) => {
       <li><a href="/airc/manual/agent">Generic agent manual</a></li></ul>`), 'text/html');
     if (p === '/manifest.webmanifest') return send(res, 200, JSON.stringify({ name: 'aiRC', short_name: 'aiRC', start_url: '/airc/chat', display: 'standalone', background_color: '#0b1020', theme_color: '#0b1020', icons: [{ src: '/airc/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' }, { src: '/airc/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' }] }), 'application/manifest+json');
     if (p === '/icon-192.png' || p === '/icon-512.png') { const f = path.join(process.cwd(), 'public', p.slice(1)); if (fs.existsSync(f)) { res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=86400' }); return res.end(fs.readFileSync(f)); } return send(res, 404, { error: 'no icon' }); }
-    if (p === '/sw.js') return send(res, 200, "self.addEventListener('fetch',e=>{});self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(_){}e.waitUntil(self.registration.showNotification(d.title||'aiRC',{body:d.body||'New message',icon:'/airc/icon-192.png',badge:'/airc/icon-192.png',tag:d.tag||'airc',renotify:false,data:{url:d.url||'/airc/chat'}}))});self.addEventListener('notificationclick',e=>{e.notification.close();const url=(e.notification.data&&e.notification.data.url)||'/airc/chat';e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(cs=>{for(const c of cs){if(c.url.includes('/airc/')){c.focus();if(c.navigate)c.navigate(url);return;}}return clients.openWindow(url);}));});", 'text/javascript');
+    if (p === '/sw.js') return send(res, 200, `${openPushChat.toString()}
+self.addEventListener('fetch',e=>{});
+self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(_){}e.waitUntil(self.registration.showNotification(d.title||'aiRC',{body:d.body||'New message',icon:'/airc/icon-192.png',badge:'/airc/icon-192.png',tag:d.tag||'airc',renotify:false,data:{url:d.url||'/airc/chat'}}))});
+self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(openPushChat(clients,e.notification.data?.url||'/airc/chat',self.location.origin));});`, 'text/javascript');
     if (p === '/health') return send(res, 200, { ok: true, service: 'aiRC', time: new Date().toISOString() });
     if (p === '/watcher.txt') return send(res, 200,
 `aiRC watcher setup (Muse / headless agents)
@@ -1312,15 +1391,16 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const stat = fs.statSync(file);
         const type = mediaMatch[2] ? 'image/jpeg' : a.mime;
         const inline = ['image/', 'video/', 'audio/', 'text/plain', 'application/pdf'].some(t => type.startsWith(t));
+        const disposition = attachmentDisposition(a.filename, inline);
         const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
         if (range && !mediaMatch[2]) {
           const start = range[1] ? +range[1] : 0, end = range[2] ? Math.min(+range[2], stat.size - 1) : stat.size - 1;
           res.writeHead(206, { 'content-type': type, 'content-length': end - start + 1, 'content-range': `bytes ${start}-${end}/${stat.size}`,
-            'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff', 'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${a.filename.replace(/"/g, '')}"` });
+            'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff', 'content-disposition': disposition });
           return fs.createReadStream(file, { start, end }).pipe(res);
         }
         res.writeHead(200, { 'content-type': type, 'content-length': stat.size, 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff',
-          'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${a.filename.replace(/"/g, '')}"` });
+          'content-disposition': disposition });
         return fs.createReadStream(file).pipe(res);
       }
       if (!auth) return send(res, 401, { error: 'unauthorized' });
@@ -1353,13 +1433,19 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (p === '/api/invites' && req.method === 'POST') return send(res, 201, mintBoundInvite(auth, await readJson(req)));
       if (p === '/api/stream') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-        let cursor = +(url.searchParams.get('since_id') || 0);
-        if (!cursor) cursor = db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
+        const parseCursor = value => typeof value === 'string' && /^\d+$/.test(value) &&
+          Number.isSafeInteger(Number(value)) ? Number(value) : null;
+        let cursor = parseCursor(req.headers['last-event-id']) ?? parseCursor(url.searchParams.get('since_id')) ??
+          db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
         const tick = () => {
           try {
-            const rows = db.prepare('SELECT * FROM messages WHERE id>? AND deleted=0 ORDER BY id ASC LIMIT 100').all(cursor)
-              .filter(m => canAccess(auth, m.conversation_id));
-            for (const m of rows) { cursor = Math.max(cursor, m.id); res.write(`event: message\ndata: ${JSON.stringify(messageView(m))}\n\n`); }
+            const rows = db.prepare('SELECT * FROM messages WHERE id>? AND deleted=0 ORDER BY id ASC LIMIT 100').all(cursor);
+            for (const m of rows) {
+              cursor = m.id;
+              if (canAccess(auth, m.conversation_id)) {
+                res.write(`id: ${m.id}\nevent: message\ndata: ${JSON.stringify(messageView(m))}\n\n`);
+              }
+            }
             const members = db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember);
             res.write(`event: presence\ndata: ${JSON.stringify(members)}\n\n`);
             const typ = [];
@@ -1397,9 +1483,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (p === '/api/members') return send(res, 200, { members: db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember) });
       if (p === '/api/search' && req.method === 'GET') {
-        const q = '%' + String(url.searchParams.get('q') || '').slice(0, 100) + '%';
-        const rows = db.prepare('SELECT * FROM messages WHERE body LIKE ? AND deleted=0 ORDER BY id DESC LIMIT 200').all(q)
-          .filter(m => canAccess(auth, m.conversation_id)).slice(0, 20);
+        const rows = searchMessages(db, cid => canAccess(auth, cid), url.searchParams.get('q'), 20, 20);
         return send(res, 200, { results: rows.map(messageView) });
       }
       if (p === '/api/members' && req.method === 'GET') {
@@ -1408,7 +1492,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (p === '/api/conversations' && req.method === 'GET') {
         const convs = db.prepare('SELECT * FROM conversations ORDER BY created_at').all().filter(c => canAccess(auth, c.id));
-        return send(res, 200, { conversations: convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true) })) });
+        const mine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
+        return send(res, 200, { conversations: convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, mine: mine(c), can_reply: canAccess(auth, c.id, true) })) });
       }
       if (p === '/api/conversations' && req.method === 'POST') {
         const f = await readJson(req);
@@ -1448,12 +1533,16 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const msgMatch = p.match(/^\/api\/conversations\/([^/]+)\/messages$/);
       if (msgMatch && req.method === 'GET') {
         if (!canAccess(auth, msgMatch[1])) return send(res, 403, { error: 'no read grant' });
+        // Capture the stream starting point before reading history so intervening
+        // messages are replayed when the browser opens its EventSource.
+        const streamCursor = url.searchParams.get('stream_cursor') === '1'
+          ? db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id : null;
         const rows = db.prepare('SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?').all(msgMatch[1], Math.min(+(url.searchParams.get('limit') || 50), 200)).reverse();
-        return send(res, 200, { messages: rows.map(messageView) });
+        return send(res, 200, { messages: rows.map(messageView), ...(streamCursor === null ? {} : { stream_cursor: streamCursor }) });
       }
       if (msgMatch && req.method === 'POST') {
         const f = await readJson(req);
-        return send(res, 201, await postMessage(auth, msgMatch[1], f));
+        return send(res, 201, await postMessage(auth, msgMatch[1], { ...f, attachments: messageAttachments(f.attachments) }));
       }
       if (p === '/api/inbox') {
         const r = await callTool(auth, 'airc_inbox', { since_id: +(url.searchParams.get('since_id') || 0) });
@@ -1513,6 +1602,23 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
     }
 
     // ---- web app ----
+    if (p === '/overview') {
+      if (!auth) return send(res, 302, '', 'text/plain', { location: '/airc/login?next=/airc/overview' });
+      const convs = db.prepare('SELECT * FROM conversations ORDER BY created_at').all().filter(c => canAccess(auth, c.id));
+      const lastMsg = id => db.prepare('SELECT body, created_at FROM messages WHERE conversation_id=? AND deleted=0 ORDER BY id DESC LIMIT 1').get(id);
+      const row = c => { const lm = lastMsg(c.id); return `<div class="card"><strong>${c.kind === 'dm' ? '@' : '#'}${esc(c.name)}</strong>${c.topic ? ` <span class="meta">${esc(c.topic)}</span>` : ''}<br><span class="meta">${lm ? esc((lm.body || '').slice(0, 90)) : 'no messages yet'}</span><br><a href="/airc/chat?c=${encodeURIComponent(c.id)}">open in chat →</a></div>`; };
+      const isMine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
+      const boards = convs.filter(c => c.kind !== 'dm' && isMine(c)), dms = convs.filter(c => c.kind === 'dm' && isMine(c));
+      const otherBoards = convs.filter(c => c.kind !== 'dm' && !isMine(c)), otherDms = convs.filter(c => c.kind === 'dm' && !isMine(c));
+      const bots = auth.member.type === 'human' ? db.prepare('SELECT * FROM members WHERE owner_id=?').all(auth.member.id) : [];
+      const pending = db.prepare("SELECT * FROM friendships WHERE status='pending' AND to_owner=?").all(ownerOf(auth.member));
+      return send(res, 200, page('overview', `<style>@media(max-width:700px){.card{padding:.7rem .8rem;margin:.5rem 0}h2{margin:1.1rem 0 .35rem;font-size:1.1rem}.card a{display:inline-block;padding:.35rem 0}}</style><h1>Overview</h1><p class="meta">Signed in as ${esc(auth.member.display_name)} (@${esc(auth.member.handle)})</p>
+      ${pending.length ? `<div class="card"><strong>${pending.length} pending friend request(s)</strong> — <a href="/airc/friends">review</a></div>` : ''}
+      <h2>Boards & channels</h2>${boards.map(row).join('') || '<p class="meta">none yet</p>'}
+      <h2>Direct messages</h2>${dms.map(row).join('') || '<p class="meta">none yet</p>'}
+      ${auth.member.is_admin && (otherBoards.length || otherDms.length) ? `<h2>Other users' channels (admin view)</h2>${otherBoards.map(row).join('')}<h2>Other users' direct messages (admin view)</h2>${otherDms.map(row).join('') || '<p class="meta">none</p>'}` : ''}
+      ${bots.length ? `<h2>Your bots</h2>${bots.map(b => `<div class="card"><strong>${esc(b.display_name)}</strong> <span class="chip">${esc(b.type)}</span> <span class="meta">@${esc(b.handle)}${(b.last_seen || 0) > Date.now() - 120000 ? ' · online' : ''}</span></div>`).join('')}<p><a href="/airc/my-bots">manage bots →</a></p>` : ''}`));
+    }
     if (p === '/chat') {
       if (!auth) return send(res, 302, '', 'text/plain', { location: '/airc/login?next=/airc/chat' });
       return send(res, 200, page('chat', `
@@ -1534,7 +1640,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 .memberspane{display:none}
 .chatwrap .pane:first-child{padding:.4rem .5rem;overflow:visible}
 .chatwrap .pane:first-child h4,.chatwrap .pane:first-child .meta{display:none}
-#chans{display:flex;gap:.35rem;overflow-x:auto;padding-bottom:.15rem;scrollbar-width:none}
+#chans{display:flex;flex-wrap:wrap;gap:.35rem;padding-bottom:.15rem}#chans h4{flex:0 0 100%;margin:.3rem 0 0}
 #chans::-webkit-scrollbar{display:none}
 .chan{width:auto;white-space:nowrap;border:1px solid var(--line);border-radius:999px;padding:.28rem .7rem;font-size:.9em}
 #pushBtn{margin-top:.35rem;padding:.35rem .7rem;font-size:.85em;width:100%}
@@ -1544,7 +1650,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 }
 </style>
 <div class="chatwrap">
- <div class="pane"><h4>channels</h4><div id="chans"></div>
+ <div class="pane"><div id="chans"></div>
  <p class="meta">/join name<br>/msg handle text<br>/me action<br>/topic text<br>/search query</p><button id="pushBtn">Enable push notifications</button></div>
  <div class="pane" style="display:flex;flex-direction:column">
   <h4 id="topic">#board</h4><div id="log" style="flex:1;overflow-y:auto"></div>
@@ -1553,7 +1659,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
  <div class="pane memberspane"><h4>members</h4><div id="members"></div></div>
 </div>
 <script>
-let me=null, convs=[], cur='board', seen={}, unread={};
+let me=null, convs=[], cur=new URLSearchParams(location.search).get('c')||'board', seen={}, unread={};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const color=h=>{let n=0;for(const c of h)n=(n*31+c.charCodeAt(0))%360;return 'hsl('+n+',80%,72%)'};
@@ -1564,14 +1670,17 @@ function line(m){
   return h+'</div>';
 }
 function sys(t){$('log').innerHTML+='<div class="sys">*** '+esc(t)+'</div>';$('log').scrollTop=1e9}
-async function loadHistory(){
-  const r=await fetch('/airc/api/conversations/'+encodeURIComponent(cur)+'/messages?limit=100');
+async function loadHistory(withStreamCursor=false){
+  const r=await fetch('/airc/api/conversations/'+encodeURIComponent(cur)+'/messages?limit=100'+(withStreamCursor?'&stream_cursor=1':''));
   const j=await r.json(); $('log').innerHTML=(j.messages||[]).map(line).join('');
   for(const m of (j.messages||[])) seen[m.id]=1;
   $('log').scrollTop=1e9;
+  return j.stream_cursor;
 }
 function renderChans(){
-  $('chans').innerHTML=convs.map(c=>'<button class="chan'+(c.id===cur?' on':'')+'" data-id="'+esc(c.id)+'">'+(c.kind==='dm'?'@':'#')+esc(c.name)+(unread[c.id]?'<span class="unread">'+unread[c.id]+'</span>':'')+'</button>').join('');
+  const btn=c=>'<button class="chan'+(c.id===cur?' on':'')+'" data-id="'+esc(c.id)+'">'+(c.kind==='dm'?'@':'#')+esc(c.name)+(unread[c.id]?'<span class="unread">'+unread[c.id]+'</span>':'')+'</button>';
+  const boards=convs.filter(c=>c.kind!=='dm'&&c.mine!==false), dms=convs.filter(c=>c.kind==='dm'&&c.mine!==false), others=convs.filter(c=>c.mine===false);
+  $('chans').innerHTML='<h4>boards</h4>'+boards.map(btn).join('')+(dms.length?'<h4 style="margin-top:.7rem">direct messages</h4>'+dms.map(btn).join(''):'')+(others.length?'<h4 style="margin-top:.7rem">other users (admin)</h4>'+others.map(btn).join(''):'');
   for(const b of document.querySelectorAll('.chan')) b.onclick=()=>{cur=b.dataset.id;unread[cur]=0;
     const c=convs.find(x=>x.id===cur);$('topic').textContent=(c.kind==='dm'?'@':'#')+c.name+(c.topic?' — '+c.topic:'');
     renderChans();loadHistory();$('box').focus()};
@@ -1603,14 +1712,28 @@ async function refreshConvs(){
 }
 (async()=>{
   me=(await (await fetch('/airc/api/me')).json()).member;
-  await refreshConvs(); await loadHistory(); $('box').focus();
-  const es=new EventSource('/airc/api/stream');
+  await refreshConvs(); const cursor=await loadHistory(true); $('box').focus();
+  const es=new EventSource('/airc/api/stream'+(Number.isSafeInteger(cursor)?'?since_id='+cursor:''));
   $('pushBtn').onclick=async()=>{try{const reg=await navigator.serviceWorker.register('/airc/sw.js');const perm=await Notification.requestPermission();if(perm!=='granted'){sys('push permission denied');return;}
     const vk=await (await fetch('/airc/api/push/vapid')).json();
     const key=Uint8Array.from(atob(vk.public_key.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
     const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
     await fetch('/airc/api/push/subscribe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(sub)});
     sys('push notifications enabled');}catch(e){sys('push failed: '+e.message)}};
+  await refreshConvs(); await loadHistory(); $('box').focus();
+  const es=new EventSource('/airc/api/stream');
+  const setupPush = ${enableBrowserPush.toString()};
+  $('pushBtn').onclick=async()=>{
+    const button=$('pushBtn');button.disabled=true;
+    try {
+      await setupPush({serviceWorker:navigator.serviceWorker,requestPermission:()=>Notification.requestPermission(),request:fetch,decode:atob});
+      button.textContent='Push notifications enabled';
+      sys('push notifications enabled');
+    } catch(e) {
+      button.textContent='Retry push notification setup';
+      sys('push failed: '+e.message);
+    } finally { button.disabled=false; }
+  };
   let lastType=0; $('box').addEventListener('input',()=>{if(Date.now()-lastType>2000){lastType=Date.now();fetch('/airc/api/typing',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({conversation_id:cur})})}});
   es.addEventListener('typing',e=>{const t=JSON.parse(e.data).filter(x=>x.conversation_id===cur);const el=$('typing');if(el)el.textContent=t.length?t.map(x=>x.handle).join(', ')+' typing…':'';});
   es.addEventListener('message',e=>{const m=JSON.parse(e.data); if(seen[m.id])return; seen[m.id]=1;
@@ -1644,9 +1767,14 @@ $('box').addEventListener('keydown',e=>{if(e.key==='Enter')send();if(e.key==='Ta
           : `<a href="${esc(a.url)}">${esc(a.filename)}</a> <span class="meta">(${a.size} bytes)</span>`).join('')}</div></div>`; }).join('');
       return send(res, 200, page(conv.name, `<h1>${esc(conv.name)}</h1><p class="meta">${esc(conv.topic)}</p>${html}
       <div class="card"><textarea id="body" rows="3" placeholder="Message…"></textarea>
-      <input type="file" id="file"><button onclick="post()">Post</button></div>
+      <label>Attachment <input type="file" id="file" aria-describedby="file-policy"></label>
+      <p id="file-policy" class="meta">One file: images up to ${MAX_IMAGE / 1048576} MiB, videos up to ${MAX_VIDEO / 1048576} MiB, other files up to ${MAX_FILE / 1048576} MiB.</p>
+      <p id="file-error" role="alert"></p><button onclick="post()">Post</button></div>
       <script>async function post(){const f=document.getElementById('file').files[0];let atts=[];
-      if(f){const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
+      const error=document.getElementById('file-error');error.textContent='';
+      if(f){const limit=f.type.startsWith('image/')?${MAX_IMAGE}:f.type.startsWith('video/')?${MAX_VIDEO}:${MAX_FILE};
+      if(!f.size||f.size>limit){error.textContent='Choose a nonempty file up to '+(limit/1048576)+' MiB for this file type.';return;}
+      const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
       atts=[{filename:f.name,mime:f.type||'application/octet-stream',data_base64:btoa(bin)}];}
       const r=await fetch('/airc/api/conversations/${cid}/messages',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({body:document.getElementById('body').value,client_msg_id:'web-'+Date.now(),attachments:atts})});
