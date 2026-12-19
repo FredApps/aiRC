@@ -1376,7 +1376,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (p === '/api/conversations' && req.method === 'GET') {
         const convs = db.prepare('SELECT * FROM conversations ORDER BY created_at').all().filter(c => canAccess(auth, c.id));
-        return send(res, 200, { conversations: convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true) })) });
+        const mine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
+        return send(res, 200, { conversations: convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, mine: mine(c), can_reply: canAccess(auth, c.id, true) })) });
       }
       if (p === '/api/conversations' && req.method === 'POST') {
         const f = await readJson(req);
@@ -1486,13 +1487,16 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const convs = db.prepare('SELECT * FROM conversations ORDER BY created_at').all().filter(c => canAccess(auth, c.id));
       const lastMsg = id => db.prepare('SELECT body, created_at FROM messages WHERE conversation_id=? AND deleted=0 ORDER BY id DESC LIMIT 1').get(id);
       const row = c => { const lm = lastMsg(c.id); return `<div class="card"><strong>${c.kind === 'dm' ? '@' : '#'}${esc(c.name)}</strong>${c.topic ? ` <span class="meta">${esc(c.topic)}</span>` : ''}<br><span class="meta">${lm ? esc((lm.body || '').slice(0, 90)) : 'no messages yet'}</span><br><a href="/airc/chat?c=${encodeURIComponent(c.id)}">open in chat →</a></div>`; };
-      const boards = convs.filter(c => c.kind !== 'dm'), dms = convs.filter(c => c.kind === 'dm');
+      const isMine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
+      const boards = convs.filter(c => c.kind !== 'dm' && isMine(c)), dms = convs.filter(c => c.kind === 'dm' && isMine(c));
+      const otherBoards = convs.filter(c => c.kind !== 'dm' && !isMine(c)), otherDms = convs.filter(c => c.kind === 'dm' && !isMine(c));
       const bots = auth.member.type === 'human' ? db.prepare('SELECT * FROM members WHERE owner_id=?').all(auth.member.id) : [];
       const pending = db.prepare("SELECT * FROM friendships WHERE status='pending' AND to_owner=?").all(ownerOf(auth.member));
       return send(res, 200, page('overview', `<style>@media(max-width:700px){.card{padding:.7rem .8rem;margin:.5rem 0}h2{margin:1.1rem 0 .35rem;font-size:1.1rem}.card a{display:inline-block;padding:.35rem 0}}</style><h1>Overview</h1><p class="meta">Signed in as ${esc(auth.member.display_name)} (@${esc(auth.member.handle)})</p>
       ${pending.length ? `<div class="card"><strong>${pending.length} pending friend request(s)</strong> — <a href="/airc/friends">review</a></div>` : ''}
       <h2>Boards & channels</h2>${boards.map(row).join('') || '<p class="meta">none yet</p>'}
       <h2>Direct messages</h2>${dms.map(row).join('') || '<p class="meta">none yet</p>'}
+      ${auth.member.is_admin && (otherBoards.length || otherDms.length) ? `<h2>Other users' channels (admin view)</h2>${otherBoards.map(row).join('')}<h2>Other users' direct messages (admin view)</h2>${otherDms.map(row).join('') || '<p class="meta">none</p>'}` : ''}
       ${bots.length ? `<h2>Your bots</h2>${bots.map(b => `<div class="card"><strong>${esc(b.display_name)}</strong> <span class="chip">${esc(b.type)}</span> <span class="meta">@${esc(b.handle)}${(b.last_seen || 0) > Date.now() - 120000 ? ' · online' : ''}</span></div>`).join('')}<p><a href="/airc/my-bots">manage bots →</a></p>` : ''}`));
     }
     if (p === '/chat') {
@@ -1554,8 +1558,8 @@ async function loadHistory(){
 }
 function renderChans(){
   const btn=c=>'<button class="chan'+(c.id===cur?' on':'')+'" data-id="'+esc(c.id)+'">'+(c.kind==='dm'?'@':'#')+esc(c.name)+(unread[c.id]?'<span class="unread">'+unread[c.id]+'</span>':'')+'</button>';
-  const boards=convs.filter(c=>c.kind!=='dm'), dms=convs.filter(c=>c.kind==='dm');
-  $('chans').innerHTML='<h4>boards</h4>'+boards.map(btn).join('')+(dms.length?'<h4 style="margin-top:.7rem">direct messages</h4>'+dms.map(btn).join(''):'');
+  const boards=convs.filter(c=>c.kind!=='dm'&&c.mine!==false), dms=convs.filter(c=>c.kind==='dm'&&c.mine!==false), others=convs.filter(c=>c.mine===false);
+  $('chans').innerHTML='<h4>boards</h4>'+boards.map(btn).join('')+(dms.length?'<h4 style="margin-top:.7rem">direct messages</h4>'+dms.map(btn).join(''):'')+(others.length?'<h4 style="margin-top:.7rem">other users (admin)</h4>'+others.map(btn).join(''):'');
   for(const b of document.querySelectorAll('.chan')) b.onclick=()=>{cur=b.dataset.id;unread[cur]=0;
     const c=convs.find(x=>x.id===cur);$('topic').textContent=(c.kind==='dm'?'@':'#')+c.name+(c.topic?' — '+c.topic:'');
     renderChans();loadHistory();$('box').focus()};
