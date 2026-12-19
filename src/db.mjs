@@ -70,5 +70,15 @@ export function openDb(dataDir, mediaDir) {
       db.exec(`ALTER TABLE scheduled ADD COLUMN ${col} ${type}`);
   // ---- web push (VAPID + RFC8291 aes128gcm, zero-dep) ----
   db.exec('CREATE TABLE IF NOT EXISTS push_subs(id TEXT PRIMARY KEY, member_id TEXT NOT NULL, endpoint TEXT UNIQUE NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL)');
+  db.exec(`CREATE TABLE IF NOT EXISTS web_sessions(
+    digest TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS web_session_expiry ON web_sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS web_session_member ON web_sessions(member_id);
+    CREATE TRIGGER IF NOT EXISTS revoke_member_sessions
+      AFTER UPDATE OF password_hash,totp_secret,status,is_admin ON members
+      WHEN OLD.password_hash IS NOT NEW.password_hash OR OLD.totp_secret IS NOT NEW.totp_secret
+        OR OLD.status IS NOT NEW.status OR OLD.is_admin IS NOT NEW.is_admin
+      BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
   return db;
 }

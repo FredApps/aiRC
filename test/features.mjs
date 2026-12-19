@@ -447,4 +447,11 @@ try {
     assert(result?.results?.length === 1 && /older visible match/.test(result.results[0].body), 'search sees the older allowed result and treats % literally');
 
   console.log(`\nFEATURES: PASS (${n} assertions)`);
-} finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
+} finally {
+  if (srv.exitCode === null && srv.signalCode === null) {
+    const closed = new Promise(resolve => srv.once('close', resolve));
+    srv.kill();
+    await closed;
+  }
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
+}

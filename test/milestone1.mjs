@@ -122,4 +122,11 @@ try {
   r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'new-test-password-123', next: '/airc/app' } });
   assert(r.status === 302, 'login with reset password');
   console.log('\nMILESTONE 1 LOOP: PASS');
-} finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
+} finally {
+  if (srv.exitCode === null && srv.signalCode === null) {
+    const closed = new Promise(resolve => srv.once('close', resolve));
+    srv.kill();
+    await closed;
+  }
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
+}
