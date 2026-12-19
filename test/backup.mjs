@@ -107,5 +107,6 @@ test('Windows wrapper backs up configured media using the installed working dire
     '-InstallRoot', installRoot, '-BackupRoot', f.backupRoot, '-NoOffBox'], { encoding: 'utf8', env });
   assert.equal(proc.status, 0, proc.error || proc.stderr);
   const snapshot = path.join(f.backupRoot, fs.readdirSync(f.backupRoot)[0]);
+  fs.rmSync(f.mediaDir, { recursive: true });
   assert.equal(verifySnapshot(snapshot).mediaReferences, 3);
 });

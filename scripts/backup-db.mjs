@@ -48,8 +48,11 @@ export function verifySnapshot(root) {
   let files = 0;
   validateDatabase(path.join(root, DB), (source, size) => {
     const origin = source && path.resolve(manifest.runtimeDir, source);
-    if (!origin || !under(manifest.mediaDir, origin)) throw new Error('media reference lies outside the configured media directory');
-    const mirrored = path.join(copiedMedia, path.relative(manifest.mediaDir, origin));
+    const relative = origin && under(manifest.mediaDir, origin) ? path.relative(manifest.mediaDir, origin)
+      : Object.hasOwn(manifest.mediaPathAliases || {}, source) ? manifest.mediaPathAliases[source] : null;
+    if (!relative) throw new Error('media reference lies outside the configured media directory');
+    const mirrored = path.resolve(copiedMedia, relative);
+    if (!under(copiedMedia, mirrored)) throw new Error('media reference lies outside the backup media directory');
     const actual = fs.realpathSync(mirrored);
     const info = fs.statSync(actual);
     if (!under(copiedMedia, actual) || !info.isFile() || (size != null && info.size !== size))
@@ -112,6 +115,20 @@ export function runBackup({ dataDir, mediaDir, envFile, backupRoot, metadataRoot
         return true;
       },
     });
+    // On Windows, the service directory and the backup caller can spell the
+    // same disk path differently (for example a short and a long directory
+    // name). Record an alias only after proving physical containment, so the
+    // backup can also be verified when the original drive is gone.
+    const aliases = Object.create(null);
+    validateDatabase(path.join(stage, DB), source => {
+      const origin = source && path.resolve(manifest.runtimeDir, source);
+      if (!origin) throw new Error('media reference is missing');
+      if (under(media, origin)) return;
+      const physical = fs.realpathSync(origin);
+      if (!under(mediaPhysical, physical)) throw new Error('media reference lies outside the configured media directory');
+      aliases[source] = path.relative(mediaPhysical, physical);
+    });
+    if (Object.keys(aliases).length) manifest.mediaPathAliases = aliases;
     fs.writeFileSync(path.join(stage, MANIFEST), JSON.stringify(manifest, null, 2) + '\n');
     verifySnapshot(stage);
   });
