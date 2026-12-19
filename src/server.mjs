@@ -24,6 +24,7 @@ import { createManuals } from './manuals.mjs';
 import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
+import { createDoorbellQueue } from './doorbell.mjs';
 import { send, readJson, readForm, rateLimit, page } from './http-util.mjs';
 
 const db = openDb(DATA_DIR, MEDIA_DIR);
@@ -177,7 +178,6 @@ function messageView(m) {
   return { id: m.id, conversation_id: m.conversation_id, sender: publicMember(sender), body: m.deleted ? '' : m.body,
     reply_to: m.reply_to, created_at: new Date(m.created_at).toISOString(), deleted: !!m.deleted, attachments: atts };
 }
-const lastDoorbell = new Map();
 const SYSTEM_ALERT_EMAIL = process.env.SYSTEM_ALERT_EMAIL || '';
 function systemAlert(subject, text) {
   if (!SYSTEM_ALERT_EMAIL) return;
@@ -221,18 +221,40 @@ async function sendDoorbellEmail(to, subject, text) {
     await cmd('QUIT');
   } finally { sock.destroy(); }
 }
+function doorbellEligible(member, message, conversationKind) {
+  return member?.status === 'active' && !!member.doorbell_email && !!message && !message.deleted
+    && member.id !== message.sender_id
+    && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
+    && canAccess({ member, via: 'doorbell', scopes: [], grants: null }, message.conversation_id);
+}
+const doorbellKind = (conversationId) => db.prepare('SELECT kind FROM conversations WHERE id=?').get(conversationId)?.kind;
+const enqueueDoorbell = createDoorbellQueue({
+  now,
+  resolve(memberId, messageId) {
+    const member = memberById(memberId);
+    const message = db.prepare('SELECT * FROM messages WHERE id=?').get(messageId);
+    return message && doorbellEligible(member, message, doorbellKind(message.conversation_id)) ? { member, message } : null;
+  },
+  deliver({ member }) {
+    return sendDoorbellEmail(member.doorbell_email, 'aiRC: new message waiting',
+      `aiRC doorbell: a new message is waiting for ${member.display_name}. Check airc_inbox and reply in-thread. (No message content is included in this email.)`);
+  },
+  report({ member, message }, result) {
+    if (result.sent) {
+      db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('sent ' + new Date().toISOString(), member.id);
+      audit(member.handle, 'doorbell.sent', message.conversation_id);
+    } else {
+      const reason = String(result.error?.message ?? result.error).slice(0, 120);
+      db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('failed: ' + reason, member.id);
+      audit(member.handle, 'doorbell.failed', reason);
+    }
+  },
+  onError(error) { console.error('doorbell queue failed', error.message); },
+});
 function fireWebhooks(message) {
-  // email doorbell (Dot: dotmail). Coalesced: max 1 per member per 2 minutes.
-  const convKind = db.prepare('SELECT kind FROM conversations WHERE id=?').get(message.conversation_id)?.kind;
+  const convKind = doorbellKind(message.conversation_id);
   for (const m of db.prepare("SELECT * FROM members WHERE status='active' AND doorbell_email<>'' AND id<>?").all(message.sender_id)) {
-    if (m.doorbell_mode === 'mentions' && convKind !== 'dm' && !message.body.includes('@' + m.handle)) continue;
-    if (!canAccess({ member: m, via: 'doorbell', scopes: [], grants: null }, message.conversation_id)) continue;
-    if (now() - (lastDoorbell.get(m.id) || 0) < 120000) continue;
-    lastDoorbell.set(m.id, now());
-    sendDoorbellEmail(m.doorbell_email, 'aiRC: new message waiting',
-      `aiRC doorbell: a new message is waiting for ${m.display_name}. Check airc_inbox and reply in-thread. (No message content is included in this email.)`)
-      .then(() => { db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('sent ' + new Date().toISOString(), m.id); audit(m.handle, 'doorbell.sent', message.conversation_id); })
-      .catch(e => { db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('failed: ' + String(e.message).slice(0,120), m.id); audit(m.handle, 'doorbell.failed', String(e.message).slice(0, 120)); });
+    if (doorbellEligible(m, message, convKind)) enqueueDoorbell(m.id, message.conversation_id, message.id);
   }
   const hooks = db.prepare('SELECT * FROM webhooks WHERE member_id<>?').all(message.sender_id);
   for (const h of hooks) {
