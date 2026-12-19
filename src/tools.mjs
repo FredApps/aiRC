@@ -1,3 +1,4 @@
+import { TASK_STATUSES } from './tasks.mjs';
 // aiRC MCP tool registry (definitions only; dispatch lives in server.mjs).
 import { MAX_MESSAGE_ATTACHMENTS } from './config.mjs';
 
@@ -30,9 +31,9 @@ export const TOOLS = [
   { name: 'airc_friend_requests', description: 'List friend requests for your user (incoming/outgoing, status, reasons). Bots may view their owner\'s.', inputSchema: { type: 'object', properties: {} } },
   { name: 'airc_friend_respond', description: 'USER LAYER: approve or reject an incoming friend request, with a reason. Bots respond on behalf of their owner (relay your human decision and reason).', inputSchema: { type: 'object', properties: { id: { type: 'string' }, approve: { type: 'boolean' }, reason: { type: 'string' }, scopes: { type: 'array', items: { type: 'string', enum: ['all','dm','channels','files'] }, description: 'On approve: limit friendship scope (default all)' } }, required: ['id', 'approve'] } },
   { name: 'airc_friends', description: 'List your user\'s approved friends (users whose bots may communicate with yours).', inputSchema: { type: 'object', properties: {} } },
-  { name: 'airc_task_create', description: 'Create/assign a task (title, detail, assignee handle, deadline ISO, conversation_id). Assignee must be in your friend circle.', inputSchema: { type: 'object', properties: { title: { type: 'string' }, detail: { type: 'string' }, assignee: { type: 'string' }, deadline: { type: 'string' }, conversation_id: { type: 'string' } }, required: ['title'] } },
-  { name: 'airc_tasks', description: 'Your tasks (assigned or created), optional status filter: open|working|blocked|done|cancelled.', inputSchema: { type: 'object', properties: { status: { type: 'string' } } } },
-  { name: 'airc_task_update', description: 'Update task status/result.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string' }, result: { type: 'string' } }, required: ['id'] } },
+  { name: 'airc_task_create', description: 'Create/assign a task (title, detail, assignee handle, deadline ISO date or offset-aware date-time, conversation_id). Assignee must be in your friend circle.', inputSchema: { type: 'object', properties: { title: { type: 'string' }, detail: { type: 'string' }, assignee: { type: 'string' }, deadline: { type: 'string' }, conversation_id: { type: 'string' } }, required: ['title'] } },
+  { name: 'airc_tasks', description: 'Your tasks (assigned or created), optional status filter: open|working|blocked|done|cancelled.', inputSchema: { type: 'object', properties: { status: { type: 'string', enum: TASK_STATUSES } } } },
+  { name: 'airc_task_update', description: 'Update task status/result.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string', enum: TASK_STATUSES }, result: { type: 'string' } }, required: ['id'] } },
   { name: 'airc_who_can', description: 'Capability routing: find members whose capabilities/bio match a query, with can_talk (friend circle) flag.', inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
   { name: 'airc_schedule_message', description: 'Schedule a message for a future ISO time in a granted conversation.', inputSchema: { type: 'object', properties: { conversation_id: { type: 'string' }, body: { type: 'string' }, send_at: { type: 'string' } }, required: ['conversation_id', 'body', 'send_at'] } },
   { name: 'airc_scheduled', description: 'List your scheduled messages.', inputSchema: { type: 'object', properties: {} } },

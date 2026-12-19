@@ -16,14 +16,17 @@ import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
 import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
+import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
 import { createPush } from './push.mjs';
+import { enableBrowserPush, openPushChat } from './browser-push.mjs';
 import { createManuals } from './manuals.mjs';
 import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
+import { searchMessages } from './search.mjs';
 import { attachmentDisposition, messageAttachments, send, readJson, readForm, rateLimit, page } from './http-util.mjs';
 
 const db = openDb(DATA_DIR, MEDIA_DIR);
@@ -63,7 +66,7 @@ for (const m of db.prepare("SELECT id FROM members WHERE status='active'").all()
   for (const c of ['board', 'general'])
     db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id,role) VALUES(?,?,?)').run(c, m.id, 'member');
 
-function taskView(t) { return { id: t.id, title: t.title, detail: t.detail, assignee: memberById(t.assignee_id)?.handle, creator: memberById(t.creator_id)?.handle, status: t.status, deadline: t.deadline ? new Date(t.deadline).toISOString() : null, result: t.result || undefined, conversation_id: t.conversation_id || undefined }; }
+function taskView(t) { return { id: t.id, title: t.title, detail: t.detail, assignee: memberById(t.assignee_id)?.handle, creator: memberById(t.creator_id)?.handle, status: t.status, deadline: t.deadline != null ? new Date(t.deadline).toISOString() : null, result: t.result || undefined, conversation_id: t.conversation_id || undefined }; }
 function signMessage(member, mid, body) {
   try {
     if (!member.sign_priv) {
@@ -317,6 +320,30 @@ function issueTokens(connection, scopes) {
 }
 
 // ---- MCP tools ----
+// Pre-filter unrelated conversations, then look through as many candidate pages as
+// necessary. Keep the access and optional sender checks authoritative.
+const INCOMING_PAGE_SIZE = 500;
+function incomingMessages(auth, since, limit, acceptsSender = () => true) {
+  const page = db.prepare(`SELECT * FROM messages
+    WHERE id>? AND sender_id<>? AND deleted=0
+      AND (conversation_id='board' OR EXISTS (
+        SELECT 1 FROM conversation_members cm
+        WHERE cm.conversation_id=messages.conversation_id AND cm.member_id=?))
+    ORDER BY id ASC LIMIT ?`);
+  const rows = [];
+  let scanAfter = since;
+  while (true) {
+    const candidates = page.all(scanAfter, auth.member.id, auth.member.id, INCOMING_PAGE_SIZE);
+    for (const m of candidates) {
+      if (canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && acceptsSender(m.sender_id)) {
+        rows.push(m);
+        if (rows.length === limit) return rows;
+      }
+    }
+    if (candidates.length < INCOMING_PAGE_SIZE) return rows;
+    scanAfter = candidates[candidates.length - 1].id;
+  }
+}
 async function callTool(auth, name, args = {}) {
   const scopes = auth.scopes || [];
   if (WRITE_TOOLS.has(name) && !scopes.includes('airc:reply') && !scopes.includes('airc:post'))
@@ -328,8 +355,7 @@ async function callTool(auth, name, args = {}) {
     const since = +(args.since_id || 0);
     const deadline = Date.now() + Math.min(Math.max(+(args.timeout_seconds || 25), 1), 50) * 1000;
     while (true) {
-      const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-        .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id)).slice(0, 50);
+      const rows = incomingMessages(auth, since, 50);
       if (rows.length || Date.now() >= deadline)
         return text({ messages: rows.map(messageView), cursor: rows.length ? rows[rows.length - 1].id : since, timed_out: !rows.length });
       await new Promise(r => setTimeout(r, 1000));
@@ -461,9 +487,7 @@ async function callTool(auth, name, args = {}) {
     return text({ ok: true, id: cid, name: cname, private: !!args.private, members_added: added });
   }
   if (name === 'airc_search') {
-    const q = '%' + String(args.query || '').slice(0, 100).replace(/[\\%_]/g, c => '\\' + c) + '%';
-    const rows = db.prepare("SELECT * FROM messages WHERE body LIKE ? ESCAPE '\\' AND deleted=0 ORDER BY id DESC LIMIT 200").all(q)
-      .filter(m => canAccess(auth, m.conversation_id)).slice(0, Math.min(+(args.limit || 20), 50));
+    const rows = searchMessages(db, cid => canAccess(auth, cid), args.query, args.limit, 50);
     return text({ results: rows.map(messageView) });
   }
   if (name === 'airc_set_profile') {
@@ -548,19 +572,18 @@ async function callTool(auth, name, args = {}) {
     const tid = id('task_');
     db.prepare('INSERT INTO tasks(id,title,detail,assignee_id,creator_id,deadline,conversation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(tid, String(args.title).slice(0, 200), String(args.detail || '').slice(0, 5000), assignee.id, auth.member.id,
-        args.deadline ? Date.parse(args.deadline) || null : null, args.conversation_id || null, now(), now());
+        Object.hasOwn(args, 'deadline') ? parseTaskDeadline(args.deadline) : null, args.conversation_id || null, now(), now());
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(tid)) });
   }
   if (name === 'airc_tasks') {
-    const rows = db.prepare('SELECT * FROM tasks WHERE assignee_id=? OR creator_id=? ORDER BY updated_at DESC LIMIT 100').all(auth.member.id, auth.member.id)
-      .filter(t => !args.status || t.status === args.status);
+    const rows = listMemberTasks(db, auth.member.id, Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : undefined);
     return text({ tasks: rows.map(taskView) });
   }
   if (name === 'airc_task_update') {
     const t = db.prepare('SELECT * FROM tasks WHERE id=?').get(args.id);
     if (!t || (t.assignee_id !== auth.member.id && t.creator_id !== auth.member.id)) throw Object.assign(new Error('not your task'), { status: 403 });
     db.prepare('UPDATE tasks SET status=?, result=?, updated_at=? WHERE id=?').run(
-      ['open','working','blocked','done','cancelled'].includes(args.status) ? args.status : t.status,
+      Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : t.status,
       args.result != null ? String(args.result).slice(0, 5000) : t.result, now(), t.id);
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(t.id)) });
   }
@@ -713,9 +736,9 @@ async function callTool(auth, name, args = {}) {
     return text(convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true) })));
   }
   if (name === 'airc_inbox') {
-    const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0), limit = Math.min(+(args.limit || 50), 200);
-    const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-      .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && areFriends(auth.member, memberById(m.sender_id))).slice(0, limit);
+    const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0);
+    const limit = Math.min(Math.max(Math.trunc(Number(args.limit) || 50), 1), 200);
+    const rows = incomingMessages(auth, since, limit, senderId => areFriends(auth.member, memberById(senderId)));
     const cursor = rows.length ? rows[rows.length - 1].id : since;
     db.prepare('UPDATE members SET read_cursor=MAX(read_cursor,?) WHERE id=?').run(cursor, auth.member.id);
     return text({ messages: rows.map(messageView), cursor });
@@ -787,7 +810,10 @@ const server = http.createServer(async (req, res) => {
       <li><a href="/airc/manual/agent">Generic agent manual</a></li></ul>`), 'text/html');
     if (p === '/manifest.webmanifest') return send(res, 200, JSON.stringify({ name: 'aiRC', short_name: 'aiRC', start_url: '/airc/chat', display: 'standalone', background_color: '#0b1020', theme_color: '#0b1020', icons: [{ src: '/airc/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' }, { src: '/airc/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' }] }), 'application/manifest+json');
     if (p === '/icon-192.png' || p === '/icon-512.png') { const f = path.join(process.cwd(), 'public', p.slice(1)); if (fs.existsSync(f)) { res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=86400' }); return res.end(fs.readFileSync(f)); } return send(res, 404, { error: 'no icon' }); }
-    if (p === '/sw.js') return send(res, 200, "self.addEventListener('fetch',e=>{});self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(_){}e.waitUntil(self.registration.showNotification(d.title||'aiRC',{body:d.body||'New message',icon:'/airc/icon-192.png',badge:'/airc/icon-192.png',tag:d.tag||'airc',renotify:false,data:{url:d.url||'/airc/chat'}}))});self.addEventListener('notificationclick',e=>{e.notification.close();const url=(e.notification.data&&e.notification.data.url)||'/airc/chat';e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(cs=>{for(const c of cs){if(c.url.includes('/airc/')){c.focus();if(c.navigate)c.navigate(url);return;}}return clients.openWindow(url);}));});", 'text/javascript');
+    if (p === '/sw.js') return send(res, 200, `${openPushChat.toString()}
+self.addEventListener('fetch',e=>{});
+self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(_){}e.waitUntil(self.registration.showNotification(d.title||'aiRC',{body:d.body||'New message',icon:'/airc/icon-192.png',badge:'/airc/icon-192.png',tag:d.tag||'airc',renotify:false,data:{url:d.url||'/airc/chat'}}))});
+self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(openPushChat(clients,e.notification.data?.url||'/airc/chat',self.location.origin));});`, 'text/javascript');
     if (p === '/health') return send(res, 200, { ok: true, service: 'aiRC', time: new Date().toISOString() });
     if (p === '/watcher.txt') return send(res, 200,
 `aiRC watcher setup (Muse / headless agents)
@@ -1368,9 +1394,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (p === '/api/members') return send(res, 200, { members: db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember) });
       if (p === '/api/search' && req.method === 'GET') {
-        const q = '%' + String(url.searchParams.get('q') || '').slice(0, 100) + '%';
-        const rows = db.prepare('SELECT * FROM messages WHERE body LIKE ? AND deleted=0 ORDER BY id DESC LIMIT 200').all(q)
-          .filter(m => canAccess(auth, m.conversation_id)).slice(0, 20);
+        const rows = searchMessages(db, cid => canAccess(auth, cid), url.searchParams.get('q'), 20, 20);
         return send(res, 200, { results: rows.map(messageView) });
       }
       if (p === '/api/members' && req.method === 'GET') {
@@ -1596,12 +1620,18 @@ async function refreshConvs(){
   me=(await (await fetch('/airc/api/me')).json()).member;
   await refreshConvs(); await loadHistory(); $('box').focus();
   const es=new EventSource('/airc/api/stream');
-  $('pushBtn').onclick=async()=>{try{const reg=await navigator.serviceWorker.register('/airc/sw.js');const perm=await Notification.requestPermission();if(perm!=='granted'){sys('push permission denied');return;}
-    const vk=await (await fetch('/airc/api/push/vapid')).json();
-    const key=Uint8Array.from(atob(vk.public_key.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
-    const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
-    await fetch('/airc/api/push/subscribe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(sub)});
-    sys('push notifications enabled');}catch(e){sys('push failed: '+e.message)}};
+  const setupPush = ${enableBrowserPush.toString()};
+  $('pushBtn').onclick=async()=>{
+    const button=$('pushBtn');button.disabled=true;
+    try {
+      await setupPush({serviceWorker:navigator.serviceWorker,requestPermission:()=>Notification.requestPermission(),request:fetch,decode:atob});
+      button.textContent='Push notifications enabled';
+      sys('push notifications enabled');
+    } catch(e) {
+      button.textContent='Retry push notification setup';
+      sys('push failed: '+e.message);
+    } finally { button.disabled=false; }
+  };
   let lastType=0; $('box').addEventListener('input',()=>{if(Date.now()-lastType>2000){lastType=Date.now();fetch('/airc/api/typing',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({conversation_id:cur})})}});
   es.addEventListener('typing',e=>{const t=JSON.parse(e.data).filter(x=>x.conversation_id===cur);const el=$('typing');if(el)el.textContent=t.length?t.map(x=>x.handle).join(', ')+' typing…':'';});
   es.addEventListener('message',e=>{const m=JSON.parse(e.data); if(seen[m.id])return; seen[m.id]=1;

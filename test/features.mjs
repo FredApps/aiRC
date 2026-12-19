@@ -1,6 +1,7 @@
 // Feature proof: friends-in-MCP (owner-delegated), add_to_channel, forgot-password,
 // enroll password rules, participant-scoped inbox + latest?for= watcher cursor.
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 const PORT = process.env.TEST_PORT || 3097;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
@@ -40,6 +41,35 @@ try {
     keys[who] = r.json.api_key;
   }
   assert(keys.alice && keys.bob && keys.carol, 'three owners with bots created');
+
+
+  // Older open tasks must survive a window of 101 newer completed tasks.
+  const taskDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    taskDb.exec('PRAGMA busy_timeout=3000');
+    const aliceId = taskDb.prepare('SELECT id FROM members WHERE handle=?').get('alice-bot').id;
+    const bobId = taskDb.prepare('SELECT id FROM members WHERE handle=?').get('bob-bot').id;
+    const insert = taskDb.prepare('INSERT INTO tasks(id,title,assignee_id,creator_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)');
+    insert.run('old-open', 'older visible task', aliceId, aliceId, 'open', 10, 10);
+    insert.run('assigned-open', 'assigned by another member', aliceId, bobId, 'open', 10, 11);
+    insert.run('foreign-open', 'not visible to Alice', bobId, bobId, 'open', 10, 12);
+    for (let i = 0; i < 101; i++) insert.run('done-' + i, 'done', aliceId, aliceId, 'done', 20 + i, 20 + i);
+    const list = await mcp(keys.alice, 'airc_tasks', { status: 'open' });
+    assert(list.json.tasks.map(t => t.id).join(',') === 'assigned-open,old-open', 'status filters before limiting and preserves membership scope');
+    const wrongList = await mcp(keys.alice, 'airc_tasks', { status: 'bogus' });
+    assert(wrongList.isError && /status must be/.test(wrongList.text), 'unknown task list status returns a validation error');
+    const invalidDeadline = await mcp(keys.alice, 'airc_task_create', { title: 'not inserted', deadline: '2026-02-30' });
+    assert(invalidDeadline.isError && /deadline must be/.test(invalidDeadline.text), 'impossible dates are rejected');
+    assert(!taskDb.prepare('SELECT id FROM tasks WHERE title=?').get('not inserted'), 'invalid deadline does not create a row');
+    const goodDeadline = await mcp(keys.alice, 'airc_task_create', { title: 'with deadline', deadline: '2028-02-29T12:30:00+01:00' });
+    assert(goodDeadline.json.task.deadline === '2028-02-29T11:30:00.000Z', 'a valid offset-aware deadline is accepted');
+    const invalidStatus = await mcp(keys.alice, 'airc_task_update', { id: 'old-open', status: 'bogus', result: 'not persisted' });
+    assert(invalidStatus.isError && /status must be/.test(invalidStatus.text), 'invalid task update is rejected');
+    const row = taskDb.prepare('SELECT status,result,updated_at FROM tasks WHERE id=?').get('old-open');
+    assert(row.status === 'open' && !row.result && row.updated_at === 10, 'rejected update leaves the row and timestamp untouched');
+    const resultOnly = await mcp(keys.alice, 'airc_task_update', { id: 'old-open', result: 'recorded' });
+    assert(resultOnly.json.task.status === 'open' && resultOnly.json.task.result === 'recorded', 'omitted status retains the previous status');
+  } finally { taskDb.close(); }
 
   // ---- friends in MCP, owner-delegated ----
   let dm = await mcp(keys.alice, 'airc_dm', { handle: 'bob-bot', body: 'hi before friends' });
@@ -113,6 +143,54 @@ try {
   dm = await mcp(keys.bob, 'airc_dm', { handle: 'alice-bot', body: 'bob to alice direct', client_msg_id: 'feat-dm-4' });
   inbox = await mcp(keys.alice, 'airc_inbox', { since_id: before });
   assert(inbox.text.includes('bob to alice direct'), 'alice inbox includes DM addressed to her');
+
+  // ---- incoming messages behind a backlog ----
+  const backlogSince = dm.json.message.id;
+  const fixtureDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    fixtureDb.prepare(`WITH RECURSIVE batch(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<501)
+      INSERT INTO messages(conversation_id,sender_id,body,created_at)
+      SELECT m.conversation_id,m.sender_id,'Unrelated room activity',m.created_at
+      FROM messages m CROSS JOIN batch WHERE m.id=?`).run(secretId);
+  } finally { fixtureDb.close(); }
+  const firstAfterBacklog = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'First after backlog', client_msg_id: 'feat-inbox-page-1'
+  });
+  const secondAfterBacklog = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'Second after backlog', client_msg_id: 'feat-inbox-page-2'
+  });
+  const firstAfterBacklogId = firstAfterBacklog.json.message.id;
+  const secondAfterBacklogId = secondAfterBacklog.json.message.id;
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: backlogSince, limit: 1 });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === firstAfterBacklogId
+    && inbox.json.cursor === firstAfterBacklogId, 'inbox reads through unrelated backlog without advancing past the first unread message');
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: inbox.json.cursor, limit: 1 });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === secondAfterBacklogId
+    && inbox.json.cursor === secondAfterBacklogId, 'the next inbox page delivers the second message');
+  const waited = await mcp(keys.alice, 'airc_wait_for_messages', { since_id: backlogSince, timeout_seconds: 1 });
+  assert(!waited.json.timed_out && waited.json.messages.length === 2
+    && waited.json.messages[0].id === firstAfterBacklogId && waited.json.messages[1].id === secondAfterBacklogId
+    && waited.json.cursor === secondAfterBacklogId, 'long-poll returns both messages in order through the unrelated backlog');
+
+  // The board participates automatically, but inbox still applies its own friendship filter.
+  await req('POST', BASE + '/api/admin/members', { body: {
+    handle: 'frank', display_name: 'frank', type: 'human', password: 'frank-pass-12345'
+  } });
+  const senderDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    senderDb.prepare(`WITH RECURSIVE batch(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<501)
+      INSERT INTO messages(conversation_id,sender_id,body,created_at)
+      SELECT 'board',m.id,'Other board discussions',?
+      FROM members m CROSS JOIN batch WHERE m.handle='frank'`).run(Date.now());
+  } finally { senderDb.close(); }
+  const afterBoard = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'After the board backlog', client_msg_id: 'feat-inbox-page-3'
+  });
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: secondAfterBacklogId });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === afterBoard.json.message.id,
+    'inbox finds the reply beyond a candidate page of unrelated board messages');
 
   // ---- forgot password: generic response, no enumeration ----
   cookie = '';
@@ -203,6 +281,23 @@ try {
   const exported = await mcp(keys.alice, 'airc_export');
   assert(!exported.isError && exported.json.export_scope.excluded.some(s => s.includes('attachments')) && exported.json.messages.some(m => m.body === 'unicode attachment fixture'), 'export labels omitted files without removing sent message text');
   assert(!exported.json.messages.some(m => m.attachments || m.storage_path), 'metadata-only export does not add file details');
+
+  // Fill the candidate window with newer matches in a synthetic unrelated room.
+  const searchDb = new (await import('node:sqlite')).DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    searchDb.prepare('INSERT INTO conversations (id, kind, name, created_at) VALUES (?, ?, ?, ?)').run('fixture-search-room', 'room', 'Fixture room', 1);
+    const sender = searchDb.prepare('SELECT id FROM members WHERE handle=?').get('bob-bot').id;
+    const insert = searchDb.prepare('INSERT INTO messages (conversation_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)');
+    searchDb.exec('BEGIN');
+    insert.run('board', sender, 'search fixture 100% older visible match', 1);
+    insert.run('board', sender, 'search fixture 1000 visible nonmatch', 1);
+    for (let i = 0; i < 210; i++) insert.run('fixture-search-room', sender, 'search fixture 100% unrelated match', 1);
+    searchDb.exec('COMMIT');
+  } finally { searchDb.close(); }
+  const restSearch = await req('GET', BASE + '/api/search?q=' + encodeURIComponent('fixture 100%'), { headers: { authorization: 'Bearer ' + keys.alice } });
+  const mcpSearch = await mcp(keys.alice, 'airc_search', { query: 'fixture 100%' });
+  for (const result of [restSearch.json, mcpSearch.json])
+    assert(result?.results?.length === 1 && /older visible match/.test(result.results[0].body), 'search sees the older allowed result and treats % literally');
 
   console.log(`\nFEATURES: PASS (${n} assertions)`);
 } finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
