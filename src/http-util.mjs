@@ -2,6 +2,15 @@
 import { esc, now } from './util.mjs';
 
 // ---- HTTP plumbing ----
+export const MAX_JSON_BODY_BYTES = 600 * 1024 * 1024;
+
+export function attachmentDisposition(filename, inline) {
+  const name = String(filename || 'file').toWellFormed();
+  const ascii = name.replace(/[^a-zA-Z0-9._ -]/g, '_') || 'file';
+  // RFC 8187: percent-encode characters that encodeURIComponent leaves literal but attr-char excludes.
+  const utf8 = encodeURIComponent(name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${utf8}`;
+}
 export function send(res, status, body, type = 'application/json', headers = {}) {
   if (type && typeof type === 'object') { headers = type; type = 'application/json'; }
   if (type === 'application/json' && typeof body === 'string' && body.trimStart().startsWith('<!doctype')) type = 'text/html'; // page() output must never ship as JSON
@@ -11,7 +20,7 @@ export function send(res, status, body, type = 'application/json', headers = {})
     'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'", ...headers });
   res.end(data);
 }
-export async function readBody(req, limit = 600 * 1024 * 1024) {
+export async function readBody(req, limit = MAX_JSON_BODY_BYTES) {
   const chunks = []; let size = 0;
   for await (const ch of req) { size += ch.length; if (size > limit) throw Object.assign(new Error('body too large'), { status: 413 }); chunks.push(ch); }
   return Buffer.concat(chunks);

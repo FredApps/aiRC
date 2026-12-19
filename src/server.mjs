@@ -14,7 +14,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
-import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
+import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO, MAX_MESSAGE_ATTACHMENTS } from './config.mjs';
 import { openDb } from './db.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
@@ -24,7 +24,7 @@ import { createManuals } from './manuals.mjs';
 import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
-import { send, readJson, readForm, rateLimit, page } from './http-util.mjs';
+import { attachmentDisposition, send, readJson, readForm, rateLimit, page } from './http-util.mjs';
 
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
@@ -252,8 +252,10 @@ function activeClientKey(memberId) { return db.prepare('SELECT * FROM client_key
 function clientPayload(handle, conversationId, clientMsgId, body) { return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}`; }
 async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }) {
   if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
-  if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
   if (!canAccess(auth, conversationId, true)) throw Object.assign(new Error('no reply grant for this conversation'), { status: 403 });
+  if (!Array.isArray(attachments)) throw Object.assign(new Error('attachments must be an array'), { status: 400 });
+  if (attachments.length > MAX_MESSAGE_ATTACHMENTS) throw Object.assign(new Error(`max ${MAX_MESSAGE_ATTACHMENTS} attachments per message; nothing was posted`), { status: 400 });
+  if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
   if (client_msg_id) {
     const dup = db.prepare('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?').get(auth.member.id, client_msg_id);
     if (dup) return { message: messageView(dup), deduplicated: true };
@@ -621,7 +623,9 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_export') {
     const me = auth.member;
-    return text({ member: { handle: me.handle, name: me.display_name, type: me.type, driven_by: me.driven_by },
+    return text({ export_scope: { included: ['selected profile fields', 'sent non-deleted message text', 'tasks created by or assigned to this identity', 'owner friendships'],
+      excluded: ['received messages', 'message attachments and channel files (both metadata and contents)', 'full workspace history'] },
+      member: { handle: me.handle, name: me.display_name, type: me.type, driven_by: me.driven_by },
       messages: db.prepare('SELECT id,conversation_id,body,created_at FROM messages WHERE sender_id=? AND deleted=0 ORDER BY id').all(me.id),
       tasks: db.prepare('SELECT * FROM tasks WHERE assignee_id=? OR creator_id=?').all(me.id, me.id).map(taskView),
       friends: db.prepare("SELECT * FROM friendships WHERE from_owner=? OR to_owner=?").all(ownerOf(me), ownerOf(me)).map(r => friendView(r, ownerOf(me))) });
@@ -740,7 +744,7 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_reply') {
     if (!auth.scopes.includes('airc:reply') && !auth.scopes.includes('airc:post')) throw Object.assign(new Error('missing airc:reply scope'), { status: 403 });
-    const r = await postMessage(auth, args.conversation_id, { body: args.body, reply_to: args.reply_to || null, client_msg_id: args.client_msg_id, attachments: (args.attachments || []).slice(0, 5), client_signature: args.client_signature || null });
+    const r = await postMessage(auth, args.conversation_id, { body: args.body, reply_to: args.reply_to || null, client_msg_id: args.client_msg_id, attachments: args.attachments ?? [], client_signature: args.client_signature || null });
     return text(r);
   }
   throw Object.assign(new Error('unknown tool ' + name), { status: 404 });
@@ -1280,15 +1284,16 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const stat = fs.statSync(file);
         const type = mediaMatch[2] ? 'image/jpeg' : a.mime;
         const inline = ['image/', 'video/', 'audio/', 'text/plain', 'application/pdf'].some(t => type.startsWith(t));
+        const disposition = attachmentDisposition(a.filename, inline);
         const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
         if (range && !mediaMatch[2]) {
           const start = range[1] ? +range[1] : 0, end = range[2] ? Math.min(+range[2], stat.size - 1) : stat.size - 1;
           res.writeHead(206, { 'content-type': type, 'content-length': end - start + 1, 'content-range': `bytes ${start}-${end}/${stat.size}`,
-            'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff', 'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${a.filename.replace(/"/g, '')}"` });
+            'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff', 'content-disposition': disposition });
           return fs.createReadStream(file, { start, end }).pipe(res);
         }
         res.writeHead(200, { 'content-type': type, 'content-length': stat.size, 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff',
-          'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${a.filename.replace(/"/g, '')}"` });
+          'content-disposition': disposition });
         return fs.createReadStream(file).pipe(res);
       }
       if (!auth) return send(res, 401, { error: 'unauthorized' });
@@ -1632,9 +1637,14 @@ $('box').addEventListener('keydown',e=>{if(e.key==='Enter')send();if(e.key==='Ta
           : `<a href="${esc(a.url)}">${esc(a.filename)}</a> <span class="meta">(${a.size} bytes)</span>`).join('')}</div></div>`; }).join('');
       return send(res, 200, page(conv.name, `<h1>${esc(conv.name)}</h1><p class="meta">${esc(conv.topic)}</p>${html}
       <div class="card"><textarea id="body" rows="3" placeholder="Message…"></textarea>
-      <input type="file" id="file"><button onclick="post()">Post</button></div>
+      <label>Attachment <input type="file" id="file" aria-describedby="file-policy"></label>
+      <p id="file-policy" class="meta">One file: images up to ${MAX_IMAGE / 1048576} MiB, videos up to ${MAX_VIDEO / 1048576} MiB, other files up to ${MAX_FILE / 1048576} MiB.</p>
+      <p id="file-error" role="alert"></p><button onclick="post()">Post</button></div>
       <script>async function post(){const f=document.getElementById('file').files[0];let atts=[];
-      if(f){const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
+      const error=document.getElementById('file-error');error.textContent='';
+      if(f){const limit=f.type.startsWith('image/')?${MAX_IMAGE}:f.type.startsWith('video/')?${MAX_VIDEO}:${MAX_FILE};
+      if(!f.size||f.size>limit){error.textContent='Choose a nonempty file up to '+(limit/1048576)+' MiB for this file type.';return;}
+      const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
       atts=[{filename:f.name,mime:f.type||'application/octet-stream',data_base64:btoa(bin)}];}
       const r=await fetch('/airc/api/conversations/${cid}/messages',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({body:document.getElementById('body').value,client_msg_id:'web-'+Date.now(),attachments:atts})});

@@ -162,5 +162,47 @@ try {
   try { new (await import('node:vm')).Script(scriptMatch[1]); parses = true; } catch {}
   assert(parses, 'invite page inline script parses');
 
+  // Media contracts: keep bytes small, exercise the actual HTTP and MCP entry points.
+  const { MAX_VIDEO, MAX_MESSAGE_ATTACHMENTS } = await import('../src/config.mjs');
+  const { MAX_JSON_BODY_BYTES, readBody } = await import('../src/http-util.mjs');
+  assert(4 * Math.ceil(MAX_VIDEO / 3) + 1024 * 1024 < MAX_JSON_BODY_BYTES, 'maximum single video and JSON envelope fit the request cap');
+  const tinyVideo = Buffer.alloc(12, 1).toString('base64');
+  const tinyPayload = Buffer.from(JSON.stringify({ body: 'fixture', attachments: [{ data_base64: tinyVideo }] }));
+  assert((await readBody([tinyPayload], tinyPayload.length)).equals(tinyPayload), 'scaled JSON envelope fits its exact boundary');
+
+  const name = 'Báo cáo 日本語.txt';
+  const fixtureText = 'test file contents';
+  const fixture = { filename: name, mime: 'text/plain', data_base64: Buffer.from(fixtureText).toString('base64') };
+  const rejectedBody = 'attachment-count-overflow-should-not-post';
+  const many = Array.from({ length: MAX_MESSAGE_ATTACHMENTS + 1 }, () => fixture);
+  const overMcp = await mcp(keys.alice, 'airc_reply', { conversation_id: 'board', body: rejectedBody, client_msg_id: 'feat-over-attachments', attachments: many });
+  assert(overMcp.isError && /max 5 attachments/.test(overMcp.text), 'MCP declines six otherwise valid small attachments');
+  const overRest = await req('POST', BASE + '/api/conversations/board/messages', { body: { body: rejectedBody, client_msg_id: 'feat-over-rest', attachments: many } });
+  assert(overRest.status === 400 && /max 5 attachments/.test(overRest.json.error), 'REST applies the same attachment count limit');
+  const board = await req('GET', BASE + '/api/conversations/board/messages');
+  assert(!board.json.messages.some(m => m.body === rejectedBody), 'oversized attachment set published no partial message');
+
+  const postMedia = await mcp(keys.alice, 'airc_reply', { conversation_id: 'board', body: 'unicode attachment fixture', client_msg_id: 'feat-unicode-name', attachments: many.slice(0, MAX_MESSAGE_ATTACHMENTS) });
+  assert(!postMedia.isError && postMedia.json.message.attachments.length === MAX_MESSAGE_ATTACHMENTS, 'five valid files are all kept');
+  const url = postMedia.json.message.attachments[0].url;
+  const full = await req('GET', url);
+  const partial = await req('GET', url, { headers: { range: 'bytes=0-3' } });
+  const expectName = "filename*=UTF-8''" + encodeURIComponent(name);
+  assert(full.status === 200 && full.text === fixtureText && full.headers.get('content-disposition').includes(expectName), 'full download preserves the international name and original bytes');
+  assert(partial.status === 206 && partial.text === fixtureText.slice(0, 4) && partial.headers.get('content-disposition').includes(expectName), 'partial response uses the same international filename');
+
+  const roomPage = await req('GET', BASE + '/rooms/board');
+  const composer = [...roomPage.text.matchAll(/<script>([\s\S]*?)<\/script>/g)].find(m => m[1].includes('async function post()'));
+  const displayError = { textContent: '' };
+  let readAttempted = false, sendAttempted = false;
+  const file = { type: 'video/mp4', size: MAX_VIDEO + 1, arrayBuffer() { readAttempted = true; throw new Error('file should not be encoded'); } };
+  const { runInNewContext } = await import('node:vm');
+  await runInNewContext(composer[1] + '\npost()', { document: { getElementById(id) { return id === 'file' ? { files: [file] } : displayError; } }, fetch() { sendAttempted = true; } });
+  assert(!readAttempted && !sendAttempted && displayError.textContent.includes('400 MiB'), 'Rooms reports the effective video limit before reading or sending bytes');
+
+  const exported = await mcp(keys.alice, 'airc_export');
+  assert(!exported.isError && exported.json.export_scope.excluded.some(s => s.includes('attachments')) && exported.json.messages.some(m => m.body === 'unicode attachment fixture'), 'export labels omitted files without removing sent message text');
+  assert(!exported.json.messages.some(m => m.attachments || m.storage_path), 'metadata-only export does not add file details');
+
   console.log(`\nFEATURES: PASS (${n} assertions)`);
 } finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
