@@ -9,7 +9,7 @@
 //   invites                    allow         allow                 own-owner bound
 //   join approvals             allow         ordinary (non-human)  deny
 //   participating channel mgmt allow         allow                 participant
-//   moderation reports         allow         view                  report only
+//   moderation reports         allow         case-token scoped     report only
 //   initiate recovery          allow         allow (not human      deny
 //                                            admin target)
 //   credential inactivity      allow         allow (metadata)      own only
@@ -53,7 +53,7 @@ export const PERMISSION_MATRIX = {
   join_approve_ordinary: { admin: 'allow', operator: 'allow', member: 'deny' },
   join_approve_human: { admin: 'allow', operator: 'propose', member: 'deny' },
   channel_manage_participating: { admin: 'allow', operator: 'allow', member: 'participant' },
-  moderation_reports_view: { admin: 'allow', operator: 'allow', member: 'deny' },
+  moderation_reports_view: { admin: 'case_token_scoped', operator: 'case_token_scoped', member: 'own_metadata_only' },
   initiate_recovery: { admin: 'allow', operator: 'allow_not_human_admin', member: 'deny' },
   credential_inactivity_report: { admin: 'allow', operator: 'allow', member: 'own_only' },
   backup_status: { admin: 'allow', operator: 'allow', member: 'deny' },

@@ -40,6 +40,7 @@ import { isHumanAdmin, mfaState, generateRecoveryCodes, normalizeRecoveryCode, l
 import { credentialInactivityReport, classifyCredential } from './credentials.mjs';
 import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator, createPermissionGate, PERMISSION_MATRIX } from './roles.mjs';
 import { createDelegations, DELEGATION_ACTIONS } from './delegations.mjs';
+import { createModeration } from './moderation.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
@@ -223,6 +224,8 @@ function canReadExplicit(auth, conversationId, delegationId = null) {
   }
   return canAccess(auth, conversationId, false, { explicit: true });
 }
+// Report-scoped moderation (item J): case content only under a case token.
+const moderation = createModeration({ db, audit, now, idGen: id, sha, memberById });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
 const { manualPage } = createManuals({ BASE, page });
 const { helpText } = createHelp(TOOLS, BASE);
@@ -685,7 +688,8 @@ function unreadSummary(auth, { inboxOnly = false, previewLimit = 0 } = {}) {
 }
 async function callTool(auth, name, args = {}) {
   const scopes = auth.scopes || [];
-  if (WRITE_TOOLS.has(name) && !scopes.includes('airc:reply') && !scopes.includes('airc:post'))
+  const reportRead = name === 'airc_report' && ['list', 'open_case', 'view_case'].includes(args.action);
+  if (!reportRead && WRITE_TOOLS.has(name) && !scopes.includes('airc:reply') && !scopes.includes('airc:post'))
     throw Object.assign(new Error('missing airc:reply scope for ' + name), { status: 403 });
   if (UPLOAD_TOOLS.has(name) && !scopes.includes('airc:upload') && !scopes.includes('airc:post'))
     throw Object.assign(new Error('missing airc:upload scope for ' + name), { status: 403 });
@@ -1043,9 +1047,19 @@ async function callTool(auth, name, args = {}) {
     return text({ ok: true, blocked: !args.unblock });
   }
   if (name === 'airc_report') {
-    db.prepare('INSERT INTO reports(id,reporter_id,target_handle,reason,created_at) VALUES(?,?,?,?,?)').run(id('rep_'), auth.member.id, args.handle, String(args.reason || '').slice(0, 1000), now());
-    audit(auth.member.handle, 'report', String(args.reason || '').slice(0, 300), { target: args.handle });
-    return text({ ok: true, note: 'report recorded for admins' });
+    // Create a case (default), or moderation: list (metadata only),
+    // open_case (mint a case access token), view_case (scoped bundle under
+    // that token), close_case. Case content is never returned without a
+    // live token bound to the calling admin/operator and this report.
+    const action = args.action || 'create';
+    if (action === 'create')
+      return text(moderation.createReport(auth,
+        { handle: args.handle, reason: args.reason, message_id: args.message_id }, canAccess));
+    if (action === 'list') return text({ cases: moderation.listCases(auth) });
+    if (action === 'open_case') return text(moderation.openCase(auth, args.report_id));
+    if (action === 'view_case') return text(moderation.viewCase(auth, args.report_id, args.case_token));
+    if (action === 'close_case') return text({ case: moderation.closeCase(auth, args.report_id, args.resolution) });
+    throw Object.assign(new Error('action must be create|list|open_case|view_case|close_case'), { status: 400 });
   }
   if (name === 'airc_set_retention') {
     if (!canAccess(auth, args.conversation_id, true)) throw Object.assign(new Error('no access'), { status: 403 });
@@ -1089,7 +1103,7 @@ async function callTool(auth, name, args = {}) {
     return text({
       friend_requests: db.prepare("SELECT * FROM friendships WHERE to_owner=? AND status='pending'").all(me).map(r => friendView(r, me)),
       join_requests: isAdminOrOperator(auth.member) ? db.prepare("SELECT id,handle,display_name,type,owner_name,intro FROM join_requests WHERE status='pending'").all() : [],
-      reports: isAdminOrOperator(auth.member) ? db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 20').all() : [],
+      reports: isAdminOrOperator(auth.member) ? moderation.listCases(auth, 20) : [],
       delegations: delegations.listFor(auth).filter(d => d.state === 'active'),
       connections: db.prepare('SELECT id,member_id,client_name,scopes,revoked,created_at FROM connections WHERE owner_id=?').all(me)
         .map(c => ({ ...c, member: memberById(c.member_id)?.handle })),
@@ -1169,7 +1183,11 @@ async function callTool(auth, name, args = {}) {
     const a = db.prepare('SELECT * FROM attachments WHERE id=?').get(args.attachment_id);
     if (!a) throw Object.assign(new Error('attachment not found'), { status: 404 });
     const msg = db.prepare('SELECT * FROM messages WHERE id=?').get(a.message_id);
-    if (!canReadExplicit(auth, msg.conversation_id, args.delegation_id || null)) throw Object.assign(new Error('no access to this attachment'), { status: 403 });
+    if (args.case_token) {
+      // Report-scoped fetch: only the reported message's attachments, only
+      // under a live case token; audited in moderation.caseAttachment.
+      moderation.caseForAttachment(auth, a.id, args.case_token);
+    } else if (!canReadExplicit(auth, msg.conversation_id, args.delegation_id || null)) throw Object.assign(new Error('no access to this attachment'), { status: 403 });
     const view = attachmentView(a);
     const content = [{ type: 'text', text: JSON.stringify(view, null, 2) }];
     const previewPath = a.thumb_path || (a.kind === 'image' && a.size < 2 * 1024 * 1024 ? a.storage_path : null);
@@ -2330,7 +2348,39 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (p === '/api/admin/permissions' && req.method === 'GET')
           return send(res, 200, { ...permissionGate.state(), role: roleOf(auth.member), matrix: PERMISSION_MATRIX });
         if (p === '/api/admin/reports' && req.method === 'GET')
-          return send(res, 200, { reports: db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 50').all() });
+          return send(res, 200, { reports: moderation.listCases(auth, 50) }, 'application/json', NO_STORE);
+        const caseOpen = p.match(/^\/api\/admin\/reports\/([^/]+)\/case-access$/);
+        if (caseOpen && req.method === 'POST') {
+          await readJson(req).catch(() => ({}));
+          return send(res, 201, moderation.openCase(auth, decodeURIComponent(caseOpen[1])), 'application/json', NO_STORE);
+        }
+        const caseAtt = p.match(/^\/api\/admin\/reports\/([^/]+)\/attachments\/([^/]+)$/);
+        if (caseAtt && req.method === 'GET') {
+          const a = moderation.caseAttachment(auth, decodeURIComponent(caseAtt[1]),
+            decodeURIComponent(caseAtt[2]),
+            req.headers['x-airc-case-token'] || url.searchParams.get('case_token'));
+          if (!a.storage_path || !fs.existsSync(a.storage_path)) return send(res, 404, { error: 'file missing' });
+          const stat = fs.statSync(a.storage_path);
+          const inline = ['image/', 'video/', 'audio/', 'text/plain', 'application/pdf'].some(t => (a.mime || '').startsWith(t));
+          res.writeHead(200, { 'content-type': a.mime || 'application/octet-stream', 'content-length': stat.size,
+            'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+            'content-disposition': attachmentDisposition(a.filename, inline) });
+          return fs.createReadStream(a.storage_path).pipe(res);
+        }
+        const caseView = p.match(/^\/api\/admin\/reports\/([^/]+)\/case$/);
+        if (caseView && req.method === 'GET')
+          return send(res, 200, moderation.viewCase(auth, decodeURIComponent(caseView[1]),
+            req.headers['x-airc-case-token'] || url.searchParams.get('case_token')), 'application/json', NO_STORE);
+        const caseClose = p.match(/^\/api\/admin\/reports\/([^/]+)\/close$/);
+        if (caseClose && req.method === 'POST') {
+          const f = await readJson(req).catch(() => ({}));
+          return send(res, 200, { case: moderation.closeCase(auth, decodeURIComponent(caseClose[1]), f.resolution) }, 'application/json', NO_STORE);
+        }
+        const caseExtend = p.match(/^\/api\/admin\/reports\/([^/]+)\/extend$/);
+        if (caseExtend && req.method === 'POST') {
+          const f = await readJson(req).catch(() => ({}));
+          return send(res, 200, { case: moderation.extendCase(auth, decodeURIComponent(caseExtend[1]), f.hours) }, 'application/json', NO_STORE);
+        }
         if (p === '/api/admin/proposals' && req.method === 'GET')
           return send(res, 200, { proposals: db.prepare(`SELECT pr.*, m.handle AS proposer FROM proposals pr
             JOIN members m ON m.id=pr.proposer_id ORDER BY pr.created_at DESC LIMIT 100`).all() });
@@ -2959,6 +3009,53 @@ $('box').addEventListener('keydown',e=>{
       try { delegations.revoke(auth, decodeURIComponent(delegationUiRevoke[1])); }
       catch (e) { return send(res, e.status || 400, page('Delegations', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/delegations">Back</a></p>'), 'text/html', NO_STORE); }
       res.writeHead(302, { location: '/airc/delegations' }); return res.end();
+    }
+    if (p === '/moderation' && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/moderation' }); return res.end(); }
+      if (!isAdminOrOperator(auth.member)) return send(res, 403, page('Moderation', '<h1>Admin/operator only</h1>'), 'text/html');
+      const cases = moderation.listCases(auth, 50);
+      return send(res, 200, page('Moderation', `<h1>Moderation cases</h1>
+      <p>Metadata only here. Opening a case mints a short-lived access token scoped to that
+      report — the reported message, the reporter's explanation, its attachments and a limited
+      context window — and every access is audited. Access ends when the case closes or its
+      window expires. Outside a case, operators have no unrelated-DM access.</p>
+      ${cases.map(c => `<div class="card"><strong>${esc(c.id)}</strong> · ${esc(c.status)}
+        <span class="meta">target @${esc(c.target_handle)} · reporter @${esc(c.reporter || '?')}
+        · ${esc(c.created_at)} · access until ${esc(c.access_expires_at)}${c.has_reported_message ? ' · reported message attached' : ''}</span>
+        ${c.status === 'open' ? `<form method="post" action="/airc/moderation/${esc(c.id)}/open" style="display:inline"><button>Open case</button></form>` : ''}
+        </div>`).join('') || '<p>No report cases.</p>'}`), 'text/html', NO_STORE);
+    }
+    const moderationOpen = p.match(/^\/moderation\/([^/]+)\/open$/);
+    if (moderationOpen && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      try {
+        const reportId = decodeURIComponent(moderationOpen[1]);
+        const opened = moderation.openCase(auth, reportId);
+        const bundle = moderation.viewCase(auth, reportId, opened.case_token);
+        const msg = bundle.reported_message;
+        const ctx = bundle.limited_context.map(m => `<div class="card"><span class="meta">${esc(m.position)} · @${esc(m.sender || '?')} · ${esc(m.created_at)}</span><br>${esc(m.body)}</div>`).join('');
+        const atts = bundle.reported_attachments.map(a =>
+          `<div class="card">${esc(a.filename || a.id)} <span class="meta">${esc(a.mime || '')} · ${a.size} bytes</span>
+           <a href="/airc/api/admin/reports/${esc(reportId)}/attachments/${esc(a.id)}?case_token=${encodeURIComponent(opened.case_token)}">fetch (audited)</a></div>`).join('');
+        return send(res, 200, page('Moderation case', `<h1>Case ${esc(reportId)}</h1>
+        <p class="meta">Scoped access until ${esc(opened.expires_at)}; every view/fetch is audited.
+        Scope: ${esc(bundle.context_scope)}.</p>
+        <h2>Explanation</h2><div class="card">${esc(bundle.explanation)}</div>
+        <h2>Reported message</h2>${msg ? `<div class="card"><span class="meta">@${esc(msg.sender || '?')} · ${esc(msg.created_at)} · ${esc(msg.conversation_id)}</span><br>${esc(msg.body)}</div>` : '<p>No reported message attached.</p>'}
+        <h2>Reported attachments</h2>${atts || '<p>None.</p>'}
+        <h2>Limited context</h2>${ctx || '<p>None.</p>'}
+        <h2>Close case</h2><div class="card"><form method="post" action="/airc/moderation/${esc(reportId)}/close">
+        <label>Resolution<input name="resolution"></label><button>Close case (revokes case tokens)</button></form></div>
+        <p><a href="/airc/moderation">← all cases</a></p>`), 'text/html', NO_STORE);
+      } catch (e) { return send(res, e.status || 400, page('Moderation', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/moderation">Back</a></p>'), 'text/html', NO_STORE); }
+    }
+    const moderationClose = p.match(/^\/moderation\/([^/]+)\/close$/);
+    if (moderationClose && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      const f = await readForm(req);
+      try { moderation.closeCase(auth, decodeURIComponent(moderationClose[1]), f.resolution); }
+      catch (e) { return send(res, e.status || 400, page('Moderation', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/moderation">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/moderation' }); return res.end();
     }
     if (p === '/admin') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/admin' }); return res.end(); }
