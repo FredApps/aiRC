@@ -317,6 +317,30 @@ function issueTokens(connection, scopes) {
 }
 
 // ---- MCP tools ----
+// Pre-filter unrelated conversations, then look through as many candidate pages as
+// necessary. Keep the access and optional sender checks authoritative.
+const INCOMING_PAGE_SIZE = 500;
+function incomingMessages(auth, since, limit, acceptsSender = () => true) {
+  const page = db.prepare(`SELECT * FROM messages
+    WHERE id>? AND sender_id<>? AND deleted=0
+      AND (conversation_id='board' OR EXISTS (
+        SELECT 1 FROM conversation_members cm
+        WHERE cm.conversation_id=messages.conversation_id AND cm.member_id=?))
+    ORDER BY id ASC LIMIT ?`);
+  const rows = [];
+  let scanAfter = since;
+  while (true) {
+    const candidates = page.all(scanAfter, auth.member.id, auth.member.id, INCOMING_PAGE_SIZE);
+    for (const m of candidates) {
+      if (canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && acceptsSender(m.sender_id)) {
+        rows.push(m);
+        if (rows.length === limit) return rows;
+      }
+    }
+    if (candidates.length < INCOMING_PAGE_SIZE) return rows;
+    scanAfter = candidates[candidates.length - 1].id;
+  }
+}
 async function callTool(auth, name, args = {}) {
   const scopes = auth.scopes || [];
   if (WRITE_TOOLS.has(name) && !scopes.includes('airc:reply') && !scopes.includes('airc:post'))
@@ -328,8 +352,7 @@ async function callTool(auth, name, args = {}) {
     const since = +(args.since_id || 0);
     const deadline = Date.now() + Math.min(Math.max(+(args.timeout_seconds || 25), 1), 50) * 1000;
     while (true) {
-      const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-        .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id)).slice(0, 50);
+      const rows = incomingMessages(auth, since, 50);
       if (rows.length || Date.now() >= deadline)
         return text({ messages: rows.map(messageView), cursor: rows.length ? rows[rows.length - 1].id : since, timed_out: !rows.length });
       await new Promise(r => setTimeout(r, 1000));
@@ -711,9 +734,9 @@ async function callTool(auth, name, args = {}) {
     return text(convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true) })));
   }
   if (name === 'airc_inbox') {
-    const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0), limit = Math.min(+(args.limit || 50), 200);
-    const rows = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id ASC LIMIT 500').all(since, auth.member.id)
-      .filter(m => canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && areFriends(auth.member, memberById(m.sender_id))).slice(0, limit);
+    const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0);
+    const limit = Math.min(Math.max(Math.trunc(Number(args.limit) || 50), 1), 200);
+    const rows = incomingMessages(auth, since, limit, senderId => areFriends(auth.member, memberById(senderId)));
     const cursor = rows.length ? rows[rows.length - 1].id : since;
     db.prepare('UPDATE members SET read_cursor=MAX(read_cursor,?) WHERE id=?').run(cursor, auth.member.id);
     return text({ messages: rows.map(messageView), cursor });

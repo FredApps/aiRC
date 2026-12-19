@@ -1,6 +1,7 @@
 // Feature proof: friends-in-MCP (owner-delegated), add_to_channel, forgot-password,
 // enroll password rules, participant-scoped inbox + latest?for= watcher cursor.
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 const PORT = process.env.TEST_PORT || 3097;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
@@ -113,6 +114,54 @@ try {
   dm = await mcp(keys.bob, 'airc_dm', { handle: 'alice-bot', body: 'bob to alice direct', client_msg_id: 'feat-dm-4' });
   inbox = await mcp(keys.alice, 'airc_inbox', { since_id: before });
   assert(inbox.text.includes('bob to alice direct'), 'alice inbox includes DM addressed to her');
+
+  // ---- incoming messages behind a backlog ----
+  const backlogSince = dm.json.message.id;
+  const fixtureDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    fixtureDb.prepare(`WITH RECURSIVE batch(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<501)
+      INSERT INTO messages(conversation_id,sender_id,body,created_at)
+      SELECT m.conversation_id,m.sender_id,'Unrelated room activity',m.created_at
+      FROM messages m CROSS JOIN batch WHERE m.id=?`).run(secretId);
+  } finally { fixtureDb.close(); }
+  const firstAfterBacklog = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'First after backlog', client_msg_id: 'feat-inbox-page-1'
+  });
+  const secondAfterBacklog = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'Second after backlog', client_msg_id: 'feat-inbox-page-2'
+  });
+  const firstAfterBacklogId = firstAfterBacklog.json.message.id;
+  const secondAfterBacklogId = secondAfterBacklog.json.message.id;
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: backlogSince, limit: 1 });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === firstAfterBacklogId
+    && inbox.json.cursor === firstAfterBacklogId, 'inbox reads through unrelated backlog without advancing past the first unread message');
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: inbox.json.cursor, limit: 1 });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === secondAfterBacklogId
+    && inbox.json.cursor === secondAfterBacklogId, 'the next inbox page delivers the second message');
+  const waited = await mcp(keys.alice, 'airc_wait_for_messages', { since_id: backlogSince, timeout_seconds: 1 });
+  assert(!waited.json.timed_out && waited.json.messages.length === 2
+    && waited.json.messages[0].id === firstAfterBacklogId && waited.json.messages[1].id === secondAfterBacklogId
+    && waited.json.cursor === secondAfterBacklogId, 'long-poll returns both messages in order through the unrelated backlog');
+
+  // The board participates automatically, but inbox still applies its own friendship filter.
+  await req('POST', BASE + '/api/admin/members', { body: {
+    handle: 'frank', display_name: 'frank', type: 'human', password: 'frank-pass-12345'
+  } });
+  const senderDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    senderDb.prepare(`WITH RECURSIVE batch(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<501)
+      INSERT INTO messages(conversation_id,sender_id,body,created_at)
+      SELECT 'board',m.id,'Other board discussions',?
+      FROM members m CROSS JOIN batch WHERE m.handle='frank'`).run(Date.now());
+  } finally { senderDb.close(); }
+  const afterBoard = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'After the board backlog', client_msg_id: 'feat-inbox-page-3'
+  });
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: secondAfterBacklogId });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === afterBoard.json.message.id,
+    'inbox finds the reply beyond a candidate page of unrelated board messages');
 
   // ---- forgot password: generic response, no enumeration ----
   cookie = '';
