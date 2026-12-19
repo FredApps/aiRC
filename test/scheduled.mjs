@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { publishMessageWithAttachments } from '../src/message-attachments.mjs';
 import { createScheduledDelivery, persistScheduledMessage, refuseScheduledDelivery, listScheduledMessages, cancelScheduledMessage } from '../src/scheduled.mjs';
 
 function fixture(send) {
@@ -127,4 +128,42 @@ test('delivery that commits first cannot be cancelled', async () => {
   await f.tick();
   assert.throws(() => cancelScheduledMessage(f.db, 'alice', 'hello', 1001), { status: 409, message: 'scheduled message was already sent' });
   assert.equal(f.count(), 1);
+});
+
+async function publishScheduled(db, id, write) {
+  return publishMessageWithAttachments(db, [], () => assert.fail('scheduled delivery has no attachments'),
+    () => ({ mid: write(), deduplicated: false }), id);
+}
+
+test('a cancellation after selection stops the real publication transaction', async () => {
+  let startPublish, finishSelection;
+  const selected = new Promise(resolve => { finishSelection = resolve; });
+  const released = new Promise(resolve => { startPublish = resolve; });
+  const f = fixture(async ({ id }, db, write) => {
+    finishSelection();
+    await released;
+    assert.deepEqual(await publishScheduled(db, id, write), { deduplicated: true, duplicate: null });
+  });
+  const delivery = f.tick();
+  await selected;
+  cancelScheduledMessage(f.db, 'alice', 'hello', 1000);
+  startPublish();
+  await delivery;
+  await f.tick();
+  assert.equal(f.count(), 0);
+  assert.equal(f.state().sent, 0);
+  assert.equal(f.state().next_attempt_at, null);
+  assert.equal(listScheduledMessages(f.db, 'alice', { status: 'history' }).scheduled[0].cancelled_at, 1000);
+});
+
+test('the real publication transaction wins before cancellation and rejects a stale retry', async () => {
+  const f = fixture(({ id }, db, write) => publishScheduled(db, id, write));
+  await f.tick();
+  assert.throws(() => cancelScheduledMessage(f.db, 'alice', 'hello', 1001),
+    { status: 409, message: 'scheduled message was already sent' });
+  const retried = await publishScheduled(f.db, 'hello', () => assert.fail('stale retry attempted a second write'));
+  assert.equal(retried.deduplicated, true);
+  assert.equal(f.state().sent, 1);
+  assert.equal(f.count(), 1);
+  assert.equal(listScheduledMessages(f.db, 'alice', { status: 'history' }).scheduled[0].cancelled_at, null);
 });

@@ -1,9 +1,14 @@
+// Called inside the publishing transaction; never acknowledge a cancelled row.
+export function claimScheduledMessage(db, scheduleId) {
+  return db.prepare(`UPDATE scheduled SET sent=1, failure_reason=NULL, next_attempt_at=NULL
+    WHERE id=? AND sent=0 AND failed_at IS NULL AND cancelled_at IS NULL`).run(scheduleId).changes !== 0;
+}
+
 // Scheduled delivery owns its acknowledgement: the row and message commit together.
 export function persistScheduledMessage(db, scheduleId, write) {
   db.exec('BEGIN IMMEDIATE');
   try {
-    const claimed = db.prepare('UPDATE scheduled SET sent=1, failure_reason=NULL, next_attempt_at=NULL WHERE id=? AND sent=0 AND failed_at IS NULL AND cancelled_at IS NULL').run(scheduleId);
-    if (!claimed.changes) {
+    if (!claimScheduledMessage(db, scheduleId)) {
       db.exec('ROLLBACK');
       return null;
     }
