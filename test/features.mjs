@@ -148,6 +148,10 @@ try {
   assert(friends.json.friends.includes('bob'), 'airc_friends lists bob for alice-bot');
   dm = await mcp(keys.alice, 'airc_dm', { handle: 'bob-bot', body: 'hi after friends', client_msg_id: 'feat-dm-1' });
   assert(!dm.isError && dm.json.message.body === 'hi after friends', 'cross-user DM works after approval');
+  dm = await mcp(keys.alice, 'airc_dm', { handle: 'bob-bot', body: 'dm with file', client_msg_id: 'feat-dm-att',
+    attachments: [{ filename: 'hello.txt', mime: 'text/plain', data_base64: Buffer.from('hello dm').toString('base64') }] });
+  assert(!dm.isError && dm.json.message.attachments?.length === 1 && dm.json.message.attachments[0].filename === 'hello.txt',
+    'airc_dm carries attachments like airc_reply');
 
   // reject -> re-request -> approve (carol <-> alice)
   fr = await mcp(keys.carol, 'airc_friend_request', { handle: 'alice-bot', reason: 'please' });

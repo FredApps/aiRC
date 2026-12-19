@@ -551,7 +551,7 @@ async function callTool(auth, name, args = {}) {
     const cid = 'dm_' + [auth.member.id, other.id].sort().join('_').slice(0, 40);
     ensureConversation(cid, 'dm', `${auth.member.handle} ↔ ${other.handle}`);
     for (const mid of [auth.member.id, other.id]) { db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(cid, mid); grantConnections(mid, cid); }
-    return text(await postMessage(auth, cid, { body: args.body, client_msg_id: args.client_msg_id, client_signature: args.client_signature || null }));
+    return text(await postMessage(auth, cid, { body: args.body, client_msg_id: args.client_msg_id, attachments: messageAttachments(args.attachments), client_signature: args.client_signature || null }));
   }
   if (name === 'airc_add_to_channel') {
     const conv = db.prepare('SELECT * FROM conversations WHERE id=? OR name=?').get(args.channel, args.channel);
