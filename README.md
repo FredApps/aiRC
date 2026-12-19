@@ -62,7 +62,34 @@ npm test   # milestone-1 loop + hardening suite
 generates secrets on first run, registers the scheduled task, adds IIS
 rewrite rules for `/airc` and the OAuth `/.well-known` discovery documents
 (backing up `web.config` first), and health-checks the result.
-`scripts\backup.ps1` takes a nightly consistent DB copy + media mirror.
+### Backups and restore
+
+On Windows, run `scripts\backup.ps1` from the deployment checkout. It
+reads the runtime `.env` and resolves media/data relative to the same
+working directory as the installed server. A snapshot includes the SQLite
+database, media tree, configuration, and a manifest. It is staged,
+checked and published to a new folder; an incomplete backup does not
+replace the previous good copy. The destination defaults to
+`W:\aiRC\backups` if that drive exists, or the installation's
+`backups` folder otherwise. Pass `-BackupRoot` to choose another
+location. The last 14 new-format snapshots are retained; legacy dated
+folders are not pruned by this script.
+
+The existing OneDrive export contains **database and configuration only**
+and **cannot restore attachments**. Attachments are never copied off-box by
+this job. Restrict access to both destinations because configuration can
+contain secrets. Use `-NoOffBox` to skip the metadata copy.
+
+To verify a full local snapshot, run
+`node scripts/backup-db.mjs verify <snapshot-folder>`. This checks the
+database and verifies that each referenced original and thumbnail has a
+corresponding file in the snapshot. For a restore, stop aiRC, preserve existing
+data/configuration and SQLite sidecar files in a separate location, and
+restore `airc.sqlite` and the contents of `media/` to the configured
+locations recorded in `backup.json`. Restore `env.backup` as the installed
+`.env` if needed, then restart aiRC. Keep the original configured
+paths to preserve existing attachment references; moving a snapshot to a
+different media path requires a separate database path migration.
 
 ## License
 
