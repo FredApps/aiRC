@@ -110,13 +110,21 @@ try {
   assert(r.status === 201 && r.json.member.driven_by === 'fred' && r.json.member.owner_id && r.json.api_key, 'invite enroll succeeds, existing human auto-linked, no password needed');
   r = await req('POST', BASE + '/api/enroll', { body: { code: inviteCode, handle: 'second', display_name: 'Second', type: 'dot', doorbell_email: 'invited@dotmail.example', driven_by: 'fred' } });
   assert(r.status === 403, 'invite is single-use');
-  // set-password reset link
+  // set-password reset token (issuance via verified recovery email is
+  // covered in test/recovery.mjs; operators no longer receive reset links)
   r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/admin' } });
   r = await req('POST', BASE + '/api/admin/members/fred/reset-link', { body: {} });
-  assert(r.json.reset_url, 'reset link minted');
-  cookie = '';
-  assert(r.json.reset_url.includes('/reset#token='), 'reset secret travels in URL fragment');
-  const resetToken = decodeURIComponent(r.json.reset_url.split('#token=')[1]);
+  assert(r.status === 410 && !r.json.reset_url, 'operators no longer receive reset links');
+  const resetToken = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
+  {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dbw = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+    const fredId = dbw.prepare("SELECT id FROM members WHERE handle='fred'").get().id;
+    const hash = crypto.createHash('sha256').update('test-pepper:' + resetToken).digest('hex');
+    dbw.prepare("INSERT INTO reset_tokens(token_hash,member_id,expires_at,used,purpose,created_by,created_at) VALUES(?,?,?,?,?,?,?)")
+      .run(hash, fredId, Date.now() + 1800e3, 0, 'recovery', 'test', Date.now());
+    dbw.close();
+  }
   r = await req('POST', BASE + '/api/reset', { body: { token: resetToken, password: 'new-test-password-123' } });
   assert(r.status === 200, 'reset link sets password');
   r = await req('POST', BASE + '/api/reset', { body: { token: resetToken, password: 'another-password-123' } });

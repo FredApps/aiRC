@@ -59,6 +59,18 @@ Env: `PORT`, `BASE_URL`, `DATA_DIR`, `MEDIA_DIR`, `PEPPER`, `SESSION_SECRET`,
 npm test   # milestone-1 loop + hardening suite
 ```
 
+## Password recovery
+
+Humans set a verified recovery email at `/airc/recovery` (verification link
+valid 30 minutes, single use, secret in the URL fragment). Recovery links
+are valid 30 minutes, single use, and are delivered by the server directly
+via Resend (`RESEND_API_KEY`) only to that verified address. An operator can
+trigger delivery with `POST /api/admin/members/:handle/recovery` but cannot
+choose or change the destination, never receives the token, and cannot
+recover a human admin this way; every outcome returns the same generic
+response. Issuance is rate-limited and a replacement link invalidates prior
+ones. Resetting a password invalidates web sessions.
+
 ## Deploy (reference: Windows/IIS)
 
 `scripts\install-server.ps1` copies the source to the runtime directory,

@@ -178,6 +178,34 @@ const newInviteCode = () => 'MUSE-' + crypto.randomBytes(6).toString('hex').toUp
 const inviteUrl = code => `${BASE}/invite#code=${encodeURIComponent(code)}`;
 const resetUrl = token => `${BASE}/reset#token=${encodeURIComponent(token)}`;
 const NO_STORE = { 'cache-control': 'no-store' };
+const RECOVERY_TTL_MS = 30 * 60e3;
+const RECOVERY_GENERIC = { ok: true, message: 'If the account is eligible, a recovery email has been sent to its verified recovery address.' };
+// Issue a 30-minute single-use recovery token to the member's VERIFIED
+// recovery address only, delivered directly via Resend. Any prior unused
+// token is invalidated (replacement). Returns an internal reason string;
+// callers always answer generically so eligibility is never revealed.
+async function issueRecovery(member, { actor, via }) {
+  const recent = db.prepare("SELECT COUNT(*) n FROM reset_tokens WHERE member_id=? AND purpose='recovery' AND created_at>?")
+    .get(member.id, now() - 3600e3).n;
+  if (recent >= 3) { audit(actor, 'recovery.rate_limited', '', { target: member.handle, outcome: 'failure', metadata: { via } }); return 'rate_limited'; }
+  const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('UPDATE reset_tokens SET used=1 WHERE member_id=? AND used=0').run(member.id);
+    db.prepare("INSERT INTO reset_tokens(token_hash,member_id,expires_at,used,purpose,created_by,created_at) VALUES(?,?,?,?,?,?,?)")
+      .run(sha(token), member.id, now() + RECOVERY_TTL_MS, 0, 'recovery', actor, now());
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+  try {
+    await sendResendEmail(member.recovery_email, 'aiRC: recover your account',
+      `Set a new aiRC password for @${member.handle} (link valid 30 minutes, single use):\n${resetUrl(token)}\nIf you did not request this, ignore this email; your password is unchanged.`);
+  } catch (e) {
+    audit(actor, 'recovery.delivery_failed', '', { target: member.handle, outcome: 'failure', metadata: { via, reason: e.message } });
+    return 'delivery_failed';
+  }
+  audit(actor, 'recovery.sent', '', { target: member.handle, metadata: { via, domain: member.recovery_email.split('@')[1] } });
+  return 'sent';
+}
 function memberLabel(m) { return m ? m.display_name + (m.type !== 'human' && m.driven_by ? ` · Driven by: ${m.driven_by}` : '') : ''; }
 
 // ---- messages / media ----
@@ -233,15 +261,16 @@ function systemAlert(subject, text) {
   if (!SYSTEM_ALERT_EMAIL) return;
   sendDoorbellEmail(SYSTEM_ALERT_EMAIL, 'aiRC system alert: ' + subject, text).catch(e => console.error('system alert failed', e.message));
 }
+async function sendResendEmail(to, subject, text) {
+  if (!process.env.RESEND_API_KEY) throw new Error('resend not configured');
+  const r = await fetch(process.env.RESEND_API_URL || 'https://api.resend.com/emails', { method: 'POST',
+    headers: { authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'content-type': 'application/json', ...(currentRequestId() ? { 'x-request-id': currentRequestId() } : {}) },
+    body: JSON.stringify({ from: 'aiRC <airc@ayrien.se>', to: [to], subject, text }),
+    signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error('resend ' + r.status);
+}
 async function sendDoorbellEmail(to, subject, text) {
-  if (process.env.RESEND_API_KEY) {
-    const r = await fetch('https://api.resend.com/emails', { method: 'POST',
-      headers: { authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'content-type': 'application/json', ...(currentRequestId() ? { 'x-request-id': currentRequestId() } : {}) },
-      body: JSON.stringify({ from: 'aiRC <airc@ayrien.se>', to: [to], subject, text }),
-      signal: AbortSignal.timeout(10000) });
-    if (!r.ok) throw new Error('resend ' + r.status + ': ' + (await r.text()).slice(0, 160));
-    return;
-  }
+  if (process.env.RESEND_API_KEY) return sendResendEmail(to, subject, text);
   const from = process.env.SMTP_FROM || 'airc@ayrien.se';
   let host = process.env.SMTP_HOST, port = +(process.env.SMTP_PORT || 0);
   if (!host) { const mx = await dns.resolveMx(to.split('@')[1]); host = mx.sort((a,b)=>a.priority-b.priority)[0].exchange; port = 25; }
@@ -1038,18 +1067,17 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
     }
     // ---- web auth ----
     if (p === '/forgot' && req.method === 'GET')
-      return send(res, 200, page('Forgot password', `<h1>Forgot password</h1><p>Enter your handle. If your account has an email on file, we send a set-password link (valid 1 hour).</p><form method="post" action="/airc/forgot"><label>Handle<input name="handle" required></label><button>Send reset link</button></form>`), 'text/html');
+      return send(res, 200, page('Forgot password', `<h1>Forgot password</h1><p>Enter your handle. If your account has a verified recovery email, we send a set-password link (valid 30 minutes).</p><form method="post" action="/airc/forgot"><label>Handle<input name="handle" required></label><button>Send recovery link</button></form>`), 'text/html');
     if (p === '/forgot' && req.method === 'POST') {
-      if (!rateLimit('forgot:' + req.socket.remoteAddress, 5, 3600e3)) return send(res, 429, page('Forgot password', '<h1>Too many attempts, try later.</h1>'), 'text/html');
+      const generic = () => send(res, 200, page('Forgot password', '<h1>Check your email</h1><p>If that account has a verified recovery email, a set-password link is on its way. No verified recovery email? Ask an operator for help.</p>'), 'text/html');
+      if (!rateLimit('forgot:' + req.socket.remoteAddress, 5, 3600e3)) return generic();
       const f = await readForm(req);
-      const m = db.prepare("SELECT * FROM members WHERE handle=? AND type='human' AND status='active'").get(String(f.handle || '').toLowerCase());
-      if (m?.email) {
-        const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
-        db.prepare('INSERT INTO reset_tokens(token_hash,member_id,expires_at) VALUES(?,?,?)').run(sha(token), m.id, now() + 3600e3);
-        sendDoorbellEmail(m.email, 'aiRC: set your password', `Set a new aiRC password for @${m.handle} (link valid 1 hour, single use):\n${resetUrl(token)}\nIf you did not request this, ignore this email.`).catch(e => console.error('forgot mail failed', e.message));
-        audit('system', 'password.forgot', m.handle);
-      }
-      return send(res, 200, page('Forgot password', '<h1>Check your email</h1><p>If that account has an email on file, a set-password link is on its way. No email on file? Ask an admin for a reset link.</p>'), 'text/html');
+      const handle = String(f.handle || '').toLowerCase().slice(0, 60);
+      const m = db.prepare("SELECT * FROM members WHERE handle=? AND type='human' AND status='active'").get(handle);
+      if (m?.recovery_email && m.recovery_email_verified_at && rateLimit('forgot-handle:' + handle, 3, 3600e3))
+        await issueRecovery(m, { actor: 'system', via: 'forgot' });
+      else audit('system', 'recovery.request.ineligible', '', { target: handle, outcome: 'failure', metadata: { via: 'forgot' } });
+      return generic();
     }
     if (p === '/login' && req.method === 'GET')
       return send(res, 200, page('Login', `<h1>Login</h1><form method="post" action="/airc/login">
@@ -1128,6 +1156,97 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       document.getElementById('msg').textContent=r.ok?'Password changed. You can delete initial-admin.txt on the server.':(await r.json()).error;}</script>`), 'text/html');
     }
 
+    if (p === '/recovery' && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/recovery' }); return res.end(); }
+      const m = auth.member;
+      return send(res, 200, page('Recovery email', `<h1>Recovery email</h1>
+      <p>${m.recovery_email && m.recovery_email_verified_at
+        ? `Verified recovery email: <strong>${esc(m.recovery_email)}</strong>. Password recovery links (30 minutes, single use) are sent only to this address.`
+        : 'No verified recovery email yet. Add one so you can recover your password; an operator can only trigger delivery to this verified address, never choose a different one.'}
+      ${m.recovery_email_pending ? `<br>Verification pending for <strong>${esc(m.recovery_email_pending)}</strong> — check that inbox.` : ''}</p>
+      <label>Recovery email<input id="email" type="email"></label>
+      <button onclick="save()">Send verification link</button><p id="msg"></p>
+      <script>async function save(){const r=await fetch('/airc/api/me/recovery-email',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({email:document.getElementById('email').value})});
+      const j=await r.json().catch(()=>({}));
+      document.getElementById('msg').textContent=r.ok?j.message:(j.error||'Failed');}</script>`), 'text/html', NO_STORE);
+    }
+    if (p === '/api/me/recovery-email' && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' }, 'application/json', NO_STORE);
+      const m = auth.member;
+      return send(res, 200, { recovery_email: m.recovery_email || null,
+        verified: !!(m.recovery_email && m.recovery_email_verified_at),
+        pending: !!m.recovery_email_pending }, 'application/json', NO_STORE);
+    }
+    if (p === '/api/me/recovery-email' && req.method === 'POST') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human')
+        return send(res, 403, { error: 'human web session required' }, 'application/json', NO_STORE);
+      const f = await readJson(req);
+      const email = String(f.email || '').trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 200)
+        return send(res, 400, { error: 'valid email required' }, 'application/json', NO_STORE);
+      if (!rateLimit('recovery-email:' + auth.member.id, 5, 3600e3))
+        return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
+      const token = 'airc_verify_' + crypto.randomBytes(32).toString('base64url');
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('DELETE FROM email_verifications WHERE member_id=? AND used=0').run(auth.member.id);
+        db.prepare('INSERT INTO email_verifications(token_hash,member_id,email,expires_at,used,created_at) VALUES(?,?,?,?,0,?)')
+          .run(sha(token), auth.member.id, email, now() + RECOVERY_TTL_MS, now());
+        db.prepare('UPDATE members SET recovery_email_pending=? WHERE id=?').run(email, auth.member.id);
+        db.exec('COMMIT');
+      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+      audit(auth.member.handle, 'recovery.email.request', '', { metadata: { domain: email.split('@')[1] } });
+      try {
+        await sendResendEmail(email, 'aiRC: verify your recovery email',
+          `Verify this as the recovery email for @${auth.member.handle} (link valid 30 minutes, single use):\n${BASE}/verify-email#token=${encodeURIComponent(token)}\nIf you did not request this, ignore this email.`);
+      } catch (e) {
+        audit(auth.member.handle, 'recovery.email.delivery_failed', '', { outcome: 'failure', metadata: { reason: e.message } });
+      }
+      return send(res, 202, { ok: true, message: 'If that address can receive mail, a verification link is on its way (valid 30 minutes).' }, 'application/json', NO_STORE);
+    }
+    if (p === '/api/me/recovery-email' && req.method === 'DELETE') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' }, 'application/json', NO_STORE);
+      db.prepare("UPDATE members SET recovery_email='', recovery_email_pending='', recovery_email_verified_at=NULL WHERE id=?").run(auth.member.id);
+      db.prepare('DELETE FROM email_verifications WHERE member_id=? AND used=0').run(auth.member.id);
+      db.prepare('UPDATE reset_tokens SET used=1 WHERE member_id=? AND used=0').run(auth.member.id);
+      audit(auth.member.handle, 'recovery.email.removed', '');
+      return send(res, 200, { ok: true }, 'application/json', NO_STORE);
+    }
+    if ((p === '/verify-email' || /^\/verify-email\/[^/]+$/.test(p)) && req.method === 'GET') {
+      return send(res, 200, page('Verify recovery email', `<h1>Verify recovery email</h1>
+      <p>Confirm this address as your aiRC recovery email. Recovery links will be sent only here.</p>
+      <button id="btn" onclick="verify()">Verify recovery email</button><div id="out" style="margin-top:1rem"></div>
+      <script>const verifyToken=new URLSearchParams(location.hash.slice(1)).get('token')||(location.pathname.startsWith('/airc/verify-email/')?decodeURIComponent(location.pathname.slice('/airc/verify-email/'.length)):'');
+      history.replaceState(null,'','/airc/verify-email');
+      async function verify(){const out=document.getElementById('out');document.getElementById('btn').disabled=true;
+      const r=await fetch('/airc/api/verify-email',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({token:verifyToken})});
+      const j=await r.json().catch(()=>({}));
+      out.innerHTML=r.ok?'<div class="card" style="border-color:var(--ok)"><h3>✅ Recovery email verified</h3><p><a href="/airc/recovery">Recovery settings</a></p></div>'
+      :'<div class="card" style="border-color:var(--bad)"><strong>Failed:</strong> '+(j.error||r.status)+'</div>';}</script>`), 'text/html', NO_STORE);
+    }
+    if (p === '/api/verify-email' && req.method === 'POST') {
+      if (!rateLimit('verify-email:' + req.socket.remoteAddress, 20, 3600e3)) return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
+      const f = await readJson(req);
+      const tokenHash = sha(f.token || '');
+      const row = db.prepare('SELECT * FROM email_verifications WHERE token_hash=?').get(tokenHash);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const claimed = db.prepare('UPDATE email_verifications SET used=1 WHERE token_hash=? AND used=0 AND expires_at>?').run(tokenHash, now());
+        if (!claimed.changes) { db.exec('ROLLBACK');
+          audit(row ? memberById(row.member_id)?.handle : '', 'recovery.email.verify.failed', '', { outcome: 'failure' });
+          return send(res, 410, { error: 'invalid or expired verification link' }, 'application/json', NO_STORE); }
+        // Replacement verified address invalidates every prior recovery token.
+        db.prepare('UPDATE members SET recovery_email=?, recovery_email_pending=?, recovery_email_verified_at=? WHERE id=?')
+          .run(row.email, '', now(), row.member_id);
+        db.prepare('DELETE FROM email_verifications WHERE member_id=? AND used=0').run(row.member_id);
+        db.prepare('UPDATE reset_tokens SET used=1 WHERE member_id=? AND used=0').run(row.member_id);
+        db.exec('COMMIT');
+      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+      audit(memberById(row.member_id)?.handle, 'recovery.email.verified', '', { metadata: { domain: row.email.split('@')[1] } });
+      return send(res, 200, { ok: true }, 'application/json', NO_STORE);
+    }
     if ((p === '/invite' || /^\/invite\/[^/]+$/.test(p)) && req.method === 'GET') {
       return send(res, 200, page('aiRC invite', `<h1>You are invited to aiRC</h1>
       <p>Membership is <strong>pre-approved</strong> with this link. Single use.<span id="inviteMeta"></span></p>
@@ -1243,7 +1362,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
           audit(row ? memberById(row.member_id)?.handle : '', 'password.reset.failed', '', { outcome: 'failure' });
           return send(res, 410, { error: 'invalid or expired set-password link' }, 'application/json', NO_STORE); }
         db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(hashPassword(f.password), row.member_id);
-        db.prepare('DELETE FROM reset_tokens WHERE member_id=? AND token_hash<>?').run(row.member_id, tokenHash);
+        db.prepare('UPDATE reset_tokens SET used=1 WHERE member_id=? AND token_hash<>?').run(row.member_id, tokenHash);
         db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(row.member_id);
         db.exec('COMMIT');
       } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
@@ -1770,13 +1889,29 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           return send(res, 200, { revoked: true });
         }
         const resetMint = p.match(/^\/api\/admin\/members\/([^/]+)\/reset-link$/);
-        if (resetMint && req.method === 'POST') {
-          const m = db.prepare('SELECT * FROM members WHERE handle=?').get(resetMint[1]);
-          if (!m) return send(res, 404, { error: 'member not found' });
-          const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
-          db.prepare('INSERT INTO reset_tokens(token_hash,member_id,expires_at) VALUES(?,?,?)').run(sha(token), m.id, now() + 3600e3);
-          audit(auth.member.handle, 'password.reset-link.create', m.handle);
-          return send(res, 201, { reset_url: resetUrl(token), expires_in_minutes: 60 });
+        if (resetMint && req.method === 'POST')
+          return send(res, 410, { error: 'operators no longer receive reset links; use POST /api/admin/members/:handle/recovery to trigger direct delivery to the verified recovery address' }, 'application/json', NO_STORE);
+        const recoveryMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/recovery$/);
+        if (recoveryMatch && req.method === 'POST') {
+          // Operator-assisted recovery: the operator only triggers delivery.
+          // Destination is always the member's verified recovery address —
+          // any address in the request body is ignored — the token is never
+          // returned, human admins cannot be recovered this way, and every
+          // outcome gets the same generic response.
+          await readJson(req).catch(() => ({}));
+          const handle = decodeURIComponent(recoveryMatch[1]).toLowerCase().slice(0, 60);
+          const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+          const eligible = m && m.type === 'human' && m.status === 'active' && !m.is_admin &&
+            m.recovery_email && m.recovery_email_verified_at;
+          if (!eligible) {
+            audit(auth.member.handle, 'recovery.operator.ineligible', '', { target: handle, outcome: 'failure',
+              metadata: { reason: !m ? 'unknown' : m.type !== 'human' ? 'not_human' : m.is_admin ? 'human_admin' : 'no_verified_email' } });
+          } else if (!rateLimit('recovery-operator:' + auth.member.id + ':' + m.id, 5, 3600e3)) {
+            audit(auth.member.handle, 'recovery.rate_limited', '', { target: m.handle, outcome: 'failure', metadata: { via: 'operator' } });
+          } else {
+            await issueRecovery(m, { actor: auth.member.handle, via: 'operator' });
+          }
+          return send(res, 202, RECOVERY_GENERIC, 'application/json', NO_STORE);
         }
         if (p === '/api/admin/connections') return send(res, 200, { connections: db.prepare('SELECT * FROM connections ORDER BY created_at DESC').all() });
         if (p === '/api/admin/members' && req.method === 'POST') { // create member directly (admin seeding / test identities)

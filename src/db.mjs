@@ -23,6 +23,7 @@ const FK_PLAN = {
   webhooks: [['member_id', 'members', 'id']],
   push_subs: [['member_id', 'members', 'id']],
   invites: [['used_by', 'members', 'id'], ['created_by', 'members', 'id'], ['owner_id', 'members', 'id']],
+  email_verifications: [['member_id', 'members', 'id']],
   friendships: [['from_owner', 'members', 'id'], ['to_owner', 'members', 'id']],
 };
 const INDEX_PLAN = [
@@ -194,6 +195,14 @@ export function openDb(dataDir, mediaDir) {
       WHEN OLD.password_hash IS NOT NEW.password_hash OR OLD.totp_secret IS NOT NEW.totp_secret
         OR OLD.status IS NOT NEW.status OR OLD.is_admin IS NOT NEW.is_admin
       BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
+  db.exec(`CREATE TABLE IF NOT EXISTS email_verifications(token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL,
+    email TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER DEFAULT 0, created_at INTEGER NOT NULL)`);
+  for (const [tbl, col, def] of [['members','recovery_email',"TEXT DEFAULT ''"],
+      ['members','recovery_email_pending',"TEXT DEFAULT ''"],['members','recovery_email_verified_at','INTEGER'],
+      ['reset_tokens','purpose',"TEXT DEFAULT 'reset'"],['reset_tokens','created_by',"TEXT DEFAULT ''"],
+      ['reset_tokens','created_at','INTEGER DEFAULT 0']])
+    if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col))
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
   for (const col of ['request_id', 'category', 'outcome', 'target', 'metadata'])
     if (!db.prepare('PRAGMA table_info(audit)').all().some(c => c.name === col))
       db.exec(`ALTER TABLE audit ADD COLUMN ${col} TEXT`);
