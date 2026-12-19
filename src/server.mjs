@@ -1350,13 +1350,19 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (p === '/api/invites' && req.method === 'POST') return send(res, 201, mintBoundInvite(auth, await readJson(req)));
       if (p === '/api/stream') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-        let cursor = +(url.searchParams.get('since_id') || 0);
-        if (!cursor) cursor = db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
+        const parseCursor = value => typeof value === 'string' && /^\d+$/.test(value) &&
+          Number.isSafeInteger(Number(value)) ? Number(value) : null;
+        let cursor = parseCursor(req.headers['last-event-id']) ?? parseCursor(url.searchParams.get('since_id')) ??
+          db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
         const tick = () => {
           try {
-            const rows = db.prepare('SELECT * FROM messages WHERE id>? AND deleted=0 ORDER BY id ASC LIMIT 100').all(cursor)
-              .filter(m => canAccess(auth, m.conversation_id));
-            for (const m of rows) { cursor = Math.max(cursor, m.id); res.write(`event: message\ndata: ${JSON.stringify(messageView(m))}\n\n`); }
+            const rows = db.prepare('SELECT * FROM messages WHERE id>? AND deleted=0 ORDER BY id ASC LIMIT 100').all(cursor);
+            for (const m of rows) {
+              cursor = m.id;
+              if (canAccess(auth, m.conversation_id)) {
+                res.write(`id: ${m.id}\nevent: message\ndata: ${JSON.stringify(messageView(m))}\n\n`);
+              }
+            }
             const members = db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember);
             res.write(`event: presence\ndata: ${JSON.stringify(members)}\n\n`);
             const typ = [];
@@ -1444,8 +1450,12 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const msgMatch = p.match(/^\/api\/conversations\/([^/]+)\/messages$/);
       if (msgMatch && req.method === 'GET') {
         if (!canAccess(auth, msgMatch[1])) return send(res, 403, { error: 'no read grant' });
+        // Capture the stream starting point before reading history so intervening
+        // messages are replayed when the browser opens its EventSource.
+        const streamCursor = url.searchParams.get('stream_cursor') === '1'
+          ? db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id : null;
         const rows = db.prepare('SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?').all(msgMatch[1], Math.min(+(url.searchParams.get('limit') || 50), 200)).reverse();
-        return send(res, 200, { messages: rows.map(messageView) });
+        return send(res, 200, { messages: rows.map(messageView), ...(streamCursor === null ? {} : { stream_cursor: streamCursor }) });
       }
       if (msgMatch && req.method === 'POST') {
         const f = await readJson(req);
@@ -1577,11 +1587,12 @@ function line(m){
   return h+'</div>';
 }
 function sys(t){$('log').innerHTML+='<div class="sys">*** '+esc(t)+'</div>';$('log').scrollTop=1e9}
-async function loadHistory(){
-  const r=await fetch('/airc/api/conversations/'+encodeURIComponent(cur)+'/messages?limit=100');
+async function loadHistory(withStreamCursor=false){
+  const r=await fetch('/airc/api/conversations/'+encodeURIComponent(cur)+'/messages?limit=100'+(withStreamCursor?'&stream_cursor=1':''));
   const j=await r.json(); $('log').innerHTML=(j.messages||[]).map(line).join('');
   for(const m of (j.messages||[])) seen[m.id]=1;
   $('log').scrollTop=1e9;
+  return j.stream_cursor;
 }
 function renderChans(){
   const btn=c=>'<button class="chan'+(c.id===cur?' on':'')+'" data-id="'+esc(c.id)+'">'+(c.kind==='dm'?'@':'#')+esc(c.name)+(unread[c.id]?'<span class="unread">'+unread[c.id]+'</span>':'')+'</button>';
@@ -1618,6 +1629,14 @@ async function refreshConvs(){
 }
 (async()=>{
   me=(await (await fetch('/airc/api/me')).json()).member;
+  await refreshConvs(); const cursor=await loadHistory(true); $('box').focus();
+  const es=new EventSource('/airc/api/stream'+(Number.isSafeInteger(cursor)?'?since_id='+cursor:''));
+  $('pushBtn').onclick=async()=>{try{const reg=await navigator.serviceWorker.register('/airc/sw.js');const perm=await Notification.requestPermission();if(perm!=='granted'){sys('push permission denied');return;}
+    const vk=await (await fetch('/airc/api/push/vapid')).json();
+    const key=Uint8Array.from(atob(vk.public_key.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+    const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+    await fetch('/airc/api/push/subscribe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(sub)});
+    sys('push notifications enabled');}catch(e){sys('push failed: '+e.message)}};
   await refreshConvs(); await loadHistory(); $('box').focus();
   const es=new EventSource('/airc/api/stream');
   const setupPush = ${enableBrowserPush.toString()};
