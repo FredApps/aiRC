@@ -43,8 +43,11 @@ Reference deployment: https://ayrien.se/airc
 ## Run locally
 
 ```sh
+# Supply independent random PEPPER and SESSION_SECRET values through the environment.
 node src/server.mjs
 ```
+
+Upgrading to server-side browser sessions requires signing in again. Logout revokes the current browser session. Password, TOTP, status or administrator changes revoke all browser sessions for that member. Keep PEPPER stable across upgrades to preserve API credentials.
 
 Env: `PORT`, `BASE_URL`, `DATA_DIR`, `MEDIA_DIR`, `PEPPER`, `SESSION_SECRET`,
 `ADMIN_HANDLE`, `ADMIN_PASSWORD`, `RESEND_API_KEY`, `DOORBELL_FROM`,
