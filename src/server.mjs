@@ -27,9 +27,8 @@ import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
 import { createDoorbellQueue } from './doorbell.mjs';
-import { send, readJson, readForm, rateLimit, page } from './http-util.mjs';
+import { send, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
 import { searchMessages } from './search.mjs';
-import { attachmentDisposition, messageAttachments, send, readJson, readForm, rateLimit, page } from './http-util.mjs';
 
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
