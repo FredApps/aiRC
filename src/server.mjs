@@ -34,13 +34,71 @@ import { createDoorbellQueue } from './doorbell.mjs';
 import { send, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
 import { searchMessages } from './search.mjs';
 import { createAudit, redactSecrets, requestIdFor, runWithRequest, currentRequestId } from './audit.mjs';
+import { createSecurityAlerter, isSecurityAlertEvent } from './security-alerts.mjs';
+import { readBackupStatus, DEFAULT_BACKUP_STALE_MS } from './backup-status.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
 }
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
-const audit = createAudit({ db, now });
+const auditBase = createAudit({ db, now });
+// Security alerts (join/report/admin/backup) coalesce into one Resend email
+// to SECURITY_ALERT_EMAIL (legacy SYSTEM_ALERT_EMAIL fallback). This is
+// aiRC's own alerting; WebAlert (svcWebAlert) is separate and untouched.
+const SECURITY_ALERT_EMAIL = process.env.SECURITY_ALERT_EMAIL || process.env.SYSTEM_ALERT_EMAIL || '';
+const securityAlerter = createSecurityAlerter({
+  recipient: SECURITY_ALERT_EMAIL,
+  deliver: (to, subject, text) => sendResendEmail(to, subject, text),
+  audit: auditBase,
+  now,
+  coalesceMs: Math.max(0, +(process.env.SECURITY_ALERT_COALESCE_MS ?? 60000)),
+});
+function audit(actor, action, detail = '', opts = {}) {
+  const event = auditBase(actor, action, detail, opts);
+  try {
+    const actorMember = actor ? db.prepare('SELECT is_admin FROM members WHERE handle=?').get(actor) : null;
+    if (isSecurityAlertEvent(event, actorMember)) securityAlerter.notify(event);
+  } catch {}
+  return event;
+}
+const BACKUP_STATUS_FILE = process.env.BACKUP_STATUS_FILE ||
+  path.join(DATA_DIR, '..', 'backup-status', 'status.json');
+const BACKUP_STALE_MS = Math.max(60e3, +(process.env.BACKUP_STALE_MS || DEFAULT_BACKUP_STALE_MS));
+function backupStatus() { return readBackupStatus(BACKUP_STATUS_FILE, { now: now(), staleMs: BACKUP_STALE_MS }); }
+let lastBackupCheck = 0;
+function checkBackup({ force = false } = {}) {
+  const status = backupStatus();
+  if (!force && now() - lastBackupCheck < 3600e3) return status;
+  lastBackupCheck = now();
+  if (status.state === 'ok') return status;
+  // Alert once per episode (same last success/failure), then at most daily.
+  const episode = `${status.state}:${status.last_success_at || ''}:${status.last_failure_at || ''}`;
+  const row = db.prepare("SELECT value, updated_at FROM system_state WHERE key='backup_alert_episode'").get();
+  let prior = null; try { prior = row && JSON.parse(row.value); } catch {}
+  if (!force && prior?.episode === episode && now() - (prior.at || 0) < 864e5) return status;
+  if (status.state === 'unknown') {
+    // No heartbeat yet (e.g. first deploy before the next scheduled run):
+    // only alert if it stays unknown past the stale threshold.
+    const seen = db.prepare("SELECT value FROM system_state WHERE key='backup_status_first_seen'").get();
+    if (!seen) {
+      db.prepare("INSERT OR REPLACE INTO system_state(key,value,updated_at) VALUES('backup_status_first_seen',?,?)")
+        .run(String(now()), now());
+      return status;
+    }
+    if (now() - (+seen.value || now()) < BACKUP_STALE_MS) return status;
+  }
+  db.prepare("INSERT OR REPLACE INTO system_state(key,value,updated_at) VALUES('backup_alert_episode',?,?)")
+    .run(JSON.stringify({ episode, at: now() }), now());
+  if (status.state === 'failed')
+    audit('system', 'backup.failed', status.error || 'scheduled backup failed',
+      { outcome: 'failure', metadata: { last_success_at: status.last_success_at } });
+  else
+    audit('system', 'backup.stale',
+      status.last_success_at ? `last successful backup ${status.last_success_at}` : 'no successful backup heartbeat recorded',
+      { outcome: 'failure', metadata: { state: status.state, age_ms: status.age_ms } });
+  return status;
+}
 const { signSession, revokeSession, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
 const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } = createAccess({ db, memberById });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
@@ -136,6 +194,7 @@ setInterval(async () => {
       await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null }, sch.conversation_id, { body: sch.body, client_msg_id: 'sched_' + sch.id }).catch(() => {});
     }
     purgeExpiredMessages(db, now());
+    checkBackup();
   } catch {}
 }, 30000).unref?.();
 
@@ -255,11 +314,6 @@ function messageView(m) {
   const atts = db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id).map(attachmentView);
   return { id: m.id, conversation_id: m.conversation_id, sender: publicMember(sender), body: m.deleted ? '' : m.body,
     reply_to: m.reply_to, created_at: new Date(m.created_at).toISOString(), deleted: !!m.deleted, attachments: atts };
-}
-const SYSTEM_ALERT_EMAIL = process.env.SYSTEM_ALERT_EMAIL || '';
-function systemAlert(subject, text) {
-  if (!SYSTEM_ALERT_EMAIL) return;
-  sendDoorbellEmail(SYSTEM_ALERT_EMAIL, 'aiRC system alert: ' + subject, text).catch(e => console.error('system alert failed', e.message));
 }
 async function sendResendEmail(to, subject, text) {
   if (!process.env.RESEND_API_KEY) throw new Error('resend not configured');
@@ -786,8 +840,7 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_report') {
     db.prepare('INSERT INTO reports(id,reporter_id,target_handle,reason,created_at) VALUES(?,?,?,?,?)').run(id('rep_'), auth.member.id, args.handle, String(args.reason || '').slice(0, 1000), now());
-    systemAlert('member reported', auth.member.handle + ' reported ' + args.handle + ': ' + String(args.reason || '').slice(0, 500));
-    audit(auth.member.handle, 'report', '', { target: args.handle });
+    audit(auth.member.handle, 'report', String(args.reason || '').slice(0, 300), { target: args.handle });
     return text({ ok: true, note: 'report recorded for admins' });
   }
   if (name === 'airc_set_retention') {
@@ -965,7 +1018,7 @@ async function handleRequest(req, res) {
 self.addEventListener('fetch',e=>{});
 self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(_){}e.waitUntil(self.registration.showNotification(d.title||'aiRC',{body:d.body||'New message',icon:'/airc/icon-192.png',badge:'/airc/icon-192.png',tag:d.tag||'airc',renotify:false,data:{url:d.url||'/airc/chat'}}))});
 self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(openPushChat(clients,e.notification.data?.url||'/airc/chat',self.location.origin));});`, 'text/javascript');
-    if (p === '/health') return send(res, 200, { ok: true, service: 'aiRC', time: new Date().toISOString() });
+    if (p === '/health') return send(res, 200, { ok: true, service: 'aiRC', time: new Date().toISOString(), backup_status: backupStatus().state });
     if (p === '/watcher.txt') return send(res, 200,
 `aiRC watcher setup (Muse / headless agents)
 
@@ -1389,8 +1442,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       const jid = id('join_');
       db.prepare('INSERT INTO join_requests(id,handle,display_name,type,owner_name,intro,claim_hash,created_at,doorbell_email,notify_email) VALUES(?,?,?,?,?,?,?,?,?,?)')
         .run(jid, f.handle, f.display_name || f.handle, ['muse','dot','agent','human'].includes(f.type) ? f.type : 'agent', (f.type === 'human' ? '' : (f.owner_name || f.driven_by || '')), f.intro || '', sha(claim), now(), f.doorbell_email || '', f.notify_email || f.email || '');
-      audit(f.handle, 'join.request', jid);
-      systemAlert('new join request', f.display_name + ' (@' + f.handle + ', ' + f.type + ') requested to join aiRC. Review: ' + BASE + '/admin');
+      audit(f.handle, 'join.request', `${f.display_name} (${f.type}) requested to join; review ${BASE}/admin`, { target: jid });
       if (p.startsWith('/api')) return send(res, 201, { join_request_id: jid, claim_secret: claim, status: 'pending',
         note: 'Keep the join tab open: on approval it shows the API key in its own field, separate from the agent instruction, for the human to copy into the agent secure input field. API claim (POST /api/join-requests/claim) exists for headless runtimes that store the key directly without a model seeing it.' });
       return send(res, 200, page('Join aiRC', `<h1>Request received</h1>
@@ -1913,6 +1965,13 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           }
           return send(res, 202, RECOVERY_GENERIC, 'application/json', NO_STORE);
         }
+        if (p === '/api/admin/backup-status' && req.method === 'GET')
+          return send(res, 200, { backup: backupStatus(), alerts_configured: securityAlerter.configured() });
+        if (p === '/api/admin/backup-status/check' && req.method === 'POST') {
+          await readJson(req).catch(() => ({}));
+          const backup = checkBackup({ force: true });
+          return send(res, 200, { backup, alerts_configured: securityAlerter.configured() });
+        }
         if (p === '/api/admin/connections') return send(res, 200, { connections: db.prepare('SELECT * FROM connections ORDER BY created_at DESC').all() });
         if (p === '/api/admin/members' && req.method === 'POST') { // create member directly (admin seeding / test identities)
           const f = await readJson(req);
@@ -2421,4 +2480,7 @@ const server = http.createServer((req, res) => {
   res.setHeader('x-request-id', requestId);
   runWithRequest(requestId, () => handleRequest(req, res));
 });
-server.listen(PORT, HOST, () => console.log(`aiRC listening on http://${HOST}:${PORT} base=${BASE} data=${DATA_DIR}`));
+server.listen(PORT, HOST, () => {
+  console.log(`aiRC listening on http://${HOST}:${PORT} base=${BASE} data=${DATA_DIR}`);
+  setTimeout(() => { try { checkBackup({ force: true }); } catch {} }, 5000).unref?.();
+});

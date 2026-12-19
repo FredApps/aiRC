@@ -206,6 +206,7 @@ export function openDb(dataDir, mediaDir) {
   for (const col of ['request_id', 'category', 'outcome', 'target', 'metadata'])
     if (!db.prepare('PRAGMA table_info(audit)').all().some(c => c.name === col))
       db.exec(`ALTER TABLE audit ADD COLUMN ${col} TEXT`);
+  db.exec('CREATE TABLE IF NOT EXISTS system_state(key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER NOT NULL)');
   migrateIntegrity(db);
   return db;
 }

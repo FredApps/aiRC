@@ -9,6 +9,10 @@ if (!(Test-Path -LiteralPath $installed) -or !(Test-Path -LiteralPath "$root\bac
   throw 'Install aiRC and its backup key first'
 }
 $job = (Get-AircIdentity 'svcAiRCBackup').Value
+$svc = (Get-AircIdentity 'svcAiRC').Value
+$statusDir = Join-Path $root 'backup-status'
+if (!(Test-Path -LiteralPath $statusDir)) { New-Item -ItemType Directory -Path $statusDir | Out-Null }
+Set-AircDirectory $statusDir @{$job='Modify';$svc='ReadAndExecute'}
 $argsText = '-NoLogo -NoProfile -NonInteractive -File "' + $installed + '"'
 $destination = if (Test-Path -LiteralPath 'W:\aiRC\backups') { 'W:\aiRC\backups' } else { "$root\backups" }
 $argsText += ' -BackupRoot "' + $destination + '"'
