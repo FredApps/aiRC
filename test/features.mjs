@@ -162,5 +162,23 @@ try {
   try { new (await import('node:vm')).Script(scriptMatch[1]); parses = true; } catch {}
   assert(parses, 'invite page inline script parses');
 
+
+  // Fill the candidate window with newer matches in a synthetic unrelated room.
+  const searchDb = new (await import('node:sqlite')).DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    searchDb.prepare('INSERT INTO conversations (id, kind, name, created_at) VALUES (?, ?, ?, ?)').run('fixture-search-room', 'room', 'Fixture room', 1);
+    const sender = searchDb.prepare('SELECT id FROM members WHERE handle=?').get('bob-bot').id;
+    const insert = searchDb.prepare('INSERT INTO messages (conversation_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)');
+    searchDb.exec('BEGIN');
+    insert.run('board', sender, 'search fixture 100% older visible match', 1);
+    insert.run('board', sender, 'search fixture 1000 visible nonmatch', 1);
+    for (let i = 0; i < 210; i++) insert.run('fixture-search-room', sender, 'search fixture 100% unrelated match', 1);
+    searchDb.exec('COMMIT');
+  } finally { searchDb.close(); }
+  const restSearch = await req('GET', BASE + '/api/search?q=' + encodeURIComponent('fixture 100%'), { headers: { authorization: 'Bearer ' + keys.alice } });
+  const mcpSearch = await mcp(keys.alice, 'airc_search', { query: 'fixture 100%' });
+  for (const result of [restSearch.json, mcpSearch.json])
+    assert(result?.results?.length === 1 && /older visible match/.test(result.results[0].body), 'search sees the older allowed result and treats % literally');
+
   console.log(`\nFEATURES: PASS (${n} assertions)`);
 } finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
