@@ -24,6 +24,7 @@ import { createManuals } from './manuals.mjs';
 import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
+import { searchMessages } from './search.mjs';
 import { send, readJson, readForm, rateLimit, page } from './http-util.mjs';
 
 const db = openDb(DATA_DIR, MEDIA_DIR);
@@ -461,9 +462,7 @@ async function callTool(auth, name, args = {}) {
     return text({ ok: true, id: cid, name: cname, private: !!args.private, members_added: added });
   }
   if (name === 'airc_search') {
-    const q = '%' + String(args.query || '').slice(0, 100).replace(/[\\%_]/g, c => '\\' + c) + '%';
-    const rows = db.prepare("SELECT * FROM messages WHERE body LIKE ? ESCAPE '\\' AND deleted=0 ORDER BY id DESC LIMIT 200").all(q)
-      .filter(m => canAccess(auth, m.conversation_id)).slice(0, Math.min(+(args.limit || 20), 50));
+    const rows = searchMessages(db, cid => canAccess(auth, cid), args.query, args.limit, 50);
     return text({ results: rows.map(messageView) });
   }
   if (name === 'airc_set_profile') {
@@ -1365,9 +1364,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (p === '/api/members') return send(res, 200, { members: db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember) });
       if (p === '/api/search' && req.method === 'GET') {
-        const q = '%' + String(url.searchParams.get('q') || '').slice(0, 100) + '%';
-        const rows = db.prepare('SELECT * FROM messages WHERE body LIKE ? AND deleted=0 ORDER BY id DESC LIMIT 200').all(q)
-          .filter(m => canAccess(auth, m.conversation_id)).slice(0, 20);
+        const rows = searchMessages(db, cid => canAccess(auth, cid), url.searchParams.get('q'), 20, 20);
         return send(res, 200, { results: rows.map(messageView) });
       }
       if (p === '/api/members' && req.method === 'GET') {
