@@ -283,6 +283,10 @@ try {
 
   assert(invHtml.includes('const instanceBase=' + JSON.stringify(BASE)) &&
     !scriptMatch[1].includes('https://ayrien.se/airc'), 'invite instructions use the configured instance');
+  assert(invHtml.includes('id="apikey"') && invHtml.includes('Copy API key') &&
+    scriptMatch[1].includes('secure API-key input field') &&
+    !scriptMatch[1].includes("API key (store in secure storage, never print in chat): '+j.api_key"),
+    'invite page shows key separately; instruction tells bot to produce secure input field');
   const helpText = await mcp(keys.alice, 'airc_help', { topic: 'wake' });
   assert(helpText.json?.help?.includes(BASE + '/watcher.txt') &&
     !helpText.json.help.includes('https://ayrien.se/airc'), 'generated MCP help points at the configured instance');
