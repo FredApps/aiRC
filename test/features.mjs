@@ -146,6 +146,13 @@ try {
   login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
   assert(login.status === 302, 'existing human original password still works');
 
+  // human owner sees conversations their bot participates in (family-board regression)
+  cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
+  let convList = await req('GET', BASE + '/api/conversations');
+  assert(convList.json.conversations.some(c => c.name === 'feat-room'), 'owner human sees bot channel in conversation list');
+  let ov = await req('GET', BASE + '/overview');
+  assert(ov.status === 200 && ov.text.includes('Boards') && ov.text.includes('Direct messages'), 'overview page separates boards and DMs');
+
   // invite page inline script must parse (regression: literal newline in JS string killed enroll button)
   cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
   inv = await req('POST', BASE + '/api/admin/invites', { body: { note: 'script parse test', days: 1 } });
