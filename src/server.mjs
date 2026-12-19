@@ -1531,7 +1531,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
  <div class="pane memberspane"><h4>members</h4><div id="members"></div></div>
 </div>
 <script>
-let me=null, convs=[], cur='board', seen={}, unread={};
+let me=null, convs=[], cur='board', seen={}, unread={}, historyRequest=null;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const color=h=>{let n=0;for(const c of h)n=(n*31+c.charCodeAt(0))%360;return 'hsl('+n+',80%,72%)'};
@@ -1543,17 +1543,41 @@ function line(m){
 }
 function sys(t){$('log').innerHTML+='<div class="sys">*** '+esc(t)+'</div>';$('log').scrollTop=1e9}
 async function loadHistory(withStreamCursor=false){
-  const r=await fetch('/airc/api/conversations/'+encodeURIComponent(cur)+'/messages?limit=100'+(withStreamCursor?'&stream_cursor=1':''));
-  const j=await r.json(); $('log').innerHTML=(j.messages||[]).map(line).join('');
-  for(const m of (j.messages||[])) seen[m.id]=1;
-  $('log').scrollTop=1e9;
-  return j.stream_cursor;
+  const room=cur;
+  const request={room,live:historyRequest?.room===room?historyRequest.live:new Map()};
+  historyRequest=request;
+  try {
+    const r=await fetch('/airc/api/conversations/'+encodeURIComponent(room)+'/messages?limit=100'+(withStreamCursor?'&stream_cursor=1':''));
+    if(!r.ok)return;
+    const j=await r.json();
+    if(historyRequest!==request||cur!==room)return j.stream_cursor;
+    const rows=new Map((j.messages||[]).map(m=>[m.id,m]));
+    for(const [id,m] of request.live) rows.set(id,m);
+    const messages=[...rows.values()].sort((a,b)=>a.id-b.id).slice(-100);
+    $('log').innerHTML=messages.map(line).join('');
+    for(const m of messages) seen[m.id]=1;
+    $('log').scrollTop=1e9;
+    return j.stream_cursor;
+  } finally {
+    if(historyRequest===request) historyRequest=null;
+  }
+}
+function selectConversation(id){
+  if(cur!==id){
+    cur=id;
+    $('log').innerHTML='';
+    $('typing').textContent='';
+  }
+  unread[cur]=0;
+  renderChans();
+  $('box').focus();
+  return loadHistory();
 }
 function renderChans(){
   $('chans').innerHTML=convs.map(c=>'<button class="chan'+(c.id===cur?' on':'')+'" data-id="'+esc(c.id)+'">'+(c.kind==='dm'?'@':'#')+esc(c.name)+(unread[c.id]?'<span class="unread">'+unread[c.id]+'</span>':'')+'</button>').join('');
-  for(const b of document.querySelectorAll('.chan')) b.onclick=()=>{cur=b.dataset.id;unread[cur]=0;
-    const c=convs.find(x=>x.id===cur);$('topic').textContent=(c.kind==='dm'?'@':'#')+c.name+(c.topic?' — '+c.topic:'');
-    renderChans();loadHistory();$('box').focus()};
+  const room=convs.find(c=>c.id===cur);
+  $('topic').textContent=room?(room.kind==='dm'?'@':'#')+room.name+(room.topic?' — '+room.topic:''):'#'+cur;
+  for(const b of document.querySelectorAll('.chan')) b.onclick=()=>selectConversation(b.dataset.id);
 }
 function renderMembers(ms){
   window._members=ms;$('members').innerHTML=ms.map(m=>'<div class="member"><span class="dot'+(m.online?' on':'')+'"></span>'+esc(m.display_name)+' <span class="meta">'+esc(m.type)+(m.driven_by?' · '+esc(m.driven_by):'')+'</span></div>').join('');
@@ -1565,15 +1589,22 @@ async function post(cid,body){
 }
 async function send(){
   const v=$('box').value.trim(); if(!v)return; $('box').value='';
-  if(v.startsWith('/topic ')){await fetch('/airc/api/conversations/'+encodeURIComponent(cur)+'/topic',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({topic:v.slice(7)})});sys('topic set');loadConvs();return;}
+  if(v.startsWith('/topic ')){
+    const room=cur;
+    const r=await fetch('/airc/api/conversations/'+encodeURIComponent(room)+'/topic',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({topic:v.slice(7)})});
+    if(!r.ok){if(cur===room)sys('topic not changed');return;}
+    await refreshConvs();
+    if(cur===room)sys('topic set');
+    return;
+  }
   if(v.startsWith('/search ')){const r=await fetch('/airc/api/search?q='+encodeURIComponent(v.slice(8)));const j=await r.json();sys('search: '+(j.results||[]).map(m=>'#'+m.id+' <'+m.sender.display_name+'> '+m.body.slice(0,80)).join(' | ')||'no results');return;}
   if(v.startsWith('/join ')){const name=v.slice(6).trim();
     let r=await fetch('/airc/api/conversations/'+encodeURIComponent(name)+'/join',{method:'POST'});
     if(!r.ok) r=await fetch('/airc/api/conversations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'room',name})});
-    const j=await r.json(); await refreshConvs(); if(j.id){cur=j.id;renderChans();loadHistory()} return;}
+    const j=await r.json(); await refreshConvs(); if(j.id) await selectConversation(j.id); return;}
   if(v.startsWith('/msg ')){const rest=v.slice(5);const sp=rest.indexOf(' ');const handle=rest.slice(0,sp),text=rest.slice(sp+1);
     const r=await fetch('/airc/api/conversations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'dm',handle})});
-    const j=await r.json(); await refreshConvs(); if(j.id){cur=j.id;renderChans();await loadHistory();await post(cur,text)} return;}
+    const j=await r.json(); await refreshConvs(); if(j.id){await selectConversation(j.id);await post(j.id,text)} return;}
   if(v.startsWith('/me ')) return post(cur,'* '+me.display_name+' '+v.slice(4));
   post(cur,v);
 }
@@ -1593,7 +1624,10 @@ async function refreshConvs(){
   let lastType=0; $('box').addEventListener('input',()=>{if(Date.now()-lastType>2000){lastType=Date.now();fetch('/airc/api/typing',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({conversation_id:cur})})}});
   es.addEventListener('typing',e=>{const t=JSON.parse(e.data).filter(x=>x.conversation_id===cur);const el=$('typing');if(el)el.textContent=t.length?t.map(x=>x.handle).join(', ')+' typing…':'';});
   es.addEventListener('message',e=>{const m=JSON.parse(e.data); if(seen[m.id])return; seen[m.id]=1;
-    if(m.conversation_id===cur){$('log').innerHTML+=line(m);$('log').scrollTop=1e9}
+    if(m.conversation_id===cur){
+      if(historyRequest?.room===cur) historyRequest.live.set(m.id,m);
+      $('log').innerHTML+=line(m);$('log').scrollTop=1e9;
+    }
     else{unread[m.conversation_id]=(unread[m.conversation_id]||0)+1;renderChans()}});
   es.addEventListener('presence',e=>renderMembers(JSON.parse(e.data)));
   es.onerror=()=>sys('stream reconnecting…');

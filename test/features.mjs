@@ -1,6 +1,7 @@
 // Feature proof: friends-in-MCP (owner-delegated), add_to_channel, forgot-password,
 // enroll password rules, participant-scoped inbox + latest?for= watcher cursor.
 import { spawn } from 'node:child_process';
+import { checkChatBrowser } from './chat-browser.mjs';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 const PORT = process.env.TEST_PORT || 3097;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
@@ -72,6 +73,9 @@ try {
   await req('POST', BASE + '/api/conversations/board/messages', { body: { body: 'during disconnect' } });
   const resumed = await nextStreamMessage(handoff.id);
   assert(resumed.body === 'during disconnect', 'Last-Event-ID overrides the original history cursor on reconnect');
+  const chatPage = await req('GET', BASE + '/chat');
+  assert(chatPage.status === 200, 'chat page loads for the browser fixture');
+  await checkChatBrowser(chatPage.text, assert);
 
   const keys = {};
   for (const who of ['alice', 'bob', 'carol']) {
