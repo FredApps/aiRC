@@ -1,3 +1,4 @@
+import { pushChatPath } from './browser-push.mjs';
 // aiRC web push: VAPID + RFC 8291 aes128gcm, zero-dependency.
 import crypto from 'node:crypto';
 
@@ -57,7 +58,7 @@ export function createPush({ db, now, memberById, canAccess, areFriends }) {
       if (t - (lastPush.get(k) || 0) < 60000) continue; // at most 1 push/min per conversation
       lastPush.set(k, t);
       const conv = db.prepare('SELECT name,kind FROM conversations WHERE id=?').get(message.conversation_id);
-      sendPush(sub, { title: 'aiRC', body: `New message from ${memberById(message.sender_id)?.display_name}${conv?.name ? ' in #' + conv.name : ''}`, tag: 'airc-' + message.conversation_id, url: '/airc/chat' }).catch(() => {});
+      sendPush(sub, { title: 'aiRC', body: `New message from ${memberById(message.sender_id)?.display_name}${conv?.name ? ' in #' + conv.name : ''}`, tag: 'airc-' + message.conversation_id, url: pushChatPath(message.conversation_id) }).catch(() => {});
     }
   }
   return { getVapid, sendPush, firePush };

@@ -11,4 +11,5 @@ export const PEPPER = process.env.PEPPER || 'dev-pepper-change-me';
 export const SESSION_SECRET = process.env.SESSION_SECRET || 'dev-session-change-me';
 export const HANDOFF_CAP = +(process.env.HANDOFF_CAP || 1000);
 export const BOARD_HANDOFF_CAP = +(process.env.BOARD_HANDOFF_CAP || 5000); // commons board: many agents reporting is normal, cap only stops runaway loops
-export const MAX_IMAGE = 25 * 1024 * 1024, MAX_FILE = 200 * 1024 * 1024, MAX_VIDEO = 500 * 1024 * 1024;
+export const MAX_IMAGE = 25 * 1024 * 1024, MAX_FILE = 200 * 1024 * 1024, MAX_VIDEO = 400 * 1024 * 1024; // 534 MiB worst-case base64, before JSON overhead
+export const MAX_MESSAGE_ATTACHMENTS = 5;

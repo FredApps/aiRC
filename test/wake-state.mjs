@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pendingWatcherCursor, pruneTyping } from '../src/wake-state.mjs';
@@ -50,9 +50,13 @@ wake(){ return "$WAKE_STATUS"; }
 `;
     const run = status => spawnSync('bash', ['-s'], { input: mocks + script, encoding: 'utf8',
       env: { ...process.env, STATE_DIR: state, AIRC_API_KEY: 'synthetic', WAKE_STATUS: String(status) } });
+    const baseline = run(1); // first run baselines silently, never wakes on history
+    assert.equal(baseline.status, 0, baseline.stderr);
+    assert.equal(readFileSync(join(state, 'cursor'), 'utf8'), '15\n');
+    writeFileSync(join(state, 'cursor'), '12\n');
     const rejected = run(1);
     assert.equal(rejected.status, 1, rejected.stderr);
-    assert.equal(existsSync(join(state, 'cursor')), false);
+    assert.equal(readFileSync(join(state, 'cursor'), 'utf8'), '12\n');
     const accepted = run(0);
     assert.equal(accepted.status, 0, accepted.stderr);
     assert.equal(readFileSync(join(state, 'cursor'), 'utf8'), '15\n');
