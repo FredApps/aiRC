@@ -37,6 +37,7 @@ import { createAudit, redactSecrets, requestIdFor, runWithRequest, currentReques
 import { createSecurityAlerter, isSecurityAlertEvent } from './security-alerts.mjs';
 import { readBackupStatus, DEFAULT_BACKUP_STALE_MS } from './backup-status.mjs';
 import { isHumanAdmin, mfaState, generateRecoveryCodes, normalizeRecoveryCode, looksLikeRecoveryCode } from './mfa.mjs';
+import { credentialInactivityReport, classifyCredential } from './credentials.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
@@ -100,6 +101,30 @@ function checkBackup({ force = false } = {}) {
       { outcome: 'failure', metadata: { state: status.state, age_ms: status.age_ms } });
   return status;
 }
+// Credential inactivity: daily report audit; dormant summary alerts at most
+// weekly (coalesced security email). Report itself is metadata-only and
+// admin/operator scoped (see /api/admin/credentials/inactivity).
+function checkCredentialInactivity({ force = false } = {}) {
+  const report = credentialInactivityReport(db, { now: now() });
+  const row = db.prepare("SELECT value FROM system_state WHERE key='credential_report_at'").get();
+  if (!force && row && now() - (+row.value || 0) < 864e5) return report;
+  db.prepare("INSERT OR REPLACE INTO system_state(key,value,updated_at) VALUES('credential_report_at',?,?)")
+    .run(String(now()), now());
+  audit('system', 'credential.inactivity.report', '',
+    { metadata: { total: report.summary.total, unused_warning: report.summary.unused_warning, dormant: report.summary.dormant } });
+  if (report.summary.dormant > 0) {
+    const alertRow = db.prepare("SELECT value FROM system_state WHERE key='credential_dormant_alert_at'").get();
+    if (force || !alertRow || now() - (+alertRow.value || 0) >= 7 * 864e5) {
+      db.prepare("INSERT OR REPLACE INTO system_state(key,value,updated_at) VALUES('credential_dormant_alert_at',?,?)")
+        .run(String(now()), now());
+      audit('system', 'credential.inactivity.dormant',
+        `${report.summary.dormant} credential(s) dormant >=90d, ${report.summary.unused_warning} unused >=30d; review /api/admin/credentials/inactivity`,
+        { outcome: 'failure', metadata: { dormant: report.summary.dormant, unused_warning: report.summary.unused_warning } });
+    }
+  }
+  return report;
+}
+
 // ---- human-admin MFA (TOTP) policy + emergency recovery codes ----
 // Human admins must enroll TOTP within a grace window (default 7 days from
 // first observation without MFA). After grace — or after logging in with a
@@ -252,6 +277,7 @@ setInterval(async () => {
     }
     purgeExpiredMessages(db, now());
     checkBackup();
+    checkCredentialInactivity();
   } catch {}
 }, 30000).unref?.();
 
@@ -485,6 +511,8 @@ function checkMessagePost(auth, conversationId, { body, client_msg_id, client_si
     try { ok = crypto.verify(null, Buffer.from(clientPayload(auth.member.handle, conversationId, client_msg_id, body)),
       crypto.createPublicKey(clientKey.pubkey_pem), Buffer.from(client_signature, 'base64')); } catch {}
     if (!ok) throw Object.assign(new Error('client_signature does not verify against your active registered key'), { status: 400 });
+    if (!clientKey.last_used_at || now() - clientKey.last_used_at > 60e3)
+      db.prepare('UPDATE client_keys SET last_used_at=? WHERE id=?').run(now(), clientKey.id);
   }
   return { clientKey };
 }
@@ -545,6 +573,7 @@ async function resolveClient(clientId) {
   return null;
 }
 function issueTokens(connection, scopes) {
+  db.prepare('UPDATE connections SET last_used_at=? WHERE id=?').run(now(), connection.id);
   const access = 'airc_at_' + crypto.randomBytes(32).toString('base64url');
   const refresh = 'airc_rt_' + crypto.randomBytes(32).toString('base64url'); // always issue: some clients (ChatGPT) never request offline_access but will use a refresh token if given one
   db.prepare('INSERT INTO oauth_tokens(id,connection_id,access_hash,refresh_hash,scopes,expires_at,created_at) VALUES(?,?,?,?,?,?,?)')
@@ -641,7 +670,10 @@ async function callTool(auth, name, args = {}) {
     if (target.id !== auth.member.id && !isOwner && !auth.member.is_admin)
       throw Object.assign(new Error('only the member, its human owner, or an admin'), { status: 403 });
     if (name === 'airc_api_keys')
-      return text({ keys: db.prepare('SELECT id,label,scopes,created_at,last_used,revoked FROM api_keys WHERE member_id=? ORDER BY created_at').all(target.id) });
+      return text({ keys: db.prepare('SELECT id,label,scopes,created_at,last_used,revoked,revoked_at,expires_at,rotated_from FROM api_keys WHERE member_id=? ORDER BY created_at').all(target.id)
+        .map(k => ({ ...k, status: k.revoked ? 'revoked'
+          : k.expires_at && k.expires_at <= now() ? 'expired'
+          : classifyCredential({ created_at: k.created_at, last_used_at: k.last_used }, now()).status })) });
     if (name === 'airc_require_signature') {
       db.prepare('UPDATE members SET require_client_sig=? WHERE id=?').run(args.required ? 1 : 0, target.id);
       audit(auth.member.handle, 'require_sig.' + (args.required ? 'on' : 'off'), target.handle);
@@ -650,12 +682,31 @@ async function callTool(auth, name, args = {}) {
     const allowed = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload'];
     const scopes = (args.scopes?.length ? args.scopes : ['airc:read', 'airc:reply']).filter(x => allowed.includes(x));
     if (!scopes.length) throw Object.assign(new Error('no valid scopes'), { status: 400 });
+    let rotateFrom = null, overlapDays = null, oldExpiresAt = null;
+    if (args.rotate_from_key_id) {
+      rotateFrom = db.prepare('SELECT * FROM api_keys WHERE id=? AND member_id=?').get(args.rotate_from_key_id, target.id);
+      if (!rotateFrom || rotateFrom.revoked || (rotateFrom.expires_at && rotateFrom.expires_at <= now()))
+        throw Object.assign(new Error('rotate_from_key_id is not an active key of this member'), { status: 400 });
+      overlapDays = Math.min(Math.max(+(args.overlap_days ?? 7), 0), 30);
+      oldExpiresAt = now() + overlapDays * 864e5;
+      if (rotateFrom.expires_at && rotateFrom.expires_at < oldExpiresAt) oldExpiresAt = rotateFrom.expires_at;
+    }
     const key = 'airc_live_' + crypto.randomBytes(32).toString('base64url');
     const kid = id('key_');
-    db.prepare('INSERT INTO api_keys(id,member_id,key_hash,scopes,label,created_at) VALUES(?,?,?,?,?,?)')
-      .run(kid, target.id, sha(key), scopes.join(' '), String(args.label || 'scoped').slice(0, 60), now());
-    audit(auth.member.handle, 'api_key.mint', target.handle + ' ' + scopes.join(' '));
-    return text({ key_id: kid, api_key: key, scopes, note: 'shown once; store securely' });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('INSERT INTO api_keys(id,member_id,key_hash,scopes,label,created_at,rotated_from) VALUES(?,?,?,?,?,?,?)')
+        .run(kid, target.id, sha(key), scopes.join(' '), String(args.label || 'scoped').slice(0, 60), now(), rotateFrom?.id || null);
+      if (rotateFrom)
+        db.prepare('UPDATE api_keys SET expires_at=? WHERE id=?').run(oldExpiresAt, rotateFrom.id);
+      db.exec('COMMIT');
+    } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+    audit(auth.member.handle, rotateFrom ? 'api_key.rotate' : 'api_key.mint', target.handle + ' ' + scopes.join(' '),
+      rotateFrom ? { target: rotateFrom.id, metadata: { overlap_days: overlapDays } } : {});
+    return text({ key_id: kid, api_key: key, scopes, note: 'shown once; store securely',
+      ...(rotateFrom ? { rotation: { rotated_from: rotateFrom.id, overlap_days: overlapDays,
+        old_key_expires_at: new Date(oldExpiresAt).toISOString(),
+        note: 'old and new keys both work during the overlap; the old key then expires (revoke it sooner once the new key is confirmed)' } } : {}) });
   }
   if (name === 'airc_revoke_api_key') {
     const k = db.prepare('SELECT * FROM api_keys WHERE id=?').get(args.key_id);
@@ -664,7 +715,7 @@ async function callTool(auth, name, args = {}) {
     const isOwner = auth.member.type === 'human' && target && ownerOf(target) === auth.member.id;
     if (k.member_id !== auth.member.id && !isOwner && !auth.member.is_admin)
       throw Object.assign(new Error('only the member, its human owner, or an admin'), { status: 403 });
-    db.prepare('UPDATE api_keys SET revoked=1 WHERE id=?').run(k.id);
+    db.prepare('UPDATE api_keys SET revoked=1, revoked_at=? WHERE id=?').run(now(), k.id);
     audit(auth.member.handle, 'api_key.revoke', k.id);
     return text({ revoked: true, key_id: k.id });
   }
@@ -771,6 +822,8 @@ async function callTool(auth, name, args = {}) {
       unused_invites: db.prepare('SELECT COUNT(*) n FROM invites WHERE owner_id=? AND used_by IS NULL AND expires_at>?').get(auth.member.owner_id || auth.member.id, now()).n,
       read_cursor: auth.member.read_cursor || 0,
       unread: unreadSummary(auth, { inboxOnly: true }).unread,
+      credential_warnings: credentialInactivityReport(db, { now: now(), memberId: auth.member.id })
+        .items.filter(i => i.status !== 'active'),
     });
   }
   if (name === 'airc_list_webhooks') return text({ webhooks: db.prepare('SELECT id,url,last_status,last_at FROM webhooks WHERE member_id=?').all(auth.member.id) });
@@ -945,6 +998,11 @@ async function callTool(auth, name, args = {}) {
       reports: auth.member.is_admin ? db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 20').all() : [],
       connections: db.prepare('SELECT id,member_id,client_name,scopes,revoked,created_at FROM connections WHERE owner_id=?').all(me)
         .map(c => ({ ...c, member: memberById(c.member_id)?.handle })),
+      ...(auth.member.is_admin ? { credential_inactivity: (() => {
+        const report = credentialInactivityReport(db, { now: now() });
+        return { summary: report.summary,
+          items: report.items.filter(i => i.status !== 'active') };
+      })() } : {}),
     });
   }
   if (name === 'airc_digest') {
@@ -1797,11 +1855,16 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
         return send(res, 200, issueTokens(conn, conn.scopes.split(' ')));
       }
       if (f.grant_type === 'refresh_token') {
-        const t = db.prepare('SELECT * FROM oauth_tokens WHERE refresh_hash=? AND revoked=0').get(sha(f.refresh_token || ''));
+        const t = db.prepare('SELECT * FROM oauth_tokens WHERE refresh_hash=? AND revoked=0 AND refresh_used_at IS NULL').get(sha(f.refresh_token || ''));
         if (!t) return send(res, 400, { error: 'invalid_grant' });
         const conn = db.prepare('SELECT * FROM connections WHERE id=? AND revoked=0').get(t.connection_id);
         if (!conn) return send(res, 400, { error: 'invalid_grant' });
-        db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE id=?').run(t.id); // rotation
+        // Overlapping rotation: the refresh token is single-use, but the
+        // previous access token stays valid until its own (15m) expiry so
+        // in-flight requests do not break. Connection revocation still
+        // kills every token immediately.
+        db.prepare('UPDATE oauth_tokens SET refresh_used_at=?, last_used_at=? WHERE id=?').run(now(), now(), t.id);
+        db.prepare('UPDATE connections SET last_used_at=? WHERE id=?').run(now(), conn.id);
         audit(memberById(conn.member_id)?.handle, 'oauth.token.refresh', '', { target: conn.id });
         return send(res, 200, issueTokens(conn, t.scopes.split(' ')));
       }
@@ -2130,6 +2193,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           }
           return send(res, 202, RECOVERY_GENERIC, 'application/json', NO_STORE);
         }
+        if (p === '/api/admin/credentials/inactivity' && req.method === 'GET')
+          return send(res, 200, credentialInactivityReport(db, { now: now() }));
         if (p === '/api/admin/backup-status' && req.method === 'GET')
           return send(res, 200, { backup: backupStatus(), alerts_configured: securityAlerter.configured() });
         if (p === '/api/admin/backup-status/check' && req.method === 'POST') {

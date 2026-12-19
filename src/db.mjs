@@ -215,6 +215,12 @@ export function openDb(dataDir, mediaDir) {
       db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
   db.exec(`CREATE TABLE IF NOT EXISTS mfa_recovery_codes(id TEXT PRIMARY KEY, member_id TEXT NOT NULL,
     code_hash TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER)`);
+  for (const [tbl, col, def] of [['api_keys','expires_at','INTEGER'],['api_keys','rotated_from','TEXT'],
+      ['api_keys','revoked_at','INTEGER'],['oauth_tokens','last_used_at','INTEGER'],
+      ['oauth_tokens','refresh_used_at','INTEGER'],['connections','last_used_at','INTEGER'],
+      ['client_keys','last_used_at','INTEGER']])
+    if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col))
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
   migrateIntegrity(db);
   return db;
 }
