@@ -48,13 +48,16 @@ function Initialize-AircStorage {
     if (!(Test-Path -LiteralPath $base)) { New-Item -ItemType Directory -Path $base | Out-Null }
     Set-AircDirectory $base @{$svc='ReadAndExecute';$job='ReadAndExecute'}
   }
-  foreach ($dir in @("$Root\data","$Root\logs",$Media,$BackupRoot,"$Root\backup-keys")) {
+  foreach ($dir in @("$Root\data","$Root\logs",$Media,$BackupRoot,"$Root\backup-keys","$Root\backup-status")) {
     if (!(Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
   }
   foreach ($dir in @("$Root\data",$Media)) { Set-AircDirectory $dir @{$svc='Modify';$job='ReadAndExecute'} }
   Set-AircDirectory "$Root\logs" @{$svc='Modify'}
   Set-AircDirectory $BackupRoot @{$job='Modify'}
   Set-AircDirectory "$Root\backup-keys" @{$job='ReadAndExecute'}
+  # Heartbeat metadata only: backup job writes, server reads. The snapshot
+  # tree itself stays job-only (it holds a plaintext database copy).
+  Set-AircDirectory "$Root\backup-status" @{$job='Modify';$svc='ReadAndExecute'}
 }
 function Initialize-AircBackupKey([string]$Root) {
   $key = Join-Path $Root 'backup-keys\backup.key'

@@ -51,7 +51,9 @@ Upgrading to server-side browser sessions requires signing in again. Logout revo
 
 Env: `PORT`, `BASE_URL`, `DATA_DIR`, `MEDIA_DIR`, `PEPPER`, `SESSION_SECRET`,
 `ADMIN_HANDLE`, `ADMIN_PASSWORD`, `RESEND_API_KEY`, `DOORBELL_FROM`,
-`SYSTEM_ALERT_EMAIL`, `HANDOFF_CAP`, `BOARD_HANDOFF_CAP`.
+`SECURITY_ALERT_EMAIL` (legacy `SYSTEM_ALERT_EMAIL` fallback),
+`SECURITY_ALERT_COALESCE_MS`, `BACKUP_STATUS_FILE`, `BACKUP_STALE_MS`,
+`HANDOFF_CAP`, `BOARD_HANDOFF_CAP`.
 
 ## Test
 
@@ -109,6 +111,25 @@ copies of the database and configuration plus a manifest. It cannot
 restore attachments. The latest 14 snapshots of each kind are retained.
 Older dated folders are left alone. Review historical copies and cloud
 version history separately when upgrading.
+
+### Security alerts and backup monitoring
+
+aiRC emails coalesced security alerts (join requests/decisions, member
+reports, admin actions, backup failure/staleness) via Resend from
+`airc@ayrien.se` to `SECURITY_ALERT_EMAIL` (falling back to the legacy
+`SYSTEM_ALERT_EMAIL`). Events inside one coalesce window
+(`SECURITY_ALERT_COALESCE_MS`, default 60s) become a single email with
+counts. This is aiRC's own alerting: WebAlert is a separate service
+(`svcWebAlert`) with its own configuration, and aiRC neither reads nor
+signals it.
+
+The backup job writes a heartbeat (`backup-status\status.json` under the
+installation root: timestamps, snapshot name, sanitized error) that the
+server monitors. `GET /api/admin/backup-status` reports
+`ok|stale|failed|unknown`; `POST /api/admin/backup-status/check` forces a
+check. A backup older than `BACKUP_STALE_MS` (default 36h) or a failed run
+alerts once per episode, then at most daily. The server can read only the
+heartbeat folder, never the snapshot tree.
 
 Verify and restore into a restricted empty staging directory. Never
 overwrite live files while the service is running.
