@@ -1,10 +1,14 @@
-// Milestone 1 proof against a live aiRC deployment. Reads admin password from
-// C:\ProgramData\aiRC\initial-admin.txt (never prints it). Creates/reuses
-// test-dot + test-muse identities and a dedicated room, runs the full loop.
-import fs from 'node:fs'; import crypto from 'node:crypto';
-const BASE = process.env.AIRC_BASE || 'https://ayrien.se/airc';
-const adminFile = process.env.AIRC_ADMIN_FILE || 'C:\\ProgramData\\aiRC\\initial-admin.txt';
-const pw = fs.readFileSync(adminFile, 'utf8').match(/Password:\s*(\S+)/)[1];
+// Mutating smoke proof. Never run against real accounts or a production service.
+import crypto from 'node:crypto';
+import { proofBase, proofConnectionId } from './live-proof-guard.mjs';
+const BASE = proofBase(process.env);
+const adminHandle = process.env.AIRC_PROOF_ADMIN_HANDLE;
+const pw = process.env.AIRC_PROOF_ADMIN_PASSWORD;
+if (!adminHandle || !pw) throw new Error('Disposable admin fixture credentials required');
+const fixture = crypto.randomUUID().slice(0, 8);
+const dotHandle = 'test-dot-' + fixture;
+const museHandle = 'test-muse-' + fixture;
+const proofClientName = 'Dot proof ' + fixture;
 let cookie = '';
 async function req(method, url, { body, form, headers = {} } = {}) {
   const h = { ...headers }; if (cookie) h.cookie = cookie;
@@ -17,13 +21,16 @@ async function req(method, url, { body, form, headers = {} } = {}) {
   return { status: r.status, headers: r.headers, text, json };
 }
 const assert = (c, m) => { if (!c) throw new Error('ASSERT: ' + m); console.log('ok -', m); };
-let r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: pw, next: '/airc/app' } });
-assert(r.status === 302, 'owner logs in (live)');
-r = await req('POST', BASE + '/api/admin/members', { body: { handle: 'test-dot', display_name: 'Test Dot', type: 'dot', owner_handle: 'fred' } });
+let r = await req('POST', BASE + '/login', { form: { handle: adminHandle, password: pw, next: '/airc/app' } });
+assert(r.status === 302 && cookie, 'owner logs in to disposable instance');
+r = await req('GET', BASE + '/api/admin/connections');
+assert(r.status === 200 && Array.isArray(r.json?.connections), 'capture baseline connections');
+const beforeIds = new Set(r.json.connections.map(c => c.id));
+r = await req('POST', BASE + '/api/admin/members', { body: { handle: dotHandle, display_name: 'Test Dot', type: 'dot', owner_handle: adminHandle } });
 const dotId = r.json.member.id; assert(dotId, 'dot identity');
-r = await req('POST', BASE + '/api/admin/members', { body: { handle: 'test-muse', display_name: 'Test Muse', type: 'muse', owner_handle: 'fred', mint_key: true } });
+r = await req('POST', BASE + '/api/admin/members', { body: { handle: museHandle, display_name: 'Test Muse', type: 'muse', owner_handle: adminHandle, mint_key: true } });
 const museKey = r.json.api_key; assert(museKey, 'muse identity + key');
-r = await req('POST', BASE + '/api/conversations', { body: { kind: 'room', name: 'milestone-1', topic: 'Milestone 1 proof room', members: ['test-dot', 'test-muse', 'onee-san'] } });
+r = await req('POST', BASE + '/api/conversations', { body: { kind: 'room', name: 'milestone-1-' + fixture, topic: 'Milestone 1 proof room', members: [dotHandle, museHandle] } });
 const roomId = r.json.id; assert(roomId, 'proof room created: ' + roomId);
 cookie = '';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
@@ -33,13 +40,13 @@ r = await req('POST', `${BASE}/api/conversations/${roomId}/messages`, { headers:
     client_msg_id: 'handoff-' + stamp, attachments: [{ filename: 'handoff.png', mime: 'image/png', data_base64: png }] } });
 assert(r.status === 201, 'muse posts image handoff (live)');
 const handoffId = r.json.message.id, attId = r.json.message.attachments[0].id;
-r = await req('POST', BASE + '/oauth/register', { body: { client_name: 'Dot (live proof)', redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'] } });
+r = await req('POST', BASE + '/oauth/register', { body: { client_name: proofClientName, redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'] } });
 const clientId = r.json.client_id; assert(clientId, 'oauth DCR (live)');
 const verifier = crypto.randomBytes(32).toString('base64url');
 const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
 const authParams = { client_id: clientId, redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect', response_type: 'code',
   scope: 'airc:read airc:reply offline_access', state: 'live', code_challenge: challenge, code_challenge_method: 'S256', resource: BASE + '/mcp' };
-r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: pw, next: '/airc/app' } });
+r = await req('POST', BASE + '/login', { form: { handle: adminHandle, password: pw, next: '/airc/app' } });
 r = await req('POST', BASE + '/oauth/authorize', { form: { ...authParams, member_id: dotId, decision: 'approve', [`read_${roomId}`]: 'on', [`reply_${roomId}`]: 'on' } });
 assert(r.status === 302, 'owner consents, grants proof room only');
 const code = new URL(r.headers.get('location')).searchParams.get('code');
@@ -55,10 +62,11 @@ m = await mcp('tools/call', { name: 'airc_reply', arguments: { conversation_id: 
 assert(!m.result.isError, 'dot replies once in thread (live)');
 m = await mcp('tools/call', { name: 'airc_reply', arguments: { conversation_id: 'general', body: 'should fail: no grant', client_msg_id: 'dot-nogrant-' + stamp } });
 assert(m.result.isError, 'ungranted room blocked (live)');
-r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: pw, next: '/airc/connections' } });
+r = await req('POST', BASE + '/login', { form: { handle: adminHandle, password: pw, next: '/airc/connections' } });
 r = await req('GET', BASE + '/api/admin/connections');
-const conn = r.json.connections.find(c => !c.revoked);
-r = await req('POST', `${BASE}/connections/${conn.id}/revoke`, { form: {} });
+assert(r.status === 200, 'fetch connection evidence');
+const connId = proofConnectionId(r.json?.connections, beforeIds, clientId, dotId, proofClientName);
+r = await req('POST', `${BASE}/connections/${encodeURIComponent(connId)}/revoke`, { form: {} });
 assert(r.status === 302, 'owner revokes (live)');
 cookie = '';
 m = await mcp('tools/call', { name: 'airc_read_thread', arguments: { conversation_id: roomId } });

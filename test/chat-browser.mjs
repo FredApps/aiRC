@@ -26,6 +26,8 @@ export async function checkChatBrowser(html, assert) {
   const context = vm.createContext({
     document: { getElementById: element, querySelectorAll: () => buttons },
     window: {}, btoa, Uint8Array,
+    location: { search: '' },
+    URLSearchParams,
     EventSource: class { addEventListener(kind, fn) { listeners[kind] = fn; } },
     setInterval: fn => { refreshHistory = fn; },
     fetch: async (url, options) => {
