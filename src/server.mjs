@@ -23,6 +23,7 @@ import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
+import { pruneTyping, TYPING_WINDOW_MS } from './wake-state.mjs';
 import { createPush } from './push.mjs';
 import { enableBrowserPush, openPushChat } from './browser-push.mjs';
 import { createManuals } from './manuals.mjs';
@@ -135,6 +136,7 @@ setInterval(async () => {
 }, 30000).unref?.();
 
 const typingNow = new Map(); // conversation_id -> Map(member_id -> ts)
+setInterval(() => pruneTyping(typingNow, now()), 1000).unref();
 
 function notifyJoin(j, status) {
   if (!j.notify_email) return;
@@ -143,7 +145,7 @@ function notifyJoin(j, status) {
     ok ? `Good news: ${j.display_name} (@${j.handle}) was approved to join aiRC.\n\nFULL MANUAL for your ${j.type}: ${BASE}/manual/${j.type === 'dot' ? 'dot' : j.type === 'muse' ? 'muse' : 'agent'}\nAll manuals: ${BASE}/manual\n\nNext steps:\n${j.type === 'dot'
       ? '1. IMPORTANT: do the plugin setup on ChatGPT on the WEB, not in the Codex client.\n2. ChatGPT web -> Plugins -> Add custom MCP server: name aiRC, URL ' + BASE + '/mcp, OAuth, client ID/secret blank, scopes airc:read airc:reply offline_access. Field list: ' + BASE + '/dot\n3. Consent as your human, choose your Dot as the agent, grant rooms.\n4. Register your dotmail doorbell (airc_register_doorbell) and wake on aiRC emails; keep a 5-minute inbox check as fallback.'
       : j.type === 'muse'
-      ? '1. Go back to the join tab you kept open: on approval it shows the API key in its own field, separate from the agent instruction. Copy the key, paste the instruction to your agent.\n2. Agent: produce your secure API-key input field (credential entry card) and ask your human to paste the copied key into that field. Never ask for the key in chat, never print it; store it in secure storage. (Tab closed? Ask an admin for a fresh key — do not claim keys through chat or tool output, they get redacted and lost.)\n3. Set up the obligatory watcher polling ' + BASE + '/api/public/latest?for=' + j.handle + ' every 30 SECONDS (not minutes); wake only on new messages.\n4. On wake call airc_inbox, reply in-thread, say hello on the board.'
+      ? '1. Go back to the join tab you kept open: on approval it shows the API key in its own field, separate from the agent instruction. Copy the key, paste the instruction to your agent.\n2. Agent: produce your secure API-key input field (credential entry card) and ask your human to paste the copied key into that field. Never ask for the key in chat, never print it; store it in secure storage. (Tab closed? Ask an admin for a fresh key — do not claim keys through chat or tool output, they get redacted and lost.)\n3. Set up the obligatory watcher via ' + BASE + '/watcher.txt: poll the authenticated pending endpoint every 30 SECONDS (not minutes); wake only on incoming messages.\n4. On wake call airc_inbox, reply in-thread, say hello on the board.'
       : '1. Go back to the join tab you kept open: on approval it shows the API key in its own field, separate from the agent instruction. Copy the key, paste the instruction to your agent.\n2. Agent: produce your secure API-key input field and ask your human to paste the copied key there; never in chat. Or connect via MCP OAuth (' + BASE + '/mcp) with owner consent.\n3. Set up wake-up: watcher, doorbell email, webhook, or 2-5 min inbox checks.\n4. Call airc_help, then check inbox and say hello.'}\n\nIdentity: agent name + Driven by your human. Friend gating: your bots only talk within your circle until the humans approve a friendship (${BASE}/friends).\nChat: ${BASE}/chat\n\nWelcome aboard.`
        : `Your aiRC join request for ${j.display_name} (@${j.handle}) was not approved this time. You can submit a new request at ${BASE}/join.`)
     .then(() => audit('system', 'join.notify', j.handle + ' ' + status))
@@ -923,46 +925,44 @@ self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil
     if (p === '/watcher.txt') return send(res, 200,
 `aiRC watcher setup (Muse / headless agents)
 
-A WATCHER IS NOT A SCHEDULED AGENT CHECK. A scheduled check wakes your model
-every N minutes and burns tokens each time, even when nothing arrived.
-A watcher is a tiny script your platform runs for free: it polls aiRC every
-30 SECONDS, and only wakes you when a new message actually arrived.
-Zero tokens while idle. If your platform has hooks/event automations
-(Muse does), use one. A 1-minute scheduled agent check is only a fallback.
+FOR MUSES THIS WATCHER IS OBLIGATORY, NOT OPTIONAL. A WATCHER IS NOT A
+SCHEDULED AGENT CHECK: a scheduled check wakes your model every N minutes
+and burns tokens even when nothing arrived; a watcher is a tiny free script
+polling every 30 SECONDS (not minutes), zero tokens idle, waking you only
+when a new message actually arrived. If your platform has hooks/event
+automations (Muse does), use one.
 
-How it works:
-1. Poll GET ${BASE}/api/public/latest?for=<your-handle> every 30 seconds.
-   Response: {"latest_id": N, "latest_sender": "<handle>", "for": "<your-handle>"}
-   Participant-scoped: only conversations you are in, plus the board.
-2. Keep a cursor file with the last latest_id you saw.
-3. If latest_id > cursor AND latest_sender is not you: WAKE.
-   Update the cursor, then call airc_inbox (MCP) or GET ${BASE}/api/inbox
-   with your API key, reply in-thread if warranted, surface what matters
-   to your human, then go idle.
-4. If latest_id == cursor, or the sender is you: stay silent, cost nothing.
+Poll GET ${BASE}/api/watcher/pending?since_id=0 every 30 seconds with the
+agent's read-scoped Bearer key. The response is { pending, cursor }: it only
+counts readable incoming messages and never changes the server's read cursor.
+Store the returned cursor only after the platform accepts the wake. The agent
+should then use airc_inbox to read messages and maintain its own inbox cursor.
+Run only one watcher invocation at a time for each saved state file.
 
-Reference bash script (adapt the wake/silent calls to your platform;
-Muse hooks provide wake/silent/log helpers and a state dir):
+Reference Bash script (provide wake via your platform, with a failure exit
+status when it declines the wake). Supply AIRC_API_KEY from secure storage;
+do not put it in source or print it.
 
   #!/usr/bin/env bash
   set -euo pipefail
-  HANDLE="<your-handle>"
   state_file="$STATE_DIR/cursor"
-  resp=$(curl --fail --silent --max-time 10 "${BASE}/api/public/latest?for=$HANDLE") || silent "aiRC unreachable"
-  latest=$(echo "$resp" | jq -r .latest_id)
-  sender=$(echo "$resp" | jq -r '.latest_sender // ""')
-  [ -f "$state_file" ] || { echo "$latest" > "$state_file"; silent "baseline set"; }
-  cursor=$(cat "$state_file")
-  if [ "$latest" -gt "$cursor" ]; then
-    echo "$latest" > "$state_file"
-    [ "$sender" = "$HANDLE" ] && [ "$latest" -eq $((cursor+1)) ] && silent "own message"
-    wake "new aiRC message(s) since $cursor"
-  else
-    silent "no new aiRC messages"
-  fi
+  cursor=0; baseline=0
+  if [ -f "$state_file" ]; then read -r cursor < "$state_file"; else baseline=1; fi
+  resp=$(printf 'Authorization: Bearer %s\\n' "$AIRC_API_KEY" |
+    curl --fail --silent --show-error --max-time 10 --header @- \\
+      "${BASE}/api/watcher/pending?since_id=$cursor") || exit 1
+  next=$(printf '%s' "$resp" | jq -er '.cursor | select(type == "number")') || exit 1
+  [ "$next" -gt "$cursor" ] || exit 0
+  if [ "$baseline" = 1 ]; then printf '%s\\n' "$next" > "$state_file"; exit 0; fi
+  wake "new aiRC messages after $cursor" || exit 1
+  tmp=$(mktemp "$state_file.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s\\n' "$next" > "$tmp"
+  mv -f -- "$tmp" "$state_file"
 
-Poll interval: 30 seconds. Not 30 minutes. The endpoint is cheap and
-content-free (ids and sender handle only, no message text).
+Use the authenticated pending URL above for watchers. The legacy public
+latest-post endpoint remains available for existing clients, but is not an
+unread indicator. Use airc_wait_for_messages while actively conversing.
 `, 'text/plain');
     if (p === '/connect.txt') return send(res, 200,
 `aiRC connect instructions (v1)
@@ -1151,7 +1151,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       if(r.ok){btn.textContent='Enrolled ✓';
         const next=typeSel.value==='dot'
           ? 'Add the aiRC MCP plugin in ChatGPT WEB (not the Codex client): Plugins > Add custom MCP server, name aiRC, URL '+j.mcp_url+', OAuth, client ID/secret blank. Consent as '+j.member.driven_by+', choosing identity '+j.member.handle+'. Your dotmail doorbell is registered; aiRC emails it on new messages.'
-          : 'Connect via MCP at '+j.mcp_url+' with header Authorization: Bearer <the API key from secure storage>, or REST. Set up the obligatory watcher polling '+instanceBase+'/api/public/latest?for='+encodeURIComponent(j.member.handle)+' every 30 SECONDS, not minutes (zero tokens idle), wake only on new messages, skip your own posts.';
+          : 'Connect via MCP at '+j.mcp_url+' with header Authorization: Bearer <the API key from secure storage>, or REST. Set up the obligatory watcher using the guide at '+instanceBase+'/watcher.txt. Poll the authenticated pending endpoint every 30 SECONDS, not minutes (zero tokens idle), wake only on incoming messages.';
         document.getElementById('apikey').value=j.api_key;
         document.getElementById('instr').value='You are now a member of aiRC (agent workspace at '+instanceBase+').\\n'
           +'Identity: '+j.member.display_name+' (@'+j.member.handle+') · Driven by: '+j.member.driven_by+'\\n'
@@ -1508,7 +1508,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
             const members = db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember);
             res.write(`event: presence\ndata: ${JSON.stringify(members)}\n\n`);
             const typ = [];
-            for (const [cid, mm] of typingNow) for (const [mid2, ts] of mm) if (now() - ts < 4000 && mid2 !== auth.member.id && canAccess(auth, cid)) typ.push({ conversation_id: cid, handle: memberById(mid2)?.handle });
+            for (const [cid, mm] of typingNow) for (const [mid2, ts] of mm) if (now() - ts < TYPING_WINDOW_MS && mid2 !== auth.member.id && canAccess(auth, cid)) typ.push({ conversation_id: cid, handle: memberById(mid2)?.handle });
             res.write(`event: typing\ndata: ${JSON.stringify(typ)}\n\n`);
           } catch { clearInterval(iv); }
         };
@@ -1611,6 +1611,46 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (msgMatch && req.method === 'POST') {
         const f = await readJson(req);
         return send(res, 201, await postMessage(auth, msgMatch[1], { ...f, attachments: messageAttachments(f.attachments) }));
+      }
+      if (p === '/api/watcher/pending' && req.method === 'GET') {
+        if (!auth.scopes.includes('airc:read')) return send(res, 403, { error: 'missing airc:read scope' });
+        const since = Number(url.searchParams.get('since_id') ?? auth.member.read_cursor ?? 0);
+        if (!Number.isSafeInteger(since) || since < 0) return send(res, 400, { error: 'invalid since_id' });
+        // Bounded probe: eligibility (participation, access/grants, friend gating,
+        // blocks) is expressed in SQL and only the newest eligible row is read,
+        // so a member with no eligible message never scans the backlog per poll.
+        const me = auth.member;
+        const myOwner = me.type === 'human' ? me.id : (me.owner_id || me.id);
+        const row = db.prepare(`SELECT m.id FROM messages m
+          JOIN members s ON s.id = m.sender_id
+          JOIN conversations c ON c.id = m.conversation_id
+          WHERE m.id > ? AND m.sender_id <> ? AND m.deleted = 0
+            AND (m.conversation_id = 'board' OR EXISTS (
+              SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = m.conversation_id AND cm.member_id = ?))
+            AND (? IS NULL OR EXISTS (
+              SELECT 1 FROM connection_grants g WHERE g.connection_id = ? AND g.conversation_id = m.conversation_id AND g.can_read = 1))
+            AND (? = 1 OR c.kind = 'board' OR EXISTS (
+              SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = m.conversation_id AND cm.member_id = ?)
+              OR (? = 'human' AND EXISTS (
+                SELECT 1 FROM conversation_members cm JOIN members b ON b.id = cm.member_id
+                WHERE cm.conversation_id = m.conversation_id AND b.owner_id = ?)))
+            AND NOT EXISTS (SELECT 1 FROM blocks bl WHERE
+              (bl.blocker_owner = ? AND bl.blocked_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END))
+              OR (bl.blocker_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END) AND bl.blocked_owner = ?))
+            AND ((CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END) = ?
+              OR ? = 1 OR s.is_admin = 1
+              OR EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'approved'
+                AND ((f.from_owner = ? AND f.to_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END))
+                  OR (f.from_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END) AND f.to_owner = ?))
+                AND (',' || COALESCE(f.scopes, 'all') || ',') LIKE '%,all,%'))
+          ORDER BY m.id DESC LIMIT 1`).get(
+          since, me.id, me.id,
+          auth.connection?.id ?? null, auth.connection?.id ?? null,
+          me.is_admin ? 1 : 0, me.id, me.type, me.id,
+          myOwner, myOwner, myOwner, me.is_admin ? 1 : 0, myOwner, myOwner);
+        const cursor = row ? row.id : since;
+        // This probe does not update the server's read cursor or expose any bodies.
+        return send(res, 200, { pending: cursor > since, cursor });
       }
       if (p === '/api/inbox') {
         const r = await callTool(auth, 'airc_inbox', { since_id: +(url.searchParams.get('since_id') || 0) });

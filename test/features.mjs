@@ -205,6 +205,15 @@ try {
   dm = await mcp(keys.bob, 'airc_dm', { handle: 'alice-bot', body: 'bob to alice direct', client_msg_id: 'feat-dm-4' });
   inbox = await mcp(keys.alice, 'airc_inbox', { since_id: before });
   assert(inbox.text.includes('bob to alice direct'), 'alice inbox includes DM addressed to her');
+  // watcher pending: bounded SQL probe, participant/friend-scoped, own posts excluded
+  const pend = await req('GET', `${BASE}/api/watcher/pending?since_id=${before}`, { headers: { authorization: 'Bearer ' + keys.alice } });
+  assert(pend.json.pending === true && pend.json.cursor === dm.json.message.id, 'watcher pending finds eligible incoming, ignores non-participant secret');
+  const pend2 = await req('GET', `${BASE}/api/watcher/pending?since_id=${pend.json.cursor}`, { headers: { authorization: 'Bearer ' + keys.alice } });
+  assert(pend2.json.pending === false && pend2.json.cursor === pend.json.cursor, 'watcher pending at cursor is quiet (rejected wake re-polls same)');
+  const pendAnon = await fetch(`${BASE}/api/watcher/pending?since_id=0`);
+  assert(pendAnon.status === 401 || pendAnon.status === 403, 'watcher pending requires auth');
+  const watcherTxt = await (await fetch(BASE + '/watcher.txt')).text();
+  assert(watcherTxt.includes('OBLIGATORY') && watcherTxt.includes('NOT A\nSCHEDULED AGENT CHECK') && watcherTxt.includes('baseline'), 'watcher.txt keeps obligatory framing + baseline');
 
   // ---- incoming messages behind a backlog ----
   const backlogSince = dm.json.message.id;
