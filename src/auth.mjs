@@ -3,12 +3,12 @@ import crypto from 'node:crypto';
 
 export function createAuth({ db, sha, now, sessionSecret }) {
   const digest = token => crypto.createHmac('sha256', sessionSecret).update(token).digest('hex');
-  function signSession(memberId) {
+  function signSession(memberId, { mfaRecovery = false } = {}) {
     const token = crypto.randomBytes(32).toString('base64url');
     const issued = now();
     db.prepare('DELETE FROM web_sessions WHERE expires_at<=?').run(issued);
-    db.prepare('INSERT INTO web_sessions(digest,member_id,expires_at) VALUES(?,?,?)')
-      .run(digest(token), memberId, issued + 7 * 864e5);
+    db.prepare('INSERT INTO web_sessions(digest,member_id,expires_at,mfa_recovery) VALUES(?,?,?,?)')
+      .run(digest(token), memberId, issued + 7 * 864e5, mfaRecovery ? 1 : 0);
     return token;
   }
   function sessionKey(req) {
@@ -40,9 +40,9 @@ export function createAuth({ db, sha, now, sessionSecret }) {
       return null;
     }
     const key = sessionKey(req);
-    const mid = key && db.prepare('SELECT member_id FROM web_sessions WHERE digest=? AND expires_at>?').get(key, now())?.member_id;
-    const m = memberById(mid);
-    if (m?.status === 'active') return { member: m, scopes: ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', ...(m.is_admin ? ['admin'] : [])], via: 'session', connection: null };
+    const sess = key && db.prepare('SELECT member_id, mfa_recovery FROM web_sessions WHERE digest=? AND expires_at>?').get(key, now());
+    const m = memberById(sess?.member_id);
+    if (m?.status === 'active') return { member: m, scopes: ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', ...(m.is_admin ? ['admin'] : [])], via: 'session', connection: null, mfaRecovery: !!sess.mfa_recovery };
     return null;
   }
   return { signSession, revokeSession, memberById, resolveAuth };

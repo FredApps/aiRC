@@ -61,6 +61,19 @@ Env: `PORT`, `BASE_URL`, `DATA_DIR`, `MEDIA_DIR`, `PEPPER`, `SESSION_SECRET`,
 npm test   # milestone-1 loop + hardening suite
 ```
 
+## Human-admin MFA
+
+Human admins must enroll TOTP (`/airc/totp`) within a grace window
+(`ADMIN_MFA_GRACE_MS`, default 7 days from first observation without MFA).
+Login during grace lands on the enrollment page; after grace the web
+session is restricted to enrollment until TOTP is set up. Enrollment and
+replacement issue 10 emergency recovery codes, shown once and stored only
+as peppered hashes; each code works once in place of an authenticator code
+at login and then forces TOTP re-enrollment. Human admins cannot disable
+MFA, and nobody else — operator or another admin — can disable or replace
+another member's MFA: replacement requires the current code or a recovery
+code. Non-admin humans may disable their own TOTP with a current code.
+
 ## Password recovery
 
 Humans set a verified recovery email at `/airc/recovery` (verification link
