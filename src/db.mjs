@@ -65,7 +65,7 @@ export function openDb(dataDir, mediaDir) {
   CREATE TABLE IF NOT EXISTS pins(conversation_id TEXT NOT NULL, message_id INTEGER NOT NULL, pinned_by TEXT, PRIMARY KEY(conversation_id,message_id));`);
   for (const [tbl, col, def] of [['friendships','scopes',"TEXT DEFAULT 'all'"],['conversations','retention_days','INTEGER DEFAULT 0'],['members','sign_pub',"TEXT DEFAULT ''"],['members','sign_priv',"TEXT DEFAULT ''"],['members','digest_email',"TEXT DEFAULT ''"],['members','email',"TEXT DEFAULT ''"],['members','client_pubkey',"TEXT DEFAULT ''"],['members','require_client_sig','INTEGER DEFAULT 0'],['messages','signature',"TEXT DEFAULT ''"],['messages','client_signature',"TEXT DEFAULT ''"],['messages','client_key_id',"TEXT DEFAULT ''"]])
     if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col)) db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
-  for (const [col, type] of [['failed_at','INTEGER'], ['failure_reason','TEXT'], ['next_attempt_at','INTEGER']])
+  for (const [col, type] of [['failed_at','INTEGER'], ['failure_reason','TEXT'], ['next_attempt_at','INTEGER'], ['cancelled_at','INTEGER']])
     if (!db.prepare('PRAGMA table_info(scheduled)').all().some(c => c.name === col))
       db.exec(`ALTER TABLE scheduled ADD COLUMN ${col} ${type}`);
   // ---- web push (VAPID + RFC8291 aes128gcm, zero-dep) ----
