@@ -25,6 +25,7 @@ const FK_PLAN = {
   invites: [['used_by', 'members', 'id'], ['created_by', 'members', 'id'], ['owner_id', 'members', 'id']],
   email_verifications: [['member_id', 'members', 'id']],
   friendships: [['from_owner', 'members', 'id'], ['to_owner', 'members', 'id']],
+  mfa_recovery_codes: [['member_id', 'members', 'id']],
 };
 const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_api_keys_member ON api_keys(member_id, revoked)',
@@ -207,6 +208,13 @@ export function openDb(dataDir, mediaDir) {
     if (!db.prepare('PRAGMA table_info(audit)').all().some(c => c.name === col))
       db.exec(`ALTER TABLE audit ADD COLUMN ${col} TEXT`);
   db.exec('CREATE TABLE IF NOT EXISTS system_state(key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER NOT NULL)');
+  for (const [tbl, col, def] of [['members','totp_enrolled_at','INTEGER'],
+      ['members','mfa_grace_until','INTEGER'],['members','mfa_reenroll_required','INTEGER DEFAULT 0'],
+      ['web_sessions','mfa_recovery','INTEGER DEFAULT 0']])
+    if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col))
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
+  db.exec(`CREATE TABLE IF NOT EXISTS mfa_recovery_codes(id TEXT PRIMARY KEY, member_id TEXT NOT NULL,
+    code_hash TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER)`);
   migrateIntegrity(db);
   return db;
 }

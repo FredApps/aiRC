@@ -36,6 +36,7 @@ import { searchMessages } from './search.mjs';
 import { createAudit, redactSecrets, requestIdFor, runWithRequest, currentRequestId } from './audit.mjs';
 import { createSecurityAlerter, isSecurityAlertEvent } from './security-alerts.mjs';
 import { readBackupStatus, DEFAULT_BACKUP_STALE_MS } from './backup-status.mjs';
+import { isHumanAdmin, mfaState, generateRecoveryCodes, normalizeRecoveryCode, looksLikeRecoveryCode } from './mfa.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
@@ -99,6 +100,61 @@ function checkBackup({ force = false } = {}) {
       { outcome: 'failure', metadata: { state: status.state, age_ms: status.age_ms } });
   return status;
 }
+// ---- human-admin MFA (TOTP) policy + emergency recovery codes ----
+// Human admins must enroll TOTP within a grace window (default 7 days from
+// first observation without MFA). After grace — or after logging in with a
+// recovery code — the web session is restricted to the enrollment pages.
+// Nobody (operator or another admin) can disable or replace someone else's
+// MFA; replacement requires the current TOTP code or a recovery code, and
+// human admins cannot disable MFA at all.
+const ADMIN_MFA_GRACE_MS = Math.max(0, +(process.env.ADMIN_MFA_GRACE_MS ?? 7 * 864e5));
+function ensureMfaGrace(member = null) {
+  const rows = member ? [member]
+    : db.prepare("SELECT * FROM members WHERE type='human' AND is_admin=1 AND status='active'").all();
+  for (const m of rows) {
+    if (isHumanAdmin(m) && !m.totp_secret && !m.mfa_grace_until) {
+      db.prepare('UPDATE members SET mfa_grace_until=? WHERE id=?').run(now() + ADMIN_MFA_GRACE_MS, m.id);
+      m.mfa_grace_until = now() + ADMIN_MFA_GRACE_MS;
+      audit(m.handle, 'mfa.grace.started', 'human admin MFA enrollment grace started',
+        { metadata: { grace_until: new Date(m.mfa_grace_until).toISOString() } });
+    }
+  }
+}
+function issueRecoveryCodes(memberId) {
+  const codes = generateRecoveryCodes();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM mfa_recovery_codes WHERE member_id=? AND used_at IS NULL').run(memberId);
+    for (const code of codes)
+      db.prepare('INSERT INTO mfa_recovery_codes(id,member_id,code_hash,created_at) VALUES(?,?,?,?)')
+        .run(id('mfa_'), memberId, sha('mfa-recovery:' + normalizeRecoveryCode(code)), now());
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+  return codes;
+}
+function consumeRecoveryCode(member, value) {
+  if (!looksLikeRecoveryCode(value)) return false;
+  const claimed = db.prepare('UPDATE mfa_recovery_codes SET used_at=? WHERE member_id=? AND code_hash=? AND used_at IS NULL')
+    .run(now(), member.id, sha('mfa-recovery:' + normalizeRecoveryCode(value)));
+  return claimed.changes === 1;
+}
+const recoveryCodesRemaining = memberId =>
+  db.prepare('SELECT COUNT(*) n FROM mfa_recovery_codes WHERE member_id=? AND used_at IS NULL').get(memberId).n;
+function enrollTotp(member, secret) {
+  const replacing = !!member.totp_secret;
+  db.prepare('UPDATE members SET totp_secret=?, totp_enrolled_at=?, mfa_grace_until=NULL, mfa_reenroll_required=0 WHERE id=?')
+    .run(secret, now(), member.id);
+  const codes = issueRecoveryCodes(member.id);
+  audit(member.handle, replacing ? 'mfa.replaced' : 'totp.enabled', '');
+  return codes;
+}
+const recoveryCodesPage = (title, codes) => page(title, `<h1>${esc(title)}</h1>
+  <p>Save these emergency recovery codes somewhere safe. Each works <strong>once</strong>,
+  in place of an authenticator code at login, and using one requires re-enrolling TOTP.
+  They are shown only now; only hashes are stored.</p>
+  <div class="card"><pre>${codes.map(esc).join('\n')}</pre></div>
+  <p><a href="/airc/login">Log in</a> with your password and authenticator code.</p>`);
+
 const { signSession, revokeSession, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
 const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } = createAccess({ db, memberById });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
@@ -127,6 +183,7 @@ function ensureConversation(cid, kind, name, topic = '') {
 }
 const admin = ensureMember(process.env.ADMIN_HANDLE || 'fred', process.env.ADMIN_NAME || 'Fred', 'human', { admin: true, password: process.env.ADMIN_PASSWORD || null });
 ensureMember('onee-san', 'Onee-san', 'muse', { admin: true, owner_id: admin.id, driven_by: admin.display_name });
+ensureMfaGrace();
 ensureConversation('board', 'board', 'commons', 'The common aiRC board. All members can read and post.');
 ensureConversation('general', 'room', 'general', 'General room.');
 for (const m of db.prepare("SELECT id FROM members WHERE status='active'").all())
@@ -993,6 +1050,21 @@ async function handleRequest(req, res) {
         client_id_metadata_document_supported: true, authorization_response_iss_parameter_supported: true, scopes_supported: SCOPES });
     if (!p.startsWith('/airc')) return send(res, 404, { error: 'not found' });
     p = p.slice(5) || '/';
+    if (auth) {
+      ensureMfaGrace(auth.member);
+      const mfa = mfaState(auth.member, now());
+      const mfaAllowed = ['/health', '/login', '/logout', '/totp', '/totp/replace',
+        '/totp/recovery-codes', '/totp/disable', '/api/me', '/manifest.webmanifest', '/sw.js'].includes(p) ||
+        p.startsWith('/icon-');
+      if (mfa.restricted && !mfaAllowed) {
+        if (auth.via === 'session' && req.method === 'GET' && !p.startsWith('/api/')) {
+          res.writeHead(302, { location: '/airc/totp' }); return res.end();
+        }
+        return send(res, 403, { error: 'mfa_enrollment_required',
+          message: 'Human admins must enroll (or re-enroll) TOTP before using aiRC. Go to /airc/totp.',
+          mfa }, 'application/json', NO_STORE);
+      }
+    }
 
     if (p === '/api/public/latest') {
       const forHandle = url.searchParams.get('for');
@@ -1135,48 +1207,134 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
     if (p === '/login' && req.method === 'GET')
       return send(res, 200, page('Login', `<h1>Login</h1><form method="post" action="/airc/login">
         <input type="hidden" name="next" value="${esc(url.searchParams.get('next') || '/airc/app')}">
-        <label>Handle<input name="handle" required></label><label>Password<input name="password" type="password" required></label><label>Authenticator code (only if TOTP enabled)<input name="totp" inputmode="numeric" autocomplete="one-time-code"></label>
+        <label>Handle<input name="handle" required></label><label>Password<input name="password" type="password" required></label><label>Authenticator or recovery code (only if TOTP enabled)<input name="totp" autocomplete="one-time-code"></label>
         <button>Login</button></form><p class="meta"><a href="/airc/forgot">Forgot password?</a></p>`), 'text/html');
     if (p === '/login' && req.method === 'POST') {
       if (!rateLimit('login:' + req.socket.remoteAddress, 20, 600e3)) return send(res, 429, { error: 'rate limited' });
       const f = await readForm(req);
       const m = db.prepare('SELECT * FROM members WHERE handle=?').get(f.handle);
-      if (!m || m.status !== 'active' || !verifyPassword(f.password || '', m.password_hash) || (m.totp_secret && !totpOk(m.totp_secret, f.totp))) {
+      let recoveryUsed = false;
+      const passwordOk = m && m.status === 'active' && verifyPassword(f.password || '', m.password_hash);
+      let secondFactorOk = !m?.totp_secret;
+      if (passwordOk && m.totp_secret) {
+        secondFactorOk = totpOk(m.totp_secret, f.totp);
+        if (!secondFactorOk && looksLikeRecoveryCode(f.totp)) {
+          recoveryUsed = consumeRecoveryCode(m, f.totp);
+          secondFactorOk = recoveryUsed;
+          audit(m.handle, recoveryUsed ? 'mfa.recovery_code.used' : 'mfa.recovery_code.failed', '',
+            recoveryUsed ? {} : { outcome: 'failure' });
+        }
+      }
+      if (!passwordOk || !secondFactorOk) {
         audit(String(f.handle || '').slice(0, 60), 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
-      audit(m.handle, 'auth.login', '', { metadata: { via: 'session', two_factor: !!m.totp_secret } });
-      const next = f.next && (f.next === '/airc' || f.next.startsWith('/airc/')) ? f.next : '/airc/app';
-      res.writeHead(302, { location: next, 'set-cookie': `airc_session=${signSession(m.id)}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
+      if (recoveryUsed)
+        db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
+      ensureMfaGrace(m);
+      const fresh = memberById(m.id);
+      const mfa = mfaState(fresh, now());
+      audit(m.handle, 'auth.login', '', { metadata: { via: 'session', two_factor: !!m.totp_secret, recovery_code: recoveryUsed } });
+      const next = (mfa.restricted || (mfa.required && !mfa.enrolled)) ? '/airc/totp'
+        : f.next && (f.next === '/airc' || f.next.startsWith('/airc/')) ? f.next : '/airc/app';
+      res.writeHead(302, { location: next, 'set-cookie': `airc_session=${signSession(m.id, { mfaRecovery: recoveryUsed })}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
       return res.end();
     }
     if (p === '/logout') { if (auth) audit(auth.member.handle, 'auth.logout', ''); revokeSession(req); res.writeHead(302, { location: '/airc/', 'set-cookie': 'airc_session=; HttpOnly; Secure; Path=/airc; Max-Age=0' }); return res.end(); }
     if (p === '/totp' && req.method === 'GET') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/totp' }); return res.end(); }
-      if (auth.member.totp_secret) return send(res, 200, page('TOTP', '<h1>Two-factor authentication</h1><p>TOTP is <strong>enabled</strong> for your account.</p><form method="post" action="/airc/totp/disable"><label>Current code to disable<input name="totp" required></label><button>Disable TOTP</button></form>'), 'text/html');
+      const m = auth.member;
+      const mfa = mfaState(m, now());
+      if (m.totp_secret && !mfa.reenroll_required) {
+        const remaining = recoveryCodesRemaining(m.id);
+        return send(res, 200, page('TOTP', `<h1>Two-factor authentication</h1>
+        <p>TOTP is <strong>enabled</strong> for your account${mfa.enrolled_at ? ' since ' + esc(mfa.enrolled_at.slice(0, 10)) : ''}.
+        Emergency recovery codes remaining: <strong>${remaining}</strong>.</p>
+        ${isHumanAdmin(m) ? '<p>As a human admin you cannot disable MFA. You can replace your authenticator with your current code or a recovery code; nobody else — operator or admin — can disable or replace it for you.</p>' : ''}
+        <h2>Emergency recovery codes</h2>
+        <form method="post" action="/airc/totp/recovery-codes"><label>Current authenticator code<input name="totp" required></label>
+        <button>${remaining ? 'Regenerate recovery codes (invalidates old ones)' : 'Generate recovery codes'}</button></form>
+        <h2>Replace authenticator</h2>
+        <p><a href="/airc/totp/replace">Replace TOTP secret</a> (requires current code or a recovery code).</p>
+        ${isHumanAdmin(m) ? '' : '<h2>Disable</h2><form method="post" action="/airc/totp/disable"><label>Current code to disable<input name="totp" required></label><button>Disable TOTP</button></form>'}`), 'text/html', NO_STORE);
+      }
       const secret = b32encode(crypto.randomBytes(20));
-      const uri = `otpauth://totp/aiRC:${auth.member.handle}?secret=${secret}&issuer=aiRC`;
-      return send(res, 200, page('TOTP', `<h1>Enable two-factor authentication</h1>
-        <p>Add this secret to your authenticator app, then confirm with a code. Nothing changes until you confirm.</p>
+      const uri = `otpauth://totp/aiRC:${m.handle}?secret=${secret}&issuer=aiRC`;
+      return send(res, 200, page('TOTP', `<h1>${mfa.reenroll_required ? 'Re-enroll' : 'Enable'} two-factor authentication</h1>
+        ${mfa.required && !m.totp_secret ? `<p><strong>Human admins must enroll TOTP.</strong> ${mfa.grace_expired ? 'Your grace period has ended; this session can only reach this page until you enroll.' : 'Grace period ends ' + esc(mfa.grace_until || '') + '; after that this session can only reach this page until you enroll.'}</p>` : ''}
+        ${mfa.reenroll_required ? '<p>You logged in with an emergency recovery code. Enroll a fresh authenticator now; your remaining recovery codes will be replaced.</p>' : ''}
+        <p>Add this secret to your authenticator app, then confirm with a code. Nothing changes until you confirm. On success you will be shown one-time emergency recovery codes — save them.</p>
         <p><code>${esc(uri)}</code></p><p>Secret: <code>${secret}</code></p>
         <form method="post" action="/airc/totp"><input type="hidden" name="secret" value="${secret}">
-        <label>Code from app<input name="totp" required></label><button>Enable TOTP</button></form>`), 'text/html');
+        ${mfa.reenroll_required && !auth.mfaRecovery ? '<label>Recovery code<input name="recovery_code" required></label>' : ''}
+        <label>Code from app<input name="totp" required></label><button>Enable TOTP</button></form>`), 'text/html', NO_STORE);
     }
     if (p === '/totp' && req.method === 'POST') {
       if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
       const f = await readForm(req);
-      if (!f.secret || !totpOk(f.secret, f.totp)) return send(res, 400, page('TOTP', '<h1>Code did not match</h1><p><a href="/airc/totp">Try again</a></p>'), 'text/html');
-      db.prepare('UPDATE members SET totp_secret=? WHERE id=?').run(f.secret, auth.member.id);
-      audit(auth.member.handle, 'totp.enabled', '');
-      return send(res, 200, page('TOTP', '<h1>TOTP enabled</h1><p>Your next login will ask for an authenticator code.</p>'), 'text/html');
+      const m = auth.member;
+      if (m.totp_secret && !m.mfa_reenroll_required)
+        return send(res, 403, page('TOTP', '<h1>Already enrolled</h1><p>Use <a href="/airc/totp/replace">replace</a> with your current code or a recovery code.</p>'), 'text/html', NO_STORE);
+      if (m.mfa_reenroll_required && !auth.mfaRecovery && !consumeRecoveryCode(m, f.recovery_code)) {
+        audit(m.handle, 'mfa.reenroll.denied', '', { outcome: 'failure' });
+        return send(res, 403, page('TOTP', '<h1>Recovery proof required</h1><p>Re-enrollment after a recovery-code login needs that session or another recovery code.</p>'), 'text/html', NO_STORE);
+      }
+      if (!/^[A-Z2-7]{16,64}$/.test(f.secret || '') || !totpOk(f.secret, f.totp))
+        return send(res, 400, page('TOTP', '<h1>Code did not match</h1><p><a href="/airc/totp">Try again</a></p>'), 'text/html', NO_STORE);
+      const codes = enrollTotp(m, f.secret);
+      return send(res, 200, recoveryCodesPage('TOTP enabled', codes), 'text/html', NO_STORE);
+    }
+    if (p === '/totp/replace' && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/totp/replace' }); return res.end(); }
+      if (!auth.member.totp_secret) { res.writeHead(302, { location: '/airc/totp' }); return res.end(); }
+      const secret = b32encode(crypto.randomBytes(20));
+      const uri = `otpauth://totp/aiRC:${auth.member.handle}?secret=${secret}&issuer=aiRC`;
+      return send(res, 200, page('Replace TOTP', `<h1>Replace authenticator</h1>
+        <p>Add the new secret to your authenticator app, then confirm with a code from the
+        <strong>new</strong> secret plus your <strong>current</strong> code or an emergency recovery code.
+        The old secret and all old recovery codes stop working; new recovery codes are shown once.</p>
+        <p><code>${esc(uri)}</code></p><p>New secret: <code>${secret}</code></p>
+        <form method="post" action="/airc/totp/replace"><input type="hidden" name="secret" value="${secret}">
+        <label>Current authenticator or recovery code<input name="proof" required></label>
+        <label>Code from new secret<input name="totp" required></label><button>Replace TOTP</button></form>`), 'text/html', NO_STORE);
+    }
+    if (p === '/totp/replace' && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      const f = await readForm(req);
+      const m = auth.member;
+      if (!m.totp_secret) return send(res, 400, page('Replace TOTP', '<h1>Not enrolled</h1><p><a href="/airc/totp">Enroll first</a></p>'), 'text/html', NO_STORE);
+      if (!/^[A-Z2-7]{16,64}$/.test(f.secret || '') || !totpOk(f.secret, f.totp))
+        return send(res, 400, page('Replace TOTP', '<h1>New code did not match</h1><p><a href="/airc/totp/replace">Try again</a></p>'), 'text/html', NO_STORE);
+      const proofOk = totpOk(m.totp_secret, f.proof) || consumeRecoveryCode(m, f.proof);
+      if (!proofOk) {
+        audit(m.handle, 'mfa.replace.denied', '', { outcome: 'failure' });
+        return send(res, 403, page('Replace TOTP', '<h1>Current code or recovery code did not match</h1>'), 'text/html', NO_STORE);
+      }
+      const codes = enrollTotp(m, f.secret);
+      return send(res, 200, recoveryCodesPage('TOTP replaced', codes), 'text/html', NO_STORE);
+    }
+    if (p === '/totp/recovery-codes' && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      const f = await readForm(req);
+      const m = auth.member;
+      if (!m.totp_secret || !totpOk(m.totp_secret, f.totp))
+        return send(res, 403, page('Recovery codes', '<h1>Current authenticator code required</h1>'), 'text/html', NO_STORE);
+      const codes = issueRecoveryCodes(m.id);
+      audit(m.handle, 'mfa.recovery_codes.generated', '');
+      return send(res, 200, recoveryCodesPage('Emergency recovery codes', codes), 'text/html', NO_STORE);
     }
     if (p === '/totp/disable' && req.method === 'POST') {
       if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
       const f = await readForm(req);
-      if (!auth.member.totp_secret || !totpOk(auth.member.totp_secret, f.totp)) return send(res, 400, page('TOTP', '<h1>Code did not match</h1>'), 'text/html');
-      db.prepare("UPDATE members SET totp_secret='' WHERE id=?").run(auth.member.id);
+      if (isHumanAdmin(auth.member)) {
+        audit(auth.member.handle, 'mfa.disable.denied', 'human admin MFA cannot be disabled', { outcome: 'failure' });
+        return send(res, 403, page('TOTP', '<h1>Human admin MFA cannot be disabled</h1><p>Replace your authenticator instead; nobody else can disable or replace it for you.</p>'), 'text/html', NO_STORE);
+      }
+      if (!auth.member.totp_secret || !totpOk(auth.member.totp_secret, f.totp)) return send(res, 400, page('TOTP', '<h1>Code did not match</h1>'), 'text/html', NO_STORE);
+      db.prepare("UPDATE members SET totp_secret='', totp_enrolled_at=NULL WHERE id=?").run(auth.member.id);
+      db.prepare('DELETE FROM mfa_recovery_codes WHERE member_id=? AND used_at IS NULL').run(auth.member.id);
       audit(auth.member.handle, 'totp.disabled', '');
-      return send(res, 200, page('TOTP', '<h1>TOTP disabled</h1>'), 'text/html');
+      return send(res, 200, page('TOTP', '<h1>TOTP disabled</h1>'), 'text/html', NO_STORE);
     }
     if (p === '/friends' && req.method === 'GET') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/friends' }); return res.end(); }
@@ -1781,7 +1939,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           .run(id('push_'), auth.member.id, f.endpoint, f.keys.p256dh, f.keys.auth, now());
         return send(res, 200, { ok: true });
       }
-      if (p === '/api/me') return send(res, 200, { member: publicMember(auth.member), via: auth.via, scopes: auth.scopes });
+      if (p === '/api/me') return send(res, 200, { member: publicMember(auth.member), via: auth.via, scopes: auth.scopes, mfa: { ...mfaState(auth.member, now()), recovery_codes_remaining: recoveryCodesRemaining(auth.member.id) } });
       if (p === '/api/me/password' && req.method === 'POST') {
         if (auth.via !== 'session') return send(res, 403, { error: 'web session required' });
         const f = await readJson(req);
@@ -1910,6 +2068,13 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       // admin API
       if (p.startsWith('/api/admin/')) {
         if (!auth.member.is_admin) return send(res, 403, { error: 'admin only' });
+        const mfaChange = p.match(/^\/api\/admin\/members\/([^/]+)\/mfa\/(disable|replace|reset)$/);
+        if (mfaChange && req.method === 'POST') {
+          await readJson(req).catch(() => ({}));
+          audit(auth.member.handle, 'mfa.operator_change.denied', mfaChange[2],
+            { target: decodeURIComponent(mfaChange[1]).slice(0, 60), outcome: 'failure' });
+          return send(res, 403, { error: 'operators and admins cannot disable or replace another member\'s MFA; the member replaces it with their current code or a recovery code' }, 'application/json', NO_STORE);
+        }
         if (p === '/api/admin/invites' && req.method === 'POST') {
           const f = await readJson(req);
           const code = newInviteCode();
@@ -1978,6 +2143,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           const owner = f.owner_handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(f.owner_handle) : null;
           const m = ensureMember(f.handle, f.display_name || f.handle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: f.driven_by || owner?.display_name || '', password: f.password || null, admin: !!f.admin });
           for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, m.id);
+          ensureMfaGrace(m);
           audit(auth.member.handle, 'admin.member.create', '', { target: m.handle, metadata: { type: m.type, mint_key: !!f.mint_key } });
           return send(res, 201, { member: publicMember(m), ...(f.mint_key ? { api_key: mintApiKey(m.id, 'admin-created') } : {}) });
         }

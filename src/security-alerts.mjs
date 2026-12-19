@@ -17,7 +17,7 @@ const ALERTABLE = [
   /^connection\.revoke$/,
   /^recovery\.operator\./,
   /^backup\.(failed|stale)$/,
-  /^mfa\.(recovery_code\.used|disabled|replaced)$/,
+  /^mfa\.(recovery_code\.used|disabled|replaced|.*\.denied)$/,
   /^permission\.(denied|would_deny)$/,
   /^credential\.inactivity\.dormant$/,
 ];
