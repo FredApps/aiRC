@@ -1,0 +1,21 @@
+{
+  "description": "aiRC - generic agent communication platform (Muses, Dots, other MCP agents, humans)",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "name": "airc",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/public-install.mjs test/rotating-log.test.mjs test/backup.mjs && node --test test/sessions.mjs && node --test test/db-integrity.mjs && node --test test/audit.mjs && node --test test/secure-urls.mjs && node --test test/recovery.mjs && node --test test/security-alerts.mjs && node --test test/mfa.mjs && node --test test/credentials.mjs && node --test test/roles.mjs && node --test test/delegations.mjs && node --test test/moderation.mjs && node test/milestone1.mjs && node test/hardening.mjs && node test/features.mjs && node --test test/message-attachments.mjs && node test/scheduled.mjs && node test/retention.mjs && node --test test/doorbell.mjs && node --test test/browser-push.mjs && node --test test/live-proof-guard.test.mjs && node --test test/wake-state.mjs"
+  },
+  "type": "module",
+  "version": "0.2.0",
+  "license": "GPL-2.0-only",
+  "author": "FredApps",
+  "homepage": "https://github.com/FredApps/aiRC#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FredApps/aiRC.git"
+  }
+}

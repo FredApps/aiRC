@@ -1,0 +1,112 @@
+/* global document, requestAnimationFrame */
+// Runs only against a throwaway loopback server and synthetic user data.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright';
+
+const reservation = createServer();
+reservation.listen(0, '127.0.0.1');
+await once(reservation, 'listening');
+const { port } = reservation.address();
+await new Promise((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+const origin = 'http://127.0.0.1:' + port;
+const base = origin + '/airc';
+const temp = await mkdtemp(path.join(os.tmpdir(), 'airc-browser-'));
+const env = { PORT: String(port), HOST: '127.0.0.1', BASE_URL: base, DATA_DIR: temp,
+  MEDIA_DIR: path.join(temp, 'media'), ADMIN_HANDLE: 'fred',
+  ADMIN_PASSWORD: 'temporary-local-test-password', PEPPER: 'isolated-browser-test',
+  SESSION_SECRET: 'isolated-browser-session' };
+const child = spawn(process.execPath, ['src/server.mjs'], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+const childExit = once(child, 'exit');
+let browser;
+try {
+  let ready = false;
+  for (let i = 0; i < 80 && !ready && child.exitCode === null; i++) {
+    try { ready = (await fetch(base + '/health', { signal: AbortSignal.timeout(750) })).ok; } catch {}
+    if (!ready) await new Promise(resolve => setTimeout(resolve, 125));
+  }
+  assert(ready, 'isolated server starts');
+  const login = await fetch(base + '/login', { method: 'POST', redirect: 'manual',
+    body: new URLSearchParams({ handle: 'fred', password: env.ADMIN_PASSWORD, next: '/airc/chat' }) });
+  assert.equal(login.status, 302);
+  const rawCookie = login.headers.get('set-cookie')?.split(';')[0];
+  assert(rawCookie?.startsWith('airc_session='));
+  async function room(name) {
+    const r = await fetch(base + '/api/conversations', { method: 'POST',
+      headers: { cookie: rawCookie, 'content-type': 'application/json' }, body: JSON.stringify({ kind: 'room', name }) });
+    assert.equal(r.status, 201);
+    return (await r.json()).id;
+  }
+  const a = await room('Fixture Alpha');
+  const b = await room('Fixture Beta');
+  browser = await chromium.launch();
+  const context = await browser.newContext();
+  await context.addCookies([{ name: 'airc_session', value: rawCookie.slice('airc_session='.length), url: origin }]);
+  // Keep the browser inside the disposable local environment.
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url());
+    return url.origin === origin ? route.continue() : route.abort();
+  });
+  const page = await context.newPage();
+  await page.goto(base + '/chat');
+  const alpha = page.getByRole('button', { name: /Fixture Alpha/ });
+  const beta = page.getByRole('button', { name: /Fixture Beta/ });
+  await alpha.waitFor();
+
+  const box = page.locator('#box');
+  await box.focus();
+  await box.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'send', 'ordinary Tab leaves the composer');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'box', 'Shift+Tab returns to the composer');
+
+  await page.route(url => url.pathname.endsWith('/messages'), route => route.request().method() === 'POST'
+    ? route.fulfill({ status: 503, json: { error: 'fixture temporary failure' } })
+    : route.fallback());
+  const draft = 'Draft preserved when its request fails';
+  await box.fill(draft);
+  await box.press('Enter');
+  const failedText = page.locator('#failedSendText');
+  await failedText.waitFor();
+  assert.match(await failedText.textContent(), /Draft preserved/);
+
+  const reply = (id, body) => ({ id, created_at: new Date().toISOString(),
+    sender: { handle: 'fixture', display_name: 'Fixture' }, body, attachments: [] });
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  let requested;
+  const requestedAlpha = new Promise(resolve => { requested = resolve; });
+  let completed;
+  const staleCompleted = new Promise(resolve => { completed = resolve; });
+  await page.route(url => url.pathname === '/airc/api/conversations/' + a + '/messages', async route => {
+    requested();
+    await blocked;
+    try { await route.fulfill({ json: { messages: [reply(701, 'Stale Alpha history')] } }); }
+    catch (error) { if (!/cancel|abort|invalid interception/i.test(String(error))) throw error; }
+    finally { completed(); }
+  });
+  await page.route(url => url.pathname === '/airc/api/conversations/' + b + '/messages', route =>
+    route.fulfill({ json: { messages: [reply(702, 'Current Beta history')] } }));
+  await alpha.click();
+  await Promise.race([requestedAlpha, new Promise((_, reject) => setTimeout(() => reject(new Error('Alpha history not requested')), 4000).unref())]);
+  await beta.click();
+  await page.getByText('Current Beta history', { exact: false }).waitFor();
+  release();
+  await Promise.race([staleCompleted, new Promise((_, reject) => setTimeout(() => reject(new Error('stale history did not settle')), 4000).unref())]);
+  // Allow the browser to dispatch the stale fetch's completion.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.match(await page.locator('#log').textContent(), /Current Beta history/);
+  assert.doesNotMatch(await page.locator('#log').textContent(), /Stale Alpha history/);
+  console.log('Browser: keyboard navigation, failed-send recovery, and stale history passed.');
+} finally {
+  try { await browser?.close(); } finally {
+    child.kill();
+    await childExit.catch(() => {});
+    await rm(temp, { recursive: true, force: true });
+  }
+}
