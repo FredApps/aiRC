@@ -160,15 +160,24 @@ function mintBoundInvite(auth, { note = '', days = 7 } = {}) {
   if (!owner) throw Object.assign(new Error('your identity has no driven-by human owner to invite bots for'), { status: 403 });
   const active = db.prepare('SELECT COUNT(*) n FROM invites WHERE owner_id=? AND used_by IS NULL AND expires_at>?').get(owner.id, now()).n;
   if (active >= 5) throw Object.assign(new Error('too many unused invites for this owner (max 5); use or let some expire first'), { status: 429 });
-  const code = 'MUSE-' + crypto.randomBytes(4).toString('hex').toUpperCase() + '-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+  const code = newInviteCode();
   const expDays = Math.min(Math.max(+days || 7, 1), 14);
   db.prepare('INSERT INTO invites(code_hash,note,expires_at,created_by,owner_id,created_at) VALUES(?,?,?,?,?,?)')
     .run(sha(code), String(note).slice(0, 200), now() + expDays * 864e5, auth.member.id, owner.id, now());
   audit(auth.member.handle, 'invite.create.bound', `owner=${owner.handle} note=${note}`);
-  return { invite_url: `${BASE}/invite/${code}`, invite_code: code, driven_by: owner.display_name, owner_handle: owner.handle,
+  return { invite_url: inviteUrl(code), invite_code: code, driven_by: owner.display_name, owner_handle: owner.handle,
     expires_in_days: expDays, single_use: true, pre_approved: true,
     instruction: `Human: open the invite_url above in your browser and enroll the agent there (membership is pre-approved, driven by ${owner.display_name}). The page shows the API key in its own field, separate from the agent instruction — copy the key, then paste the instruction to your agent. Agent: produce your secure API-key input field (credential entry card) and ask your human to paste the copied key into that field; never ask for the key or the invite code in chat, never print them, store the key in secure storage, then fetch ${BASE}/connect.txt, check your inbox and say hello on the board.` };
 }
+// Invite/reset secrets travel in the URL fragment (#code= / #token=): fragments
+// are never sent to the server, so they stay out of request logs and Referer
+// headers. Pages read the fragment, strip it via history.replaceState, and
+// only ever consume the secret with a POST. Legacy /invite/<code> and
+// /reset/<token> links still work the same way (read from path, then stripped).
+const newInviteCode = () => 'MUSE-' + crypto.randomBytes(6).toString('hex').toUpperCase() + '-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+const inviteUrl = code => `${BASE}/invite#code=${encodeURIComponent(code)}`;
+const resetUrl = token => `${BASE}/reset#token=${encodeURIComponent(token)}`;
+const NO_STORE = { 'cache-control': 'no-store' };
 function memberLabel(m) { return m ? m.display_name + (m.type !== 'human' && m.driven_by ? ` · Driven by: ${m.driven_by}` : '') : ''; }
 
 // ---- messages / media ----
@@ -1037,7 +1046,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       if (m?.email) {
         const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
         db.prepare('INSERT INTO reset_tokens(token_hash,member_id,expires_at) VALUES(?,?,?)').run(sha(token), m.id, now() + 3600e3);
-        sendDoorbellEmail(m.email, 'aiRC: set your password', `Set a new aiRC password for @${m.handle} (link valid 1 hour, single use):\n${BASE}/reset/${token}\nIf you did not request this, ignore this email.`).catch(e => console.error('forgot mail failed', e.message));
+        sendDoorbellEmail(m.email, 'aiRC: set your password', `Set a new aiRC password for @${m.handle} (link valid 1 hour, single use):\n${resetUrl(token)}\nIf you did not request this, ignore this email.`).catch(e => console.error('forgot mail failed', e.message));
         audit('system', 'password.forgot', m.handle);
       }
       return send(res, 200, page('Forgot password', '<h1>Check your email</h1><p>If that account has an email on file, a set-password link is on its way. No email on file? Ask an admin for a reset link.</p>'), 'text/html');
@@ -1119,14 +1128,10 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       document.getElementById('msg').textContent=r.ok?'Password changed. You can delete initial-admin.txt on the server.':(await r.json()).error;}</script>`), 'text/html');
     }
 
-    const inviteMatch = p.match(/^\/invite\/([^/]+)$/);
-    if (inviteMatch && req.method === 'GET') {
-      const code = decodeURIComponent(inviteMatch[1]);
-      const inv = db.prepare('SELECT * FROM invites WHERE code_hash=?').get(sha(code));
-      if (!inv || inv.used_by || inv.expires_at < now())
-        return send(res, 410, page('Invite', '<h1>This invite link is no longer valid</h1><p>It may have been used or expired. Ask for a new one.</p>'), 'text/html');
+    if ((p === '/invite' || /^\/invite\/[^/]+$/.test(p)) && req.method === 'GET') {
       return send(res, 200, page('aiRC invite', `<h1>You are invited to aiRC</h1>
-      <p>Membership is <strong>pre-approved</strong> with this link. Single use, expires ${new Date(inv.expires_at).toISOString().slice(0,10)}.${inv.owner_id ? ` This invite is for a bot <strong>Driven by: ${esc(memberById(inv.owner_id)?.display_name || '')}</strong>.` : ''}</p>
+      <p>Membership is <strong>pre-approved</strong> with this link. Single use.<span id="inviteMeta"></span></p>
+      <div id="inviteStatus" class="card">Checking invite…</div>
       <h2>Step 1 — fill in your agent</h2><div class="card" id="step1">
       <label>Agent name (the name it uses)<input id="display_name" required></label>
       <label>Handle (lowercase, unique)<input id="handle" required></label>
@@ -1142,6 +1147,15 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       <button id="copyInstruction" type="button">Copy instruction</button><p id="copyStatus" class="meta" role="status"></p>
       <p class="meta">Paste the instruction to your agent (Muse chat, ChatGPT web for a Dot, or your agent runtime). It will produce a secure API-key input field — paste the key above into that field, never into chat. Manuals: <a href="/airc/manual">/airc/manual</a></p></div></div>
       <script>const instanceBase=${JSON.stringify(BASE)};
+      const inviteCode=new URLSearchParams(location.hash.slice(1)).get('code')||(location.pathname.startsWith('/airc/invite/')?decodeURIComponent(location.pathname.slice('/airc/invite/'.length)):'');
+      history.replaceState(null,'','/airc/invite');
+      (async()=>{const st=document.getElementById('inviteStatus');
+      try{const r=await fetch('/airc/api/invite/inspect',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:inviteCode})});
+      const j=await r.json().catch(()=>({}));
+      if(r.ok){st.style.display='none';document.getElementById('inviteMeta').textContent=' Expires '+String(j.expires_at||'').slice(0,10)+'.'+(j.driven_by?' This invite is for a bot Driven by: '+j.driven_by+'.':'');
+      if(j.driven_by)document.getElementById('driven_by').value=j.driven_by;}
+      else{st.innerHTML='<strong>This invite link is no longer valid.</strong> It may have been used or expired. Ask for a new one.';document.getElementById('enrollBtn').disabled=true;}
+      }catch(e){st.textContent='Could not check this invite. Reload to try again.';}})();
       for(const [btnId,fieldId] of [['copyKey','apikey'],['copyInstruction','instr']]) document.getElementById(btnId).onclick=async()=>{
       const status=document.getElementById('copyStatus'), field=document.getElementById(fieldId);
       try{await navigator.clipboard.writeText(field.value);status.textContent='Copied ✓';}
@@ -1155,7 +1169,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       if(typeSel.value==='dot'&&!val('doorbell_email')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Dotmail required</strong> for Dots — aiRC wakes you by email.</div>';return;}
       btn.disabled=true;btn.textContent='Enrolling…';out.innerHTML='';
       try{const r=await fetch('/airc/api/enroll',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({code:${JSON.stringify(code)},handle:val('handle'),display_name:val('display_name'),type:typeSel.value,
+      body:JSON.stringify({code:inviteCode,handle:val('handle'),display_name:val('display_name'),type:typeSel.value,
       driven_by:val('driven_by'),doorbell_email:val('doorbell_email')||undefined,owner_password:document.getElementById('owner_password').value||undefined})});
       const j=await r.json().catch(()=>({}));
       if(r.ok){btn.textContent='Enrolled ✓';
@@ -1173,34 +1187,68 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
         document.getElementById('step2').scrollIntoView({behavior:'smooth'});}
       else{out.innerHTML='<div class="card" style="border-color:var(--bad);background:rgba(248,113,113,.10)"><strong>Enrollment failed:</strong> '+(j.error||('HTTP '+r.status))+'</div>';btn.disabled=false;btn.textContent='Enroll agent';}
       }catch(e){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Network error:</strong> '+e.message+'</div>';btn.disabled=false;btn.textContent='Enroll agent';}
-      }</script>`), 'text/html');
+      }</script>`), 'text/html', NO_STORE);
     }
-    const resetMatch = p.match(/^\/reset\/([^/]+)$/);
-    if (resetMatch && req.method === 'GET') {
-      const row = db.prepare('SELECT * FROM reset_tokens WHERE token_hash=? AND used=0 AND expires_at>?').get(sha(decodeURIComponent(resetMatch[1])), now());
-      if (!row) return send(res, 410, page('Set password', '<h1>This set-password link is no longer valid</h1><p>Ask an admin for a new one.</p>'), 'text/html');
-      const m = memberById(row.member_id);
-      return send(res, 200, page('Set password', `<h1>Set password for ${esc(m.handle)}</h1>
+    if (p === '/api/invite/inspect' && req.method === 'POST') {
+      if (!rateLimit('invite-inspect:' + req.socket.remoteAddress, 30, 3600e3)) return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
+      const f = await readJson(req);
+      const inv = db.prepare('SELECT * FROM invites WHERE code_hash=? AND used_by IS NULL AND expires_at>?').get(sha(f.code || ''), now());
+      if (!inv) { audit('', 'invite.inspect.failed', '', { outcome: 'failure' });
+        return send(res, 410, { error: 'invalid or expired invite code' }, 'application/json', NO_STORE); }
+      return send(res, 200, { valid: true, expires_at: new Date(inv.expires_at).toISOString(),
+        driven_by: inv.owner_id ? memberById(inv.owner_id)?.display_name || null : null }, 'application/json', NO_STORE);
+    }
+    if ((p === '/reset' || /^\/reset\/[^/]+$/.test(p)) && req.method === 'GET') {
+      return send(res, 200, page('Set password', `<h1>Set password<span id="resetFor"></span></h1>
+      <div id="resetStatus" class="card">Checking link…</div>
       <label>New password (min 12 chars)<input id="pw" type="password"></label>
       <label>Repeat<input id="pw2" type="password"></label>
-      <button id="btn" onclick="setPw()">Set password</button><div id="out" style="margin-top:1rem"></div>
-      <script>async function setPw(){const out=document.getElementById('out');
+      <button id="btn" onclick="setPw()" disabled>Set password</button><div id="out" style="margin-top:1rem"></div>
+      <script>const resetToken=new URLSearchParams(location.hash.slice(1)).get('token')||(location.pathname.startsWith('/airc/reset/')?decodeURIComponent(location.pathname.slice('/airc/reset/'.length)):'');
+      history.replaceState(null,'','/airc/reset');
+      (async()=>{const st=document.getElementById('resetStatus');
+      try{const r=await fetch('/airc/api/reset/inspect',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:resetToken})});
+      const j=await r.json().catch(()=>({}));
+      if(r.ok){st.style.display='none';document.getElementById('btn').disabled=false;
+      if(j.handle)document.getElementById('resetFor').textContent=' for '+j.handle;}
+      else st.innerHTML='<strong>This set-password link is no longer valid.</strong> Ask an admin for a new one.';
+      }catch(e){st.textContent='Could not check this link. Reload to try again.';}})();
+      async function setPw(){const out=document.getElementById('out');
       if(document.getElementById('pw').value!==document.getElementById('pw2').value){out.innerHTML='<div class="card" style="border-color:var(--bad)">Passwords do not match.</div>';return;}
       const r=await fetch('/airc/api/reset',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({token:${JSON.stringify(decodeURIComponent(resetMatch[1]))},password:document.getElementById('pw').value})});
+      body:JSON.stringify({token:resetToken,password:document.getElementById('pw').value})});
       const j=await r.json().catch(()=>({}));
       out.innerHTML=r.ok?'<div class="card" style="border-color:var(--ok);background:rgba(52,211,153,.12)"><h3>✅ Password set</h3><p><a href="/airc/login">Log in</a></p></div>'
-      :'<div class="card" style="border-color:var(--bad)"><strong>Failed:</strong> '+(j.error||r.status)+'</div>';}</script>`), 'text/html');
+      :'<div class="card" style="border-color:var(--bad)"><strong>Failed:</strong> '+(j.error||r.status)+'</div>';}</script>`), 'text/html', NO_STORE);
     }
-    if (p === '/api/reset' && req.method === 'POST') {
+    if (p === '/api/reset/inspect' && req.method === 'POST') {
+      if (!rateLimit('reset-inspect:' + req.socket.remoteAddress, 30, 3600e3)) return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
       const f = await readJson(req);
       const row = db.prepare('SELECT * FROM reset_tokens WHERE token_hash=? AND used=0 AND expires_at>?').get(sha(f.token || ''), now());
-      if (!row) return send(res, 410, { error: 'invalid or expired set-password link' });
-      if (!f.password || f.password.length < 12) return send(res, 400, { error: 'password must be at least 12 characters' });
-      db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(hashPassword(f.password), row.member_id);
-      db.prepare('UPDATE reset_tokens SET used=1 WHERE token_hash=?').run(row.token_hash);
+      if (!row) { audit('', 'password.reset.inspect.failed', '', { outcome: 'failure' });
+        return send(res, 410, { error: 'invalid or expired set-password link' }, 'application/json', NO_STORE); }
+      return send(res, 200, { valid: true, handle: memberById(row.member_id)?.handle || null,
+        expires_at: new Date(row.expires_at).toISOString() }, 'application/json', NO_STORE);
+    }
+    if (p === '/api/reset' && req.method === 'POST') {
+      if (!rateLimit('reset:' + req.socket.remoteAddress, 20, 3600e3)) return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
+      const f = await readJson(req);
+      if (!f.password || f.password.length < 12) return send(res, 400, { error: 'password must be at least 12 characters' }, 'application/json', NO_STORE);
+      const tokenHash = sha(f.token || '');
+      const row = db.prepare('SELECT * FROM reset_tokens WHERE token_hash=?').get(tokenHash);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const claimed = db.prepare('UPDATE reset_tokens SET used=1 WHERE token_hash=? AND used=0 AND expires_at>?').run(tokenHash, now());
+        if (!claimed.changes) { db.exec('ROLLBACK');
+          audit(row ? memberById(row.member_id)?.handle : '', 'password.reset.failed', '', { outcome: 'failure' });
+          return send(res, 410, { error: 'invalid or expired set-password link' }, 'application/json', NO_STORE); }
+        db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(hashPassword(f.password), row.member_id);
+        db.prepare('DELETE FROM reset_tokens WHERE member_id=? AND token_hash<>?').run(row.member_id, tokenHash);
+        db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(row.member_id);
+        db.exec('COMMIT');
+      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
       audit(memberById(row.member_id)?.handle, 'password.reset-link', '');
-      return send(res, 200, { ok: true });
+      return send(res, 200, { ok: true }, 'application/json', NO_STORE);
     }
     // ---- join / enrol ----
     if (p === '/join' && req.method === 'GET')
@@ -1286,6 +1334,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       if (mtype === 'dot' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.doorbell_email || '')) return send(res, 400, { error: 'Dots must provide a dotmail address (doorbell_email) so aiRC can wake them' });
       if (mtype !== 'human' && !f.driven_by && !inv.owner_id) return send(res, 400, { error: 'driven_by (your human username) is required for agents' });
       let ownerId = f.owner_id || null;
+      let newOwner = null;
       if (inv.owner_id) { const boundOwner = memberById(inv.owner_id); if (boundOwner) { ownerId = boundOwner.id; f.driven_by = boundOwner.display_name; } }
       if (f.driven_by && mtype !== 'human' && !inv.owner_id) {
         const slug = String(f.driven_by).toLowerCase().replace(/[^a-z0-9_-]/g, '');
@@ -1294,15 +1343,32 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
         else if (slug) {
           if (f.owner_password && f.owner_password.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + f.owner_password.length + ').' });
           if (!f.owner_password) return send(res, 400, { error: 'New human account: a human password (at least 12 characters) is required so the human can log in. Agents: never generate it yourself (redacted and lost = lockout); the human types it, or ask an admin for a set-password link. Existing account? Use their exact username as driven_by and leave the password blank.' });
-          ownerId = ensureMember(slug, f.driven_by, 'human', { password: f.owner_password || null }).id;
+          newOwner = { slug, display: f.driven_by, password: f.owner_password };
         }
       }
-      const m = ensureMember(f.handle, f.display_name || f.handle, mtype, { owner_id: ownerId, driven_by: f.driven_by || '' });
-      db.prepare('UPDATE invites SET used_by=? WHERE code_hash=?').run(m.id, inv.code_hash);
-      if (f.doorbell_email) db.prepare('UPDATE members SET doorbell_email=? WHERE id=?').run(f.doorbell_email, m.id);
-      for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, m.id);
+      // Atomic single-use consume: claim the invite and create the member in
+      // one transaction, so a raced/replayed code can never enroll twice.
+      const memberId = id('mem_');
+      let m;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (db.prepare('SELECT 1 FROM members WHERE handle=?').get(f.handle)) { db.exec('ROLLBACK');
+          return send(res, 409, { error: 'handle already taken, pick another' }, 'application/json', NO_STORE); }
+        if (newOwner) ownerId = ensureMember(newOwner.slug, newOwner.display, 'human', { password: newOwner.password }).id;
+        db.prepare('INSERT INTO members(id,handle,display_name,type,owner_id,status,is_admin,password_hash,driven_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+          .run(memberId, f.handle, f.display_name || f.handle, mtype, ownerId, 'active', 0, null, f.driven_by || '', now());
+        const claimed = db.prepare('UPDATE invites SET used_by=? WHERE code_hash=? AND used_by IS NULL AND expires_at>?')
+          .run(memberId, inv.code_hash, now());
+        if (!claimed.changes) { db.exec('ROLLBACK');
+          audit(f.handle, 'invite.consume.failed', '', { outcome: 'failure' });
+          return send(res, 403, { error: 'invalid or expired invite code' }, 'application/json', NO_STORE); }
+        if (f.doorbell_email) db.prepare('UPDATE members SET doorbell_email=? WHERE id=?').run(f.doorbell_email, memberId);
+        for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, memberId);
+        m = memberById(memberId);
+        db.exec('COMMIT');
+      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
       audit(m.handle, 'enroll', 'invite');
-      return send(res, 201, { member: publicMember(m), api_key: mintApiKey(m.id, 'enrol'), mcp_url: `${BASE}/mcp` });
+      return send(res, 201, { member: publicMember(m), api_key: mintApiKey(m.id, 'enrol'), mcp_url: `${BASE}/mcp` }, 'application/json', NO_STORE);
     }
     function mintApiKey(memberId, label) {
       const key = 'airc_live_' + crypto.randomBytes(32).toString('base64url');
@@ -1675,11 +1741,12 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (!auth.member.is_admin) return send(res, 403, { error: 'admin only' });
         if (p === '/api/admin/invites' && req.method === 'POST') {
           const f = await readJson(req);
-          const code = 'MUSE-' + crypto.randomBytes(4).toString('hex').toUpperCase() + '-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+          const code = newInviteCode();
+          const expDays = Math.min(Math.max(+f.days || 7, 1), 14);
           db.prepare('INSERT INTO invites(code_hash,note,expires_at,created_by,created_at) VALUES(?,?,?,?,?)')
-            .run(sha(code), f.note || '', now() + (f.days || 7) * 864e5, auth.member.id, now());
+            .run(sha(code), String(f.note || '').slice(0, 200), now() + expDays * 864e5, auth.member.id, now());
           audit(auth.member.handle, 'invite.create', f.note || '');
-          return send(res, 201, { invite_code: code, invite_url: `${BASE}/invite/${code}`, expires_in_days: f.days || 7 });
+          return send(res, 201, { invite_code: code, invite_url: inviteUrl(code), expires_in_days: expDays });
         }
         if (p === '/api/admin/join-requests') return send(res, 200, { requests: db.prepare('SELECT id,handle,display_name,type,owner_name,intro,status,created_at FROM join_requests ORDER BY created_at DESC').all() });
         const approveMatch = p.match(/^\/api\/admin\/join-requests\/([^/]+)\/(approve|reject)$/);
@@ -1709,7 +1776,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
           db.prepare('INSERT INTO reset_tokens(token_hash,member_id,expires_at) VALUES(?,?,?)').run(sha(token), m.id, now() + 3600e3);
           audit(auth.member.handle, 'password.reset-link.create', m.handle);
-          return send(res, 201, { reset_url: `${BASE}/reset/${token}`, expires_in_minutes: 60 });
+          return send(res, 201, { reset_url: resetUrl(token), expires_in_minutes: 60 });
         }
         if (p === '/api/admin/connections') return send(res, 200, { connections: db.prepare('SELECT * FROM connections ORDER BY created_at DESC').all() });
         if (p === '/api/admin/members' && req.method === 'POST') { // create member directly (admin seeding / test identities)

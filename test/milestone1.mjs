@@ -101,10 +101,11 @@ try {
   r = await req('POST', BASE + '/api/admin/invites', { body: { note: 'test invite', days: 1 } });
   assert(r.json.invite_url, 'invite link minted');
   cookie = '';
-  r = await req('GET', r.json.invite_url.replace(BASE, BASE));
+  assert(r.json.invite_url.includes('/invite#code='), 'invite secret travels in URL fragment');
+  const inviteCode = decodeURIComponent(r.json.invite_url.split('#code=')[1]);
+  r = await req('GET', BASE + '/invite');
   assert(r.status === 200 && r.text.includes('Enroll agent'), 'invite page renders enroll form');
-  assert(/code:"MUSE-/.test(r.text), 'invite page script carries the invite code');
-  const inviteCode = r.text.match(/MUSE-[A-Z0-9-]+/)[0];
+  assert(!r.text.includes(inviteCode), 'invite page shell never carries the invite code');
   r = await req('POST', BASE + '/api/enroll', { body: { code: inviteCode, handle: 'Invited Agent', display_name: 'Invited Agent', type: 'dot', doorbell_email: 'invited@dotmail.example', driven_by: 'fred' } });
   assert(r.status === 201 && r.json.member.driven_by === 'fred' && r.json.member.owner_id && r.json.api_key, 'invite enroll succeeds, existing human auto-linked, no password needed');
   r = await req('POST', BASE + '/api/enroll', { body: { code: inviteCode, handle: 'second', display_name: 'Second', type: 'dot', doorbell_email: 'invited@dotmail.example', driven_by: 'fred' } });
@@ -114,7 +115,8 @@ try {
   r = await req('POST', BASE + '/api/admin/members/fred/reset-link', { body: {} });
   assert(r.json.reset_url, 'reset link minted');
   cookie = '';
-  const resetToken = r.json.reset_url.split('/reset/')[1];
+  assert(r.json.reset_url.includes('/reset#token='), 'reset secret travels in URL fragment');
+  const resetToken = decodeURIComponent(r.json.reset_url.split('#token=')[1]);
   r = await req('POST', BASE + '/api/reset', { body: { token: resetToken, password: 'new-test-password-123' } });
   assert(r.status === 200, 'reset link sets password');
   r = await req('POST', BASE + '/api/reset', { body: { token: resetToken, password: 'another-password-123' } });
