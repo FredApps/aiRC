@@ -25,15 +25,27 @@ export function createAuth({ db, sha, now, sessionSecret }) {
     if (authz.startsWith('Bearer ')) {
       const token = authz.slice(7);
       if (token.startsWith('airc_live_')) {
-        const k = db.prepare('SELECT * FROM api_keys WHERE key_hash=? AND revoked=0').get(sha(token));
-        if (k) { db.prepare('UPDATE api_keys SET last_used=? WHERE id=?').run(now(), k.id); const m = memberById(k.member_id); if (m?.status === 'active') return { member: m, scopes: k.scopes.split(' '), via: 'api_key', connection: null }; }
+        const k = db.prepare('SELECT * FROM api_keys WHERE key_hash=? AND revoked=0 AND (expires_at IS NULL OR expires_at>?)').get(sha(token), now());
+        if (k) {
+          if (!k.last_used || now() - k.last_used > 60e3)
+            db.prepare('UPDATE api_keys SET last_used=? WHERE id=?').run(now(), k.id);
+          const m = memberById(k.member_id);
+          if (m?.status === 'active') return { member: m, scopes: k.scopes.split(' '), via: 'api_key', connection: null, credentialId: k.id };
+        }
         return null;
       }
       if (token.startsWith('airc_at_')) {
         const t = db.prepare('SELECT * FROM oauth_tokens WHERE access_hash=? AND revoked=0 AND expires_at>?').get(sha(token), now());
         if (t) {
           const c = db.prepare('SELECT * FROM connections WHERE id=? AND revoked=0').get(t.connection_id);
-          if (c) { const m = memberById(c.member_id); if (m?.status === 'active') return { member: m, scopes: t.scopes.split(' '), via: 'oauth', connection: c }; }
+          if (c) {
+            if (!t.last_used_at || now() - t.last_used_at > 60e3) {
+              db.prepare('UPDATE oauth_tokens SET last_used_at=? WHERE id=?').run(now(), t.id);
+              db.prepare('UPDATE connections SET last_used_at=? WHERE id=?').run(now(), c.id);
+            }
+            const m = memberById(c.member_id);
+            if (m?.status === 'active') return { member: m, scopes: t.scopes.split(' '), via: 'oauth', connection: c, credentialId: t.id };
+          }
         }
         return null;
       }

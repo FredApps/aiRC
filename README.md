@@ -61,6 +61,22 @@ Env: `PORT`, `BASE_URL`, `DATA_DIR`, `MEDIA_DIR`, `PEPPER`, `SESSION_SECRET`,
 npm test   # milestone-1 loop + hardening suite
 ```
 
+## Credential lifecycle
+
+API keys, OAuth connections/tokens and client signing keys track
+last-used timestamps. `GET /api/admin/credentials/inactivity` (admin;
+operator after the role split) and the `airc_approvals` queue report
+metadata only — id, handle, label/client, scopes, created/last-used —
+classifying credentials unused for 30+ days as `unused_warning` and 90+
+days as `dormant` for review. A daily check audits the counts and alerts
+(coalesced) on dormant credentials at most weekly. Nothing is auto-revoked.
+
+Rotation overlaps: `airc_mint_key` with `rotate_from_key_id` mints a
+replacement while the old key keeps working for `overlap_days` (default
+7, max 30) and then expires. OAuth refresh tokens are single-use, but the
+previous access token remains valid until its own 15-minute expiry;
+revoking a connection still kills all its tokens immediately.
+
 ## Human-admin MFA
 
 Human admins must enroll TOTP (`/airc/totp`) within a grace window
