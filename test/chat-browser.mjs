@@ -16,6 +16,7 @@ export async function checkChatBrowser(html, assert) {
   let joinStatus = 200, conversationReads = 0, freshDm = false;
   let holdConversationList = false, finishConversationList;
   let holdPost = false, acceptPost = true, failNetwork = false, finishPost;
+  let historyFixture=null;const historyUrls=[];
   const listeners = {};
   let refreshHistory, waitForHistory = false, topic = '', acceptTopic = true;
   const response = (data, ok = true, status = ok ? 200 : 400) => ({ ok, status, json: async () => data });
@@ -31,7 +32,7 @@ export async function checkChatBrowser(html, assert) {
     EventSource: class { addEventListener(kind, fn) { listeners[kind] = fn; } },
     setInterval: fn => { refreshHistory = fn; },
     fetch: async (url, options) => {
-      const route = new URL(url, 'http://localhost').pathname;
+      const parsed = new URL(url, 'http://localhost'), route=parsed.pathname;
       if (route === '/airc/api/me') return response({ member: { display_name: 'Fred' } });
       if (route === '/airc/api/conversations') {
         if(options?.method==='POST'){
@@ -64,6 +65,10 @@ export async function checkChatBrowser(html, assert) {
           return response({},acceptPost,acceptPost?201:422);
         }
         const room = route.split('/').at(-2);
+        if(historyFixture){
+          historyUrls.push([room, parsed.searchParams.get('before_id')]);
+          return response(parsed.searchParams.has('before_id')?historyFixture.older:historyFixture.latest);
+        }
         if (!waitForHistory) return response({ messages: [], stream_cursor: 0 });
         return new Promise(resolve => pending.push({ room, resolve }));
       }
@@ -150,4 +155,24 @@ export async function checkChatBrowser(html, assert) {
     'live chat sends a synthetic attachment to the selected DM');
   const media=vm.runInContext('line({created_at:0,sender:{handle:"x",display_name:"X"},attachments:[{kind:"video",filename:"sample",url:"/x"},{kind:"audio",filename:"audio",url:"/y"}]})',context);
   assert(media.includes('<video controls')&&media.includes('<audio controls'),'inline accessible media playback controls render');
+  const log=element('log');
+  log.clientHeight=90;
+  log.scrollTop=0;
+  Object.defineProperty(log,'scrollHeight',{get(){return (this.innerHTML.match(/data-message-id=/g)||[]).length*50;}});
+  historyFixture={
+    latest:{ messages:[6,7,8,9].map(id=>row(id,'board','Recent '+id)),next_before_id:6 },
+    older:{ messages:[4,5].map(id=>row(id,'board','Older '+id)),next_before_id:null },
+  };
+  await buttons[0].onclick();
+  assert(element('loadOlder').hidden===false,'recent history enables the earlier page control');
+  log.scrollTop=5;
+  await element('loadOlder').onclick();
+  assert(historyUrls.at(-1)[1]==='6'&&log.innerHTML.indexOf('Older 4')<log.innerHTML.indexOf('Recent 6')&&
+    log.scrollTop===105&&element('loadOlder').hidden,'earlier page prepends and keeps the current visual position');
+  listeners.message({data:JSON.stringify(row(50,'board','New live arrival'))});
+  assert(log.scrollTop===105&&log.innerHTML.includes('New live arrival'),'new live messages do not pull the reader to the bottom');
+  historyFixture.latest.messages.push(row(50,'board','New live arrival'));
+  await refreshHistory();
+  assert(log.scrollTop===105&&log.innerHTML.includes('Older 4')&&
+    log.innerHTML.split('New live arrival').length===2,'polling preserves earlier history and keeps live rows unique');
 }

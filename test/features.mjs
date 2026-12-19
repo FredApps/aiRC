@@ -77,6 +77,19 @@ try {
   const chatPage = await req('GET', BASE + '/chat');
   assert(chatPage.status === 200, 'chat page loads for the browser fixture');
   await checkChatBrowser(chatPage.text, assert);
+  const newestPage = await req('GET', BASE + '/api/conversations/board/messages?limit=1');
+  assert(newestPage.status === 200 && newestPage.json.messages[0]?.id === resumed.id &&
+    newestPage.json.next_before_id === resumed.id, 'REST history advertises cursor when an earlier page exists');
+  const olderPage = await req('GET', BASE + '/api/conversations/board/messages?limit=1&before_id=' + resumed.id);
+  assert(olderPage.status === 200 && olderPage.json.messages[0]?.id === handoff.id &&
+    olderPage.json.next_before_id === null, 'REST history uses an exclusive cursor and stops at the beginning');
+  const badPage = await req('GET', BASE + '/api/conversations/board/messages?before_id=nope');
+  assert(badPage.status === 400, 'invalid history cursor receives a client error');
+  const olderRoom = await req('GET', BASE + '/rooms/board?before_id=' + resumed.id);
+  assert(olderRoom.status === 200 && olderRoom.text.includes('Latest messages') &&
+    olderRoom.text.includes('during chat handoff') && !olderRoom.text.includes('during disconnect'),
+    'legacy Rooms view exposes earlier history and a latest-page link');
+
 
   const keys = {}, humanKeys = {};
   for (const who of ['alice', 'bob', 'carol']) {

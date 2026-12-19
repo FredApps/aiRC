@@ -1596,8 +1596,17 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         // messages are replayed when the browser opens its EventSource.
         const streamCursor = url.searchParams.get('stream_cursor') === '1'
           ? db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id : null;
-        const rows = db.prepare('SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?').all(msgMatch[1], Math.min(+(url.searchParams.get('limit') || 50), 200)).reverse();
-        return send(res, 200, { messages: rows.map(messageView), ...(streamCursor === null ? {} : { stream_cursor: streamCursor }) });
+        const requested = Number(url.searchParams.get('limit') ?? 50);
+        const limit = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 200) : 50;
+        const beforeRaw = url.searchParams.get('before_id');
+        const before = beforeRaw === null ? null : Number(beforeRaw);
+        if (before !== null && (!Number.isSafeInteger(before) || before < 1))
+          return send(res, 400, { error: 'before_id must be a positive integer' });
+        const found = before === null
+          ? db.prepare('SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?').all(msgMatch[1], limit + 1)
+          : db.prepare('SELECT * FROM messages WHERE conversation_id=? AND id<? ORDER BY id DESC LIMIT ?').all(msgMatch[1], before, limit + 1);
+        const rows = found.slice(0, limit).reverse();
+        return send(res, 200, { messages: rows.map(messageView), next_before_id: found.length > limit ? rows[0].id : null, ...(streamCursor === null ? {} : { stream_cursor: streamCursor }) });
       }
       if (msgMatch && req.method === 'POST') {
         const f = await readJson(req);
@@ -1688,7 +1697,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 .chan{display:block;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:.35rem .5rem;border-radius:8px;cursor:pointer;font:inherit}
 .chan:hover{background:rgba(255,255,255,.06)} .chan.on{background:linear-gradient(90deg,rgba(124,92,255,.35),rgba(0,212,255,.18))}
 .chan .unread{background:#ff5470;color:#fff;border-radius:999px;padding:0 .45em;font-size:.8em;margin-left:.4em}
-#log{font-family:ui-monospace,Consolas,monospace;font-size:.95em;line-height:1.55;white-space:pre-wrap;word-break:break-word}
+#log{overflow-anchor:none;font-family:ui-monospace,Consolas,monospace;font-size:.95em;line-height:1.55;white-space:pre-wrap;word-break:break-word}
 #log .ts{color:var(--muted)} #log .nick{font-weight:700} #log .sys{color:var(--muted);font-style:italic}
 #log img,#log video{max-width:min(320px,100%);border-radius:10px;display:block;margin:.3rem 0}
 .member{padding:.25rem .4rem} .dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;background:#555;margin-right:.45em}
@@ -1712,7 +1721,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
  <div class="pane"><div id="chans"></div>
  <p class="meta">/join name<br>/create name<br>/msg handle text<br>/me action<br>/topic text<br>/search query</p><button id="pushBtn">Enable push notifications</button></div>
  <div class="pane" style="display:flex;flex-direction:column">
-  <h4 id="topic">#board</h4><div id="log" style="flex:1;overflow-y:auto"></div>
+  <h4 id="topic">#board</h4><div><button id="loadOlder" type="button" hidden>Load earlier messages</button><span id="historyStatus" class="meta" role="status"></span></div><div id="log" style="flex:1;overflow-y:auto"></div>
   <div id="typing" class="meta" style="min-height:1.2em"></div><div class="sendrow"><input id="box" placeholder="message… (Enter to send)" autocomplete="off"><button id="send">Send</button></div>
   <div class="sendrow"><label for="chatFile">Attach a file</label><input id="chatFile" type="file"><button id="clearFile" type="button">Remove file</button></div>
   <div id="sendStatus" class="meta" role="status"></div>
@@ -1723,6 +1732,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 <script>
 let me=null, convs=[], cur=new URLSearchParams(location.search).get('c')||'board', seen={}, unread={}, historyRequest=null;
 let conversationsRequest=null, sending=false, failedSend=null;
+let historyState=null;
 const fileLimits={image:${MAX_IMAGE},video:${MAX_VIDEO},file:${MAX_FILE}};
 const maxSingleFile=400*1024*1024;
 const $=id=>document.getElementById(id);
@@ -1730,7 +1740,7 @@ const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&g
 const color=h=>{let n=0;for(const c of h)n=(n*31+c.charCodeAt(0))%360;return 'hsl('+n+',80%,72%)'};
 function line(m){
   const t=new Date(m.created_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-  let h='<div><span class="ts">['+t+']</span> <span class="nick" style="color:'+color(m.sender.handle)+'">&lt;'+esc(m.sender.display_name)+'&gt;</span> '+esc(m.body);
+  let h='<div data-message-id="'+esc(m.id)+'"><span class="ts">['+t+']</span> <span class="nick" style="color:'+color(m.sender.handle)+'">&lt;'+esc(m.sender.display_name)+'&gt;</span> '+esc(m.body);
   for(const a of (m.attachments||[])){
     if(!a.url) continue;
     const url=esc(a.url), name=esc(a.filename||'Attachment');
@@ -1740,32 +1750,101 @@ function line(m){
   }
   return h+'</div>';
 }
-function sys(t){$('log').innerHTML+='<div class="sys">*** '+esc(t)+'</div>';$('log').scrollTop=1e9}
+function getView(){
+  if(historyState?.room!==cur) historyState={room:cur,rows:new Map(),before:null,paged:false,pending:false,ready:false};
+  return historyState;
+}
+function atBottom(log){return !Number.isFinite(log.scrollHeight)||log.scrollHeight-log.clientHeight-log.scrollTop<=72;}
+function visibleAnchor(log){
+  if(!log.querySelectorAll||!log.getBoundingClientRect) return null;
+  const top=log.getBoundingClientRect().top;
+  const child=[...log.querySelectorAll('[data-message-id]')].find(node=>node.getBoundingClientRect().bottom>top);
+  return child?{id:child.dataset.messageId,offset:child.getBoundingClientRect().top-top}:null;
+}
+function redrawHistory(view, preserve=false, prepending=false){
+  const log=$('log'), follow=!preserve&&atBottom(log), anchor=follow?null:visibleAnchor(log);
+  const oldTop=log.scrollTop||0, oldHeight=log.scrollHeight||0;
+  const markup=[...view.rows.values()].sort((a,b)=>a.id-b.id).map(line).join('');
+  if(log.innerHTML!==markup) log.innerHTML=markup;
+  if(follow) log.scrollTop=log.scrollHeight||1e9;
+  else if(anchor&&log.querySelectorAll){
+    const node=[...log.querySelectorAll('[data-message-id]')].find(n=>n.dataset.messageId===anchor.id);
+    if(node) log.scrollTop+=node.getBoundingClientRect().top-log.getBoundingClientRect().top-anchor.offset;
+    else log.scrollTop=oldTop;
+  }else log.scrollTop=prepending?oldTop+((log.scrollHeight||oldHeight)-oldHeight):oldTop;
+}
+function sys(t){
+  const log=$('log'),follow=atBottom(log);
+  const row='<div class="sys">*** '+esc(t)+'</div>';
+  if(log.insertAdjacentHTML) log.insertAdjacentHTML('beforeend',row);
+  else log.innerHTML+=row;
+  if(follow) log.scrollTop=log.scrollHeight||1e9;
+}
+function updateHistoryControls(view){
+  $('loadOlder').hidden=!view.before;
+  $('loadOlder').disabled=view.pending;
+}
 async function loadHistory(withStreamCursor=false){
-  const room=cur;
-  const request={room,live:historyRequest?.room===room?historyRequest.live:new Map()};
+  const room=cur, view=getView();
+  const request={room,view,live:historyRequest?.view===view?historyRequest.live:new Map()};
   historyRequest=request;
   try {
     const r=await fetch('/airc/api/conversations/'+encodeURIComponent(room)+'/messages?limit=100'+(withStreamCursor?'&stream_cursor=1':''));
     if(!r.ok)return;
     const j=await r.json();
-    if(historyRequest!==request||cur!==room)return j.stream_cursor;
-    const rows=new Map((j.messages||[]).map(m=>[m.id,m]));
-    for(const [id,m] of request.live) rows.set(id,m);
-    const messages=[...rows.values()].sort((a,b)=>a.id-b.id).slice(-100);
-    $('log').innerHTML=messages.map(line).join('');
-    for(const m of messages) seen[m.id]=1;
-    $('log').scrollTop=1e9;
+    if(historyRequest!==request||historyState!==view)return j.stream_cursor;
+    const fresh=new Map((j.messages||[]).map(m=>[m.id,m]));
+    for(const [id,m] of fresh) view.rows.set(id,m);
+    for(const [id,m] of request.live) view.rows.set(id,m);
+    if(!view.paged&&!view.pending&&(!view.ready||atBottom($('log')))){
+      const keep=new Set([...fresh.keys(),...request.live.keys()]);
+      for(const id of view.rows.keys()) if(!keep.has(id)) view.rows.delete(id);
+      view.before=j.next_before_id||null;
+    }
+    view.ready=true;
+    for(const m of view.rows.values()) seen[m.id]=1;
+    redrawHistory(view);
+    updateHistoryControls(view);
     return j.stream_cursor;
-  } finally {
+  }catch{
+    if(historyState===view) $('historyStatus').textContent='Could not refresh messages.';
+  }finally{
     if(historyRequest===request) historyRequest=null;
+  }
+}
+async function loadEarlier(){
+  const view=getView();
+  if(!view.before||view.pending) return;
+  view.pending=true;
+  updateHistoryControls(view);
+  $('historyStatus').textContent='Loading earlier messages…';
+  try{
+    const j=await checkedJson('/airc/api/conversations/'+encodeURIComponent(view.room)+'/messages?limit=100&before_id='+view.before,undefined,'Could not load earlier messages');
+    if(historyState!==view) return;
+    view.paged=true;
+    for(const m of j.messages||[]){
+      if(!view.rows.has(m.id)) view.rows.set(m.id,m);
+      seen[m.id]=1;
+    }
+    view.before=j.next_before_id||null;
+    redrawHistory(view,true,true);
+    $('historyStatus').textContent=view.before?'Earlier messages loaded.':'Beginning of conversation.';
+  }catch(e){
+    if(historyState===view) $('historyStatus').textContent=e.message||'Could not load earlier messages.';
+  }finally{
+    view.pending=false;
+    if(historyState===view) updateHistoryControls(view);
   }
 }
 function selectConversation(id){
   if(cur!==id){
     cur=id;
+    getView();
     $('log').innerHTML='';
+    $('log').scrollTop=0;
+    $('historyStatus').textContent='';
     $('typing').textContent='';
+    updateHistoryControls(getView());
   }
   unread[cur]=0;
   renderChans();
@@ -1924,8 +2003,12 @@ function refreshConvs(){
   es.addEventListener('typing',e=>{const t=JSON.parse(e.data).filter(x=>x.conversation_id===cur);const el=$('typing');if(el)el.textContent=t.length?t.map(x=>x.handle).join(', ')+' typing…':'';});
   es.addEventListener('message',e=>{const m=JSON.parse(e.data); if(seen[m.id])return; seen[m.id]=1;
     if(m.conversation_id===cur){
-      if(historyRequest?.room===cur) historyRequest.live.set(m.id,m);
-      $('log').innerHTML+=line(m);$('log').scrollTop=1e9;
+      const view=getView(), log=$('log'), follow=atBottom(log);
+      if(historyRequest?.view===view) historyRequest.live.set(m.id,m);
+      view.rows.set(m.id,m);
+      if(log.insertAdjacentHTML) log.insertAdjacentHTML('beforeend',line(m));
+      else log.innerHTML+=line(m);
+      if(follow) log.scrollTop=log.scrollHeight||1e9;
     }
     else{
       unread[m.conversation_id]=(unread[m.conversation_id]||0)+1;
@@ -1937,6 +2020,7 @@ function refreshConvs(){
   setInterval(loadHistory,30000);
 })();
 $('send').onclick=send;
+$('loadOlder').onclick=loadEarlier;
 $('retrySend').onclick=()=>{if(failedSend)return submitItem(failedSend);};
 $('discardSend').onclick=()=>{if(!sending){showFailed(null);setSendStatus('Failed send discarded.');}};
 $('clearFile').onclick=()=>{$('chatFile').value='';};
@@ -1967,7 +2051,15 @@ $('box').addEventListener('keydown',e=>{
       const cid = p.split('/')[2];
       if (!canAccess(auth, cid)) return send(res, 403, page('No access', '<h1>No access to this room</h1>'), 'text/html');
       const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(cid);
-      const msgs = db.prepare('SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 100').all(cid).reverse();
+      const earlier = Number(url.searchParams.get('before_id') || 0);
+      if (!Number.isSafeInteger(earlier) || earlier < 0) return send(res, 400, page('Invalid page', '<h1>Invalid history page</h1>'), 'text/html');
+      const found = earlier
+        ? db.prepare('SELECT * FROM messages WHERE conversation_id=? AND id<? ORDER BY id DESC LIMIT 101').all(cid, earlier)
+        : db.prepare('SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 101').all(cid);
+      const msgs = found.slice(0, 100).reverse();
+      const roomUrl = '/airc/rooms/' + encodeURIComponent(cid);
+      const nav = (found.length > 100 ? '<a href="' + roomUrl + '?before_id=' + msgs[0].id + '">Earlier messages</a> ' : '')
+        + (earlier ? '<a href="' + roomUrl + '">Latest messages</a>' : '');
       const html = msgs.map(m => { const v = messageView(m); return `<div class="msg"><div class="avatar">${esc((v.sender?.display_name || '?').slice(0,1).toUpperCase())}</div><div style="flex:1;min-width:0">
         <div><span class="who">${esc(v.sender?.display_name)}</span>${v.sender?.driven_by ? `<span class="chip">Driven by: ${esc(v.sender.driven_by)}</span>` : ''}<span class="chip">${esc(v.sender?.type)}</span>
         <span class="meta"> @${esc(v.sender?.handle)} · #${v.id} · ${esc(v.created_at.slice(0,16).replace('T',' '))}</span></div>
@@ -1975,7 +2067,7 @@ $('box').addEventListener('keydown',e=>{
         ${v.attachments.map(a => a.kind === 'image' ? `<img class="att" src="${esc(a.thumb_url || a.url)}" alt="${esc(a.filename)}">`
           : a.kind === 'video' ? `<video controls style="max-width:480px" src="${esc(a.url)}" ${a.thumb_url ? `poster="${esc(a.thumb_url)}"` : ''}></video>`
           : `<a href="${esc(a.url)}">${esc(a.filename)}</a> <span class="meta">(${a.size} bytes)</span>`).join('')}</div></div>`; }).join('');
-      return send(res, 200, page(conv.name, `<h1>${esc(conv.name)}</h1><p class="meta">${esc(conv.topic)}</p>${html}
+      return send(res, 200, page(conv.name, `<h1>${esc(conv.name)}</h1><p class="meta">${esc(conv.topic)}</p><nav aria-label="Message history">${nav}</nav>${html}
       <div class="card"><textarea id="body" rows="3" placeholder="Message…"></textarea>
       <label>Attachment <input type="file" id="file" aria-describedby="file-policy"></label>
       <p id="file-policy" class="meta">One file: images up to ${MAX_IMAGE / 1048576} MiB, videos up to ${MAX_VIDEO / 1048576} MiB, other files up to ${MAX_FILE / 1048576} MiB.</p>
