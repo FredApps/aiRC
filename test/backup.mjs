@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { decrypt, readKey } from '../scripts/backup-crypto.mjs';
 import { backupDatabase, runBackup, verifySnapshot } from '../scripts/backup-db.mjs';
 
 function fixture(t, separateMedia = false) {
@@ -28,7 +29,9 @@ function fixture(t, separateMedia = false) {
   db.prepare('INSERT INTO attachments VALUES(?,?,?)').run(original, thumb, 20);
   db.prepare('INSERT INTO channel_files VALUES(?,?)').run(shared, 12);
   db.close();
-  return { root, dataDir, mediaDir, envFile, dbFile, original, thumb, shared, backupRoot: path.join(root, 'backups') };
+  const keyFile = path.join(root, 'key');
+  fs.writeFileSync(keyFile, Buffer.alloc(32, 7));
+  return { keyFile, root, dataDir, mediaDir, envFile, dbFile, original, thumb, shared, backupRoot: path.join(root, 'backups') };
 }
 
 test('keeps the last verified local snapshot if database, media copy, or verification fails', t => {
@@ -49,15 +52,15 @@ test('keeps the last verified local snapshot if database, media copy, or verific
   fs.rmSync(f.thumb);
   assert.throws(() => runBackup(f));
   assert.deepEqual(visible(), expected);
-  assert.equal(verifySnapshot(first).mediaReferences, 3);
+  assert.equal(verifySnapshot(first, f.keyFile).mediaReferences, 3);
   assert.throws(() => backupDatabase(f.dbFile, path.join(first, 'airc.sqlite')), /already exists/);
-  assert.equal(verifySnapshot(first).mediaReferences, 3);
+  assert.equal(verifySnapshot(first, f.keyFile).mediaReferences, 3);
 });
 
 test('runtime env selects a separate media location; a local snapshot supports a full synthetic restore', t => {
   const f = fixture(t, true);
   const metadataRoot = path.join(f.root, 'off box');
-  const currentEnv = { ...process.env };
+  const currentEnv = { ...process.env, AIRC_BACKUP_KEY_FILE: f.keyFile };
   delete currentEnv.DATA_DIR;
   delete currentEnv.MEDIA_DIR;
   const proc = spawnSync(process.execPath, [
@@ -67,8 +70,15 @@ test('runtime env selects a separate media location; a local snapshot supports a
   assert.match(proc.stderr, /cannot restore attachments/);
   const snapshot = path.join(f.backupRoot, fs.readdirSync(f.backupRoot)[0]);
   const metadata = path.join(metadataRoot, fs.readdirSync(metadataRoot)[0]);
-  assert.equal(verifySnapshot(snapshot).mediaReferences, 3);
-  assert.deepEqual(fs.readdirSync(metadata).sort(), ['airc.sqlite', 'backup.json', 'env.backup']);
+  assert.equal(verifySnapshot(snapshot, f.keyFile).mediaReferences, 3);
+  assert.deepEqual(fs.readdirSync(metadata).sort(), ['airc.sqlite.enc', 'backup.json', 'env.backup.enc']);
+  const key = readKey(f.keyFile);
+  const sealed = fs.readFileSync(path.join(metadata, 'airc.sqlite.enc'));
+  assert.deepEqual(decrypt(sealed, key), fs.readFileSync(path.join(snapshot, 'airc.sqlite')));
+  assert.deepEqual(decrypt(fs.readFileSync(path.join(metadata, 'env.backup.enc')), key), fs.readFileSync(f.envFile));
+  assert.throws(() => decrypt(sealed, Buffer.alloc(32)));
+  sealed[36] ^= 1;
+  assert.throws(() => decrypt(sealed, key));
   assert.throws(() => verifySnapshot(metadata), /does not contain a complete/);
   fs.rmSync(f.mediaDir, { recursive: true });
   fs.rmSync(f.dbFile);
@@ -88,8 +98,8 @@ test('new same-day snapshots are distinct and do not overwrite an earlier one', 
   const a = runBackup(f).snapshot;
   const b = runBackup(f).snapshot;
   assert.notEqual(a, b);
-  assert.equal(verifySnapshot(a).mediaReferences, 3);
-  assert.equal(verifySnapshot(b).mediaReferences, 3);
+  assert.equal(verifySnapshot(a, f.keyFile).mediaReferences, 3);
+  assert.equal(verifySnapshot(b, f.keyFile).mediaReferences, 3);
 });
 
 test('Windows wrapper backs up configured media using the installed working directory', { skip: process.platform !== 'win32' }, t => {
@@ -97,6 +107,8 @@ test('Windows wrapper backs up configured media using the installed working dire
   const installRoot = path.join(f.root, 'installed instance');
   const current = path.join(installRoot, 'current');
   fs.mkdirSync(current, { recursive: true });
+  fs.mkdirSync(path.join(installRoot, 'backup-keys'));
+  fs.copyFileSync(f.keyFile, path.join(installRoot, 'backup-keys', 'backup.key'));
   const relData = path.relative(current, f.dataDir);
   const relMedia = path.relative(current, f.mediaDir);
   const env = { ...process.env };
@@ -114,5 +126,5 @@ test('Windows wrapper backs up configured media using the installed working dire
   }
   const snapshot = path.join(f.backupRoot, fs.readdirSync(f.backupRoot)[0]);
   fs.rmSync(f.mediaDir, { recursive: true });
-  assert.equal(verifySnapshot(snapshot).mediaReferences, 3);
+  assert.equal(verifySnapshot(snapshot, f.keyFile).mediaReferences, 3);
 });
