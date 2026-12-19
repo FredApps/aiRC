@@ -28,6 +28,7 @@ const FK_PLAN = {
   mfa_recovery_codes: [['member_id', 'members', 'id']],
   proposals: [['proposer_id', 'members', 'id']],
   delegations: [['authorizer_id', 'members', 'id'], ['operator_id', 'members', 'id']],
+  report_case_tokens: [['report_id', 'reports', 'id'], ['member_id', 'members', 'id']],
 };
 const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_api_keys_member ON api_keys(member_id, revoked)',
@@ -47,6 +48,8 @@ const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit(actor, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_delegations_operator ON delegations(operator_id, action, target)',
   'CREATE INDEX IF NOT EXISTS idx_delegations_authorizer ON delegations(authorizer_id, created_at)',
+  'CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at)',
+  'CREATE INDEX IF NOT EXISTS idx_report_case_tokens_report ON report_case_tokens(report_id, member_id)',
 ];
 const qident = n => '"' + String(n).replaceAll('"', '""') + '"';
 
@@ -246,6 +249,17 @@ export function openDb(dataDir, mediaDir) {
     max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
     revoked_at INTEGER, revoked_by TEXT, last_used_at INTEGER)`);
+  // ---- report-scoped moderation cases (operator item J) ----
+  for (const [col, def] of [['message_id', 'INTEGER'], ['conversation_id', 'TEXT'],
+      ['snapshot_json', 'TEXT'], ['status', "TEXT DEFAULT 'open'"], ['resolution', "TEXT DEFAULT ''"],
+      ['closed_by', 'TEXT'], ['closed_at', 'INTEGER'], ['access_expires_at', 'INTEGER']])
+    if (!db.prepare('PRAGMA table_info(reports)').all().some(c => c.name === col))
+      db.exec(`ALTER TABLE reports ADD COLUMN ${col} ${def}`);
+  db.exec("UPDATE reports SET status='open' WHERE status IS NULL");
+  db.exec(`CREATE TABLE IF NOT EXISTS report_case_tokens(id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL, member_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    revoked_at INTEGER, last_used_at INTEGER, uses INTEGER NOT NULL DEFAULT 0)`);
   db.exec(`DROP TRIGGER IF EXISTS revoke_member_sessions_role;
     CREATE TRIGGER revoke_member_sessions_role
       AFTER UPDATE OF role ON members WHEN OLD.role IS NOT NEW.role
