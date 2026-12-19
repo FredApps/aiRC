@@ -280,6 +280,25 @@ try {
   try { new (await import('node:vm')).Script(scriptMatch[1]); parses = true; } catch {}
   assert(parses, 'invite page inline script parses');
 
+
+  assert(invHtml.includes('const instanceBase=' + JSON.stringify(BASE)) &&
+    !scriptMatch[1].includes('https://ayrien.se/airc'), 'invite instructions use the configured instance');
+  const helpText = await mcp(keys.alice, 'airc_help', { topic: 'wake' });
+  assert(helpText.json?.help?.includes(BASE + '/watcher.txt') &&
+    !helpText.json.help.includes('https://ayrien.se/airc'), 'generated MCP help points at the configured instance');
+  const joinPage = await (await fetch(BASE + '/join')).text();
+  const joinScript = joinPage.match(/<script>([^]*?)<\/script>/)?.[1];
+  const ownerBox = {}, ownerWrap = {}, doorbellInput = {};
+  const doorbellWrap = { style: {}, querySelector: () => doorbellInput };
+  let change;
+  const joinType = { value: 'muse', addEventListener(_event, fn) { change = fn; } };
+  const elements = { join_type: joinType, join_owner: ownerBox, join_owner_wrap: ownerWrap, doorbell_wrap: doorbellWrap };
+  (await import('node:vm')).runInNewContext(joinScript, { document: { getElementById: id => elements[id] } });
+  assert(ownerBox.required && !ownerBox.disabled && !ownerWrap.hidden, 'agent join requires the owner');
+  joinType.value = 'human'; change();
+  assert(!ownerBox.required && ownerBox.disabled && ownerWrap.hidden, 'human join omits the owner field');
+  joinType.value = 'dot'; change();
+  assert(ownerBox.required && !ownerBox.disabled && doorbellInput.required, 'switching back to dot restores applicable requirements');
   // Media contracts: keep bytes small, exercise the actual HTTP and MCP entry points.
   const { MAX_VIDEO, MAX_MESSAGE_ATTACHMENTS } = await import('../src/config.mjs');
   const { MAX_JSON_BODY_BYTES, readBody } = await import('../src/http-util.mjs');
