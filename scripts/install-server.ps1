@@ -1,25 +1,28 @@
-# aiRC installer for AnayPC. Idempotent: safe to re-run for deploys.
+# aiRC installer for Windows/IIS. Stages source, verifies readiness, and restores a previous release on failure.
 # Copies source to C:\ProgramData\aiRC\current, generates secrets on first run,
 # registers the aiRC scheduled task, adds IIS rewrite rules (web.config backed up).
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'install-support.ps1')
 $Source = Split-Path $PSScriptRoot -Parent
 $Root = 'C:\ProgramData\aiRC'
 $Current = Join-Path $Root 'current'
 $Data = Join-Path $Root 'data'
 $Logs = Join-Path $Root 'logs'
 $Media = if (Test-Path 'W:\') { 'W:\aiRC\media' } else { Join-Path $Root 'media' }
-foreach ($d in @($Root, $Current, $Data, $Logs, $Media, (Join-Path $Root 'releases'))) {
+foreach ($d in @($Root, $Data, $Logs, $Media, (Join-Path $Root 'releases'))) {
   New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $release = Join-Path $Root "releases\$stamp"
 New-Item -ItemType Directory -Force -Path $release | Out-Null
 foreach ($item in @('package.json', 'README.md', 'src', 'test', 'scripts', 'public')) {
   Copy-Item -LiteralPath (Join-Path $Source $item) -Destination $release -Recurse -Force
 }
-# flip current (keep it simple: mirror release into current)
-robocopy $release $Current /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
+# Stage and verify the complete copy outside the active path and on the same volume.
+$stage = Join-Path $Root "staging-$stamp"
+$prior = Join-Path $Root "previous-$stamp"
+robocopy $release $stage /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "source staging failed: $LASTEXITCODE" }
 
 function New-Secret([int]$bytes = 32) {
   $b = New-Object byte[] $bytes
@@ -52,24 +55,27 @@ Change it after first login (admin UI / ask Onee-san), then delete this file.
   Write-Host 'Generated secrets + initial-admin.txt'
 }
 $startCmd = Join-Path $Root 'start.cmd'
+$nextStart = Join-Path $stage 'start.cmd.next'
+$priorStart = Join-Path $Root "start-$stamp.bak"
 @"
 @echo off
 set PATH=C:\Program Files\nodejs;C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Links;%PATH%
-cd /d $Current
-:loop
-node --env-file=$envFile src\server.mjs >> $Logs\airc.log 2>&1
-timeout /t 5 /nobreak >nul
-goto loop
-"@ | Set-Content -LiteralPath $startCmd -Encoding ascii
+cd /d "$Current"
+set "AIRC_LOG_FILE=$Logs\airc.log"
+node --env-file="$envFile" scripts\run-service.mjs
+exit /b %errorlevel%
+"@ | Set-Content -LiteralPath $nextStart -Encoding ascii
 
 $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $startCmd" -WorkingDirectory $Current
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Hours 0)
-Register-ScheduledTask -TaskName 'aiRC' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Write-Host 'Scheduled task aiRC registered'
+# Build but do not publish new IIS rules before the staged upgrade.
+$oldTask = Get-ScheduledTask -TaskName 'aiRC' -ErrorAction SilentlyContinue
+$oldTaskXml = if ($oldTask) { Export-ScheduledTask -TaskName 'aiRC' }
+$wasRunning = $null -ne $oldTask -and $oldTask.State -eq 'Running'
+if (Test-Path -LiteralPath $startCmd) { Copy-Item -LiteralPath $startCmd -Destination $priorStart }
 
-# IIS rewrite rules (idempotent, backup first)
 $webConfig = 'C:\inetpub\wwwroot\web.config'
 [xml]$xml = Get-Content -LiteralPath $webConfig -Raw
 $rules = $xml.configuration.'system.webServer'.rewrite.rules
@@ -90,28 +96,74 @@ foreach ($r in $toAdd) {
   $rules.InsertAfter($rule, $rules.rule[0]) | Out-Null
   $added = $true; Write-Host "IIS rule added: $($r.name)"
 }
-if ($added) {
-  Copy-Item -LiteralPath $webConfig -Destination "$webConfig.bak-airc-$stamp" -Force
-  $xml.Save($webConfig)
-  Write-Host "web.config updated (backup: $webConfig.bak-airc-$stamp)"
-} else { Write-Host 'IIS rules already present' }
+$iisBackup = "$webConfig.bak-airc-$stamp"
+if ($added) { Copy-Item -LiteralPath $webConfig -Destination $iisBackup }
+$deployment = @{ oldMoved = $false; newMoved = $false; launchChanged = $false; taskChanged = $false; iisChanged = $false }
 
-Stop-ScheduledTask -TaskName 'aiRC' -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
-# the start.cmd loop's node child can survive a task stop; kill whoever holds 3096
-Get-NetTCPConnection -LocalPort 3096 -State Listen -ErrorAction SilentlyContinue |
-  ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Seconds 2
-Start-ScheduledTask -TaskName 'aiRC'
-$ok = $false
-foreach ($i in 1..30) {
-  Start-Sleep -Seconds 1
-  try { $h = Invoke-RestMethod 'http://127.0.0.1:3096/airc/health' -TimeoutSec 3; if ($h.ok) { $ok = $true; break } } catch {}
+Invoke-AircDeployment -Apply {
+  if ($wasRunning) { Stop-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop }
+  # Never force-stop a listener. An older aiRC child that does not exit is
+  # treated the same as a port conflict and must be resolved by the operator.
+  Assert-AircPortIsFree -Port 3096
+  if (Test-Path -LiteralPath $Current) {
+    Move-Item -LiteralPath $Current -Destination $prior -ErrorAction Stop
+    $deployment.oldMoved = $true
+  }
+  Move-Item -LiteralPath $stage -Destination $Current -ErrorAction Stop
+  $deployment.newMoved = $true
+  $deployment.launchChanged = $true
+  Copy-Item -LiteralPath (Join-Path $Current 'start.cmd.next') -Destination $startCmd -Force
+  Remove-Item -LiteralPath (Join-Path $Current 'start.cmd.next') -Force
+  $deployment.taskChanged = $true
+  Register-ScheduledTask -TaskName 'aiRC' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Start-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop
+  if ($added) {
+    $deployment.iisChanged = $true
+    $xml.Save($webConfig)
+  }
+} -Verify {
+  $localOk = $false
+  foreach ($i in 1..30) {
+    if (Test-AircHealth 'http://127.0.0.1:3096/airc/health') { $localOk = $true; break }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $localOk) { throw 'aiRC local health check failed' }
+  $publicOk = $false
+  foreach ($i in 1..5) {
+    if (Test-AircHealth 'https://ayrien.se/airc/health' -TimeoutSec 8) { $publicOk = $true; break }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $publicOk) { throw 'aiRC is responding locally but the public IIS route failed readiness' }
+} -Rollback {
+  $errors = New-Object 'System.Collections.Generic.List[string]'
+  if ($deployment.taskChanged) {
+    try { Stop-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop } catch { $errors.Add($_.Exception.Message) }
+  }
+  if ($deployment.iisChanged) {
+    try { Copy-Item -LiteralPath $iisBackup -Destination $webConfig -Force } catch { $errors.Add($_.Exception.Message) }
+  }
+  try {
+    if ($deployment.newMoved) { Move-Item -LiteralPath $Current -Destination "$stage.failed" -ErrorAction Stop }
+    if ($deployment.oldMoved) { Move-Item -LiteralPath $prior -Destination $Current -ErrorAction Stop }
+    if ($deployment.launchChanged) {
+      if (Test-Path -LiteralPath $priorStart) { Copy-Item -LiteralPath $priorStart -Destination $startCmd -Force }
+      elseif (Test-Path -LiteralPath $startCmd) { Remove-Item -LiteralPath $startCmd -Force }
+    }
+  } catch { $errors.Add($_.Exception.Message) }
+  try {
+    if ($deployment.taskChanged) {
+      if ($oldTaskXml) { Register-ScheduledTask -TaskName 'aiRC' -Xml $oldTaskXml -Force | Out-Null }
+      elseif (Get-ScheduledTask -TaskName 'aiRC' -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName 'aiRC' -Confirm:$false }
+    }
+    if ($wasRunning -and -not $errors.Count) { Start-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop }
+  } catch { $errors.Add($_.Exception.Message) }
+  if ($errors.Count) { throw ($errors -join '; ') }
 }
-if (-not $ok) { throw 'aiRC health check failed on localhost:3096' }
-Write-Host 'Local health: OK'
+# Prune only artifacts named and owned by this installer, after both probes
+# passed. Keep the active directory and latest rollback copies untouched.
 try {
-  $pub = & curl.exe -sS --max-time 15 'https://ayrien.se/airc/health'
-  Write-Host "Public health: $pub"
-} catch { Write-Host "Public health check failed: $($_.Exception.Message)" }
-Write-Host 'aiRC installed.'
+  Remove-OldAircArtifacts -Root $Root -Pattern '^previous-\d{8}-\d{6}-[0-9a-f]{8}$' -Keep 2 -Directories
+  Remove-OldAircArtifacts -Root $Root -Pattern '^start-\d{8}-\d{6}-[0-9a-f]{8}\.bak$' -Keep 2
+  Remove-OldAircArtifacts -Root (Join-Path $Root 'releases') -Pattern '^\d{8}-\d{6}(-[0-9a-f]{8})?$' -Keep 5 -Directories
+} catch { Write-Warning "aiRC is healthy, but old installer artifacts could not be pruned: $($_.Exception.Message)" }
+Write-Host 'aiRC installed; local and public health: OK'
