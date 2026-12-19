@@ -22,6 +22,19 @@ function Assert-AircPortIsFree {
   throw "Port $Port remains occupied (process IDs: $owners). No process was terminated."
 }
 
+function Stop-AircOwnedListener {
+  # Stop only a listener provably ours: node running aiRC server with our env file.
+  # Unrelated listeners are left alone; Assert-AircPortIsFree then refuses.
+  param([int] $Port, [string] $EnvFile)
+  $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object LocalPort -eq $Port)
+  foreach ($pid_ in @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)) {
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$pid_" -ErrorAction SilentlyContinue
+    if ($proc -and $proc.Name -eq 'node.exe' -and $proc.CommandLine -like "*--env-file=$EnvFile*" -and $proc.CommandLine -like '*src\server.mjs*') {
+      Stop-Process -Id $pid_ -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function Invoke-AircDeployment {
   param([scriptblock] $Apply, [scriptblock] $Verify, [scriptblock] $Rollback)
   try {

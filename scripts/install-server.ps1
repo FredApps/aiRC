@@ -101,9 +101,10 @@ if ($added) { Copy-Item -LiteralPath $webConfig -Destination $iisBackup }
 $deployment = @{ oldMoved = $false; newMoved = $false; launchChanged = $false; taskChanged = $false; iisChanged = $false }
 
 Invoke-AircDeployment -Apply {
-  if ($wasRunning) { Stop-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop }
-  # Never force-stop a listener. An older aiRC child that does not exit is
-  # treated the same as a port conflict and must be resolved by the operator.
+  if ($oldTask) { Stop-ScheduledTask -TaskName 'aiRC' -ErrorAction SilentlyContinue }
+  # Stop only our own orphaned node child (env-file + server.mjs match);
+  # unrelated listeners survive and Assert then refuses the upgrade.
+  Stop-AircOwnedListener -Port 3096 -EnvFile $envFile
   Assert-AircPortIsFree -Port 3096
   if (Test-Path -LiteralPath $Current) {
     Move-Item -LiteralPath $Current -Destination $prior -ErrorAction Stop
@@ -155,7 +156,7 @@ Invoke-AircDeployment -Apply {
       if ($oldTaskXml) { Register-ScheduledTask -TaskName 'aiRC' -Xml $oldTaskXml -Force | Out-Null }
       elseif (Get-ScheduledTask -TaskName 'aiRC' -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName 'aiRC' -Confirm:$false }
     }
-    if ($wasRunning -and -not $errors.Count) { Start-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop }
+    if ($oldTask -and -not $errors.Count) { Start-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop }
   } catch { $errors.Add($_.Exception.Message) }
   if ($errors.Count) { throw ($errors -join '; ') }
 }
