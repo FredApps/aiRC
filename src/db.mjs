@@ -38,6 +38,9 @@ const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_friendships_to ON friendships(to_owner, status)',
   'CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled(sent, send_at)',
   'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit(created_at, action)',
+  'CREATE INDEX IF NOT EXISTS idx_audit_request ON audit(request_id)',
+  'CREATE INDEX IF NOT EXISTS idx_audit_category ON audit(category, created_at)',
+  'CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit(actor, created_at)',
 ];
 const qident = n => '"' + String(n).replaceAll('"', '""') + '"';
 
@@ -191,6 +194,9 @@ export function openDb(dataDir, mediaDir) {
       WHEN OLD.password_hash IS NOT NEW.password_hash OR OLD.totp_secret IS NOT NEW.totp_secret
         OR OLD.status IS NOT NEW.status OR OLD.is_admin IS NOT NEW.is_admin
       BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
+  for (const col of ['request_id', 'category', 'outcome', 'target', 'metadata'])
+    if (!db.prepare('PRAGMA table_info(audit)').all().some(c => c.name === col))
+      db.exec(`ALTER TABLE audit ADD COLUMN ${col} TEXT`);
   migrateIntegrity(db);
   return db;
 }
