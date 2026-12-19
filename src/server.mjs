@@ -16,6 +16,7 @@ import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
 import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
+import { purgeExpiredMessages } from './retention.mjs';
 import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
@@ -96,16 +97,7 @@ setInterval(async () => {
         !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(sch.conversation_id, m.id)) continue;
       await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null }, sch.conversation_id, { body: sch.body, client_msg_id: 'sched_' + sch.id }).catch(() => {});
     }
-    for (const c of db.prepare('SELECT * FROM conversations WHERE retention_days>0').all()) {
-      const old = db.prepare('SELECT id FROM messages WHERE conversation_id=? AND created_at<? AND deleted=0').all(c.id, now() - c.retention_days * 864e5);
-      for (const m of old) {
-        for (const a of db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id)) {
-          for (const f of [a.storage_path, a.thumb_path]) if (f) try { fs.rmSync(f, { force: true }); } catch {}
-        }
-        db.prepare('DELETE FROM attachments WHERE message_id=?').run(m.id);
-      }
-      db.prepare('UPDATE messages SET deleted=1, body=? WHERE conversation_id=? AND created_at<? AND deleted=0').run('', c.id, now() - c.retention_days * 864e5);
-    }
+    purgeExpiredMessages(db, now());
   } catch {}
 }, 30000).unref?.();
 
