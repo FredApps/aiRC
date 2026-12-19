@@ -15,7 +15,7 @@ const under = (parent, candidate) => {
   return !relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep));
 };
 const requireDirectory = value => {
-  const real = fs.realpathSync(value);
+  const real = fs.realpathSync.native(value);
   if (!fs.statSync(real).isDirectory()) throw new Error('expected a backup or media directory');
   return real;
 };
@@ -53,7 +53,7 @@ export function verifySnapshot(root) {
     if (!relative) throw new Error('media reference lies outside the configured media directory');
     const mirrored = path.resolve(copiedMedia, relative);
     if (!under(copiedMedia, mirrored)) throw new Error('media reference lies outside the backup media directory');
-    const actual = fs.realpathSync(mirrored);
+    const actual = fs.realpathSync.native(mirrored);
     const info = fs.statSync(actual);
     if (!under(copiedMedia, actual) || !info.isFile() || (size != null && info.size !== size))
       throw new Error('backup media reference is missing or incomplete');
@@ -124,7 +124,7 @@ export function runBackup({ dataDir, mediaDir, envFile, backupRoot, metadataRoot
       const origin = source && path.resolve(manifest.runtimeDir, source);
       if (!origin) throw new Error('media reference is missing');
       if (under(media, origin)) return;
-      const physical = fs.realpathSync(origin);
+      const physical = fs.realpathSync.native(origin);
       if (!under(mediaPhysical, physical)) throw new Error('source media reference is outside the configured media directory');
       aliases[source] = path.relative(mediaPhysical, physical);
     });

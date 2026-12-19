@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -104,9 +103,6 @@ test('Windows wrapper backs up configured media using the installed working dire
   delete env.DATA_DIR;
   delete env.MEDIA_DIR;
   fs.writeFileSync(path.join(installRoot, '.env'), 'DATA_DIR="' + relData + '"\nMEDIA_DIR="' + relMedia + '"\n');
-  const pathProbe = path.join(f.root, 'paths-probe.mjs');
-  fs.writeFileSync(pathProbe, `import fs from 'node:fs';\nconst real=fs.realpathSync;\nfs.realpathSync=(target,...opts)=>{ const result=real.call(fs,target,...opts); if(String(target).includes('airc-backup-test-')) console.error('fixture realpath', target, '=>',result); return result; };\n`);
-  env.NODE_OPTIONS = '--import=' + pathToFileURL(pathProbe).href;
   const proc = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', path.resolve('scripts/backup.ps1'),
     '-InstallRoot', installRoot, '-BackupRoot', f.backupRoot, '-NoOffBox'], { encoding: 'utf8', env });
   if (proc.status !== 0) {
