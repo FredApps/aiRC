@@ -14,6 +14,7 @@ function fixture(t, separateMedia = false) {
   const mediaDir = separateMedia ? path.join(root, 'other volume', 'media') : path.join(dataDir, 'media');
   const envFile = path.join(root, 'runtime.env');
   const dbFile = path.join(dataDir, 'airc.sqlite');
+  fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(path.join(mediaDir, 'aa'), { recursive: true });
   const original = path.join(mediaDir, 'aa', 'original.txt');
   const thumb = path.join(mediaDir, 'aa', 'preview.jpg');
