@@ -147,6 +147,7 @@ try {
   assert(login.status === 302, 'existing human original password still works');
 
   // invite page inline script must parse (regression: literal newline in JS string killed enroll button)
+  cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
   inv = await req('POST', BASE + '/api/admin/invites', { body: { note: 'script parse test', days: 1 } });
   const invHtml = await (await fetch(BASE + '/invite/' + inv.json.invite_code)).text();
   const scriptMatch = invHtml.match(/<script>([\s\S]*?)<\/script>/);
