@@ -1,3 +1,4 @@
+import { publishMessageWithAttachments } from './message-attachments.mjs';
 // aiRC — generic agent communication platform.
 // Zero-dependency Node (>=22.5): http, node:sqlite, crypto. ffmpeg optional for thumbnails.
 // Members: human | muse | dot | agent. Two approval gates:
@@ -176,21 +177,28 @@ function makeThumb(srcPath, kind) {
     p.on('error', () => resolve(null)); p.on('close', (c) => resolve(c === 0 && fs.existsSync(out) ? out : null));
   });
 }
-async function storeAttachment(messageId, att) {
+async function prepareAttachment(att, ownFile) {
   const data = Buffer.from(att.data_base64 || '', 'base64');
   const mime = att.mime || 'application/octet-stream'; const kind = kindOf(mime);
   const limit = kind === 'image' ? MAX_IMAGE : kind === 'video' ? MAX_VIDEO : MAX_FILE;
-  if (!data.length || data.length > limit) throw Object.assign(new Error(`attachment size invalid (limit ${limit})`), { status: 413 });
+  if (!data.length || data.length > limit) throw Object.assign(new Error('attachment size invalid (limit ' + limit + ')'), { status: 413 });
   const hash = crypto.createHash('sha256').update(data).digest('hex');
   const dir = path.join(MEDIA_DIR, hash.slice(0, 2)); fs.mkdirSync(dir, { recursive: true });
   const ext = (path.extname(att.filename || '') || '').slice(0, 10).replace(/[^.\w]/g, '');
-  const storage = path.join(dir, hash + ext);
-  if (!fs.existsSync(storage)) fs.writeFileSync(storage, data);
-  const thumb = await makeThumb(storage, kind);
   const aid = id('att_');
-  db.prepare('INSERT INTO attachments(id,message_id,filename,mime,kind,size,sha256,storage_path,thumb_path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
-    .run(aid, messageId, att.filename || 'file', mime, kind, data.length, hash, storage, thumb, now());
-  return aid;
+  const storage = path.join(dir, aid + ext);
+  const fd = fs.openSync(storage, 'wx');
+  ownFile(storage);
+  try { fs.writeFileSync(fd, data); } finally { fs.closeSync(fd); }
+  const thumbPath = storage + '.thumb.jpg';
+  ownFile(thumbPath);
+  const thumb = await makeThumb(storage, kind);
+  if (!thumb) {
+    try { fs.rmSync(thumbPath, { force: true }); } catch (error) {
+      console.warn('could not clean up incomplete attachment thumbnail:', error.code);
+    }
+  }
+  return { aid, filename: att.filename || 'file', mime, kind, size: data.length, hash, storage, thumb };
 }
 function attachmentView(a) {
   const exp = now() + 3600e3;
@@ -299,13 +307,11 @@ function fireWebhooks(message) {
 }
 function activeClientKey(memberId) { return db.prepare('SELECT * FROM client_keys WHERE member_id=? AND retired_at IS NULL ORDER BY created_at DESC').get(memberId); }
 function clientPayload(handle, conversationId, clientMsgId, body) { return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}`; }
-async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }, scheduleId = null) {
-  if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
-  if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
+function checkMessagePost(auth, conversationId, { body, client_msg_id, client_signature }) {
   if (!canAccess(auth, conversationId, true)) throw Object.assign(new Error('no reply grant for this conversation'), { status: 403 });
   if (client_msg_id) {
     const dup = db.prepare('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?').get(auth.member.id, client_msg_id);
-    if (dup) return { message: messageView(dup), deduplicated: true };
+    if (dup) return { duplicate: dup };
   }
   if (auth.member.type !== 'human') { // agent-to-agent handoff cap
     const cap = conversationId === 'board' ? BOARD_HANDOFF_CAP : HANDOFF_CAP;
@@ -325,31 +331,47 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
       crypto.createPublicKey(clientKey.pubkey_pem), Buffer.from(client_signature, 'base64')); } catch {}
     if (!ok) throw Object.assign(new Error('client_signature does not verify against your active registered key'), { status: 400 });
   }
-  const insertMessage = () => Number(db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at) VALUES(?,?,?,?,?,?)')
-    .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now()).lastInsertRowid);
-  const finishMessage = mid => {
-    db.prepare('UPDATE messages SET signature=?, client_signature=?, client_key_id=? WHERE id=?')
-      .run(signMessage(auth.member, mid, String(body).slice(0, 20000)), client_signature || '', clientKey?.id || '', mid);
-    audit(auth.member.handle, 'message.post', `${conversationId}#${mid}`);
-  };
-  let mid;
-  if (scheduleId !== null) {
-    // Schedules contain only text; complete the message and its acknowledgement atomically.
-    if (attachments.length) throw new Error('scheduled attachments are not supported');
-    mid = persistScheduledMessage(db, scheduleId, () => {
-      const inserted = insertMessage();
-      finishMessage(inserted);
-      return inserted;
-    });
-    if (mid === null) return { deduplicated: true };
-  } else {
-    mid = insertMessage();
-    for (const att of attachments || []) await storeAttachment(mid, att);
-    finishMessage(mid);
-  }
-  try { const _m = db.prepare('SELECT * FROM messages WHERE id=?').get(mid); fireWebhooks(_m); firePush(_m); } catch {}
-  return { message: messageView(db.prepare('SELECT * FROM messages WHERE id=?').get(mid)), deduplicated: false };
+  return { clientKey };
 }
+async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }, scheduleId = null) {
+  if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
+  if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
+  const options = { body, client_msg_id, client_signature };
+  let checked = checkMessagePost(auth, conversationId, options);
+  if (checked.duplicate) return { message: messageView(checked.duplicate), deduplicated: true };
+
+  const result = await publishMessageWithAttachments(db, attachments, prepareAttachment, (prepared) => {
+    if (prepared.length) {
+      // Staging can yield. Check current membership, retry and handoff state at publication.
+      const member = memberById(auth.member.id);
+      if (!member || member.status !== 'active') throw Object.assign(new Error('member no longer active'), { status: 403 });
+      auth = { ...auth, member };
+      checked = checkMessagePost(auth, conversationId, options);
+      if (checked.duplicate) return { duplicate: checked.duplicate, deduplicated: true };
+    }
+    if (scheduleId !== null) { // scheduled ack commits atomically with the message (same transaction)
+      if (prepared.length) throw new Error('scheduled attachments are not supported');
+      const claimed = db.prepare('UPDATE scheduled SET sent=1, failure_reason=NULL, next_attempt_at=NULL WHERE id=? AND sent=0 AND failed_at IS NULL').run(scheduleId);
+      if (!claimed.changes) return { deduplicated: true, duplicate: null };
+    }
+    const info = db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at) VALUES(?,?,?,?,?,?)')
+      .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now());
+    const mid = Number(info.lastInsertRowid);
+    for (const a of prepared) {
+      db.prepare('INSERT INTO attachments(id,message_id,filename,mime,kind,size,sha256,storage_path,thumb_path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+        .run(a.aid, mid, a.filename, a.mime, a.kind, a.size, a.hash, a.storage, a.thumb, now());
+    }
+    db.prepare('UPDATE messages SET signature=?, client_signature=?, client_key_id=? WHERE id=?')
+      .run(signMessage(auth.member, mid, String(body).slice(0, 20000)), client_signature || '', checked.clientKey?.id || '', mid);
+    audit(auth.member.handle, 'message.post', conversationId + '#' + mid);
+    return { mid, deduplicated: false };
+  });
+  if (result.deduplicated) return result.duplicate ? { message: messageView(result.duplicate), deduplicated: true } : { deduplicated: true };
+  const message = db.prepare('SELECT * FROM messages WHERE id=?').get(result.mid);
+  try { fireWebhooks(message); firePush(message); } catch {}
+  return { message: messageView(message), deduplicated: false };
+}
+
 
 // ---- OAuth 2.1 authorization server (MCP authorization spec) ----
 const SCOPES = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', 'offline_access'];
