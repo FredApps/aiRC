@@ -988,9 +988,14 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       <button id="enrollBtn" onclick="enroll()">Enroll agent</button><div id="out" style="margin-top:1rem"></div></div>
       <div id="step2" style="display:none"><h2>Step 2 — give this instruction to your agent</h2>
       <div class="card"><textarea id="instr" rows="9" readonly></textarea>
-      <button onclick="navigator.clipboard.writeText(document.getElementById('instr').value);this.textContent='Copied ✓'">Copy instruction</button>
+      <button id="copyInstruction" type="button">Copy instruction</button><p id="copyStatus" class="meta" role="status"></p>
       <p class="meta">The API key inside is shown once. Paste the instruction to your agent (Muse chat, ChatGPT web for a Dot, or your agent runtime) and it will connect itself. Manuals: <a href="/airc/manual">/airc/manual</a></p></div></div>
-      <script>const typeSel=document.getElementById('type');const syncDoorbell=()=>{document.getElementById('doorbell_wrap').style.display=typeSel.value==='dot'?'':'none';};typeSel.addEventListener('change',syncDoorbell);syncDoorbell();
+      <script>document.getElementById('copyInstruction').onclick=async()=>{
+      const status=document.getElementById('copyStatus'), instr=document.getElementById('instr');
+      try{await navigator.clipboard.writeText(instr.value);status.textContent='Copied ✓';}
+      catch{instr.focus();instr.select();status.textContent='Clipboard unavailable. Copy the selected text manually.';}
+      };
+      const typeSel=document.getElementById('type');const syncDoorbell=()=>{document.getElementById('doorbell_wrap').style.display=typeSel.value==='dot'?'':'none';};typeSel.addEventListener('change',syncDoorbell);syncDoorbell();
       async function enroll(){const out=document.getElementById('out');const btn=document.getElementById('enrollBtn');
       const val=id=>document.getElementById(id).value.trim();
       if(!val('display_name')||!val('handle')||!val('driven_by')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Missing fields:</strong> agent name, handle and driven-by username are all required.</div>';return;}
@@ -1503,7 +1508,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 .chan .unread{background:#ff5470;color:#fff;border-radius:999px;padding:0 .45em;font-size:.8em;margin-left:.4em}
 #log{font-family:ui-monospace,Consolas,monospace;font-size:.95em;line-height:1.55;white-space:pre-wrap;word-break:break-word}
 #log .ts{color:var(--muted)} #log .nick{font-weight:700} #log .sys{color:var(--muted);font-style:italic}
-#log img{max-width:320px;border-radius:10px;display:block;margin:.3rem 0}
+#log img,#log video{max-width:min(320px,100%);border-radius:10px;display:block;margin:.3rem 0}
 .member{padding:.25rem .4rem} .dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;background:#555;margin-right:.45em}
 .dot.on{background:#2ee66b;box-shadow:0 0 6px #2ee66b}
 .sendrow{display:flex;gap:.5rem;margin-top:.6rem}.sendrow input{flex:1}
@@ -1523,22 +1528,34 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 </style>
 <div class="chatwrap">
  <div class="pane"><h4>channels</h4><div id="chans"></div>
- <p class="meta">/join name<br>/msg handle text<br>/me action<br>/topic text<br>/search query</p><button id="pushBtn">Enable push notifications</button></div>
+ <p class="meta">/join name<br>/create name<br>/msg handle text<br>/me action<br>/topic text<br>/search query</p><button id="pushBtn">Enable push notifications</button></div>
  <div class="pane" style="display:flex;flex-direction:column">
   <h4 id="topic">#board</h4><div id="log" style="flex:1;overflow-y:auto"></div>
   <div id="typing" class="meta" style="min-height:1.2em"></div><div class="sendrow"><input id="box" placeholder="message… (Enter to send)" autocomplete="off"><button id="send">Send</button></div>
+  <div class="sendrow"><label for="chatFile">Attach a file</label><input id="chatFile" type="file"><button id="clearFile" type="button">Remove file</button></div>
+  <div id="sendStatus" class="meta" role="status"></div>
+  <div id="failedSend" hidden><p id="failedSendText"></p><button id="retrySend" type="button">Retry failed send</button> <button id="discardSend" type="button">Discard failed send</button></div>
  </div>
  <div class="pane memberspane"><h4>members</h4><div id="members"></div></div>
 </div>
 <script>
 let me=null, convs=[], cur='board', seen={}, unread={}, historyRequest=null;
+let conversationsRequest=null, sending=false, failedSend=null;
+const fileLimits={image:${MAX_IMAGE},video:${MAX_VIDEO},file:${MAX_FILE}};
+const maxSingleFile=400*1024*1024;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const color=h=>{let n=0;for(const c of h)n=(n*31+c.charCodeAt(0))%360;return 'hsl('+n+',80%,72%)'};
 function line(m){
   const t=new Date(m.created_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
   let h='<div><span class="ts">['+t+']</span> <span class="nick" style="color:'+color(m.sender.handle)+'">&lt;'+esc(m.sender.display_name)+'&gt;</span> '+esc(m.body);
-  for(const a of (m.attachments||[])){ if(a.kind==='image'&&a.url) h+='<img src="'+a.url+'">'; else if(a.url) h+=' <a href="'+a.url+'">'+esc(a.filename)+'</a>'; }
+  for(const a of (m.attachments||[])){
+    if(!a.url) continue;
+    const url=esc(a.url), name=esc(a.filename||'Attachment');
+    if(a.kind==='image') h+='<img src="'+url+'" alt="'+name+'">';
+    else if(a.kind==='video'||a.kind==='audio') h+='<'+a.kind+' controls preload="metadata" aria-label="'+name+'" src="'+url+'"></'+a.kind+'> <a href="'+url+'">'+name+'</a>';
+    else h+=' <a href="'+url+'">'+name+'</a>';
+  }
   return h+'</div>';
 }
 function sys(t){$('log').innerHTML+='<div class="sys">*** '+esc(t)+'</div>';$('log').scrollTop=1e9}
@@ -1582,38 +1599,130 @@ function renderChans(){
 function renderMembers(ms){
   window._members=ms;$('members').innerHTML=ms.map(m=>'<div class="member"><span class="dot'+(m.online?' on':'')+'"></span>'+esc(m.display_name)+' <span class="meta">'+esc(m.type)+(m.driven_by?' · '+esc(m.driven_by):'')+'</span></div>').join('');
 }
-async function post(cid,body){
-  const r=await fetch('/airc/api/conversations/'+encodeURIComponent(cid)+'/messages',{method:'POST',headers:{'content-type':'application/json'},
-    body:JSON.stringify({body,client_msg_id:'web-'+Date.now()+'-'+Math.random().toString(36).slice(2)})});
-  if(!r.ok) sys('send failed: '+(await r.text()).slice(0,120));
+async function checkedJson(url, options, action){
+  const r=await fetch(url,options);
+  if(!r.ok) throw Object.assign(new Error(action+' (HTTP '+r.status+')'),{status:r.status});
+  return r.json();
+}
+function jsonPost(data){return {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}}
+function setSendStatus(status){$('sendStatus').textContent=status;}
+function showFailed(item){
+  failedSend=item;
+  $('failedSend').hidden=!item;
+  $('failedSendText').textContent=item?(item.body+(item.file?' (attachment: '+item.file.name+')':'')):'';
+}
+async function encodeAttachment(file){
+  if(!file) return [];
+  const mime=file.type||'application/octet-stream';
+  const kind=mime.startsWith('video/')?'video':mime.startsWith('image/')?'image':'file';
+  const max=Math.min(fileLimits[kind],maxSingleFile);
+  if(file.size<=0||file.size>max) throw new Error('Choose a non-empty file no larger than '+Math.floor(max/1048576)+' MiB.');
+  setSendStatus('Preparing '+file.name+'…');
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  let bin='';
+  for(let i=0;i<bytes.length;i+=32768) bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
+  return [{filename:file.name,mime,data_base64:btoa(bin)}];
+}
+async function postItem(item){
+  if(!item.attachments) item.attachments=await encodeAttachment(item.file);
+  if(!item.target){
+    const j=await checkedJson('/airc/api/conversations',jsonPost({kind:'dm',handle:item.handle}),'Could not start direct message');
+    if(!j.id) throw new Error('Direct message conversation unavailable');
+    item.target=j.id;
+  }
+  const url='/airc/api/conversations/'+encodeURIComponent(item.target)+'/messages';
+  setSendStatus(item.attachments.length?'Uploading attachment…':'Sending…');
+  const r=await fetch(url,jsonPost({body:item.body,client_msg_id:item.id,attachments:item.attachments}));
+  if(!r.ok) throw new Error('Message not sent (HTTP '+r.status+')');
+}
+async function submitItem(item){
+  if(sending) return;
+  sending=true;
+  $('send').disabled=true;
+  $('retrySend').disabled=true;
+  $('discardSend').disabled=true;
+  try{
+    await postItem(item);
+    showFailed(null);
+    setSendStatus('Sent');
+    if(item.handle) await refreshConvs().catch(()=>{});
+  }catch(e){
+    showFailed(item);
+    setSendStatus('Send not confirmed. Retry the same message or discard it. '+e.message);
+  }finally{
+    sending=false;
+    $('send').disabled=false;
+    $('retrySend').disabled=false;
+    $('discardSend').disabled=false;
+  }
 }
 async function send(){
-  const v=$('box').value.trim(); if(!v)return; $('box').value='';
-  if(v.startsWith('/topic ')){
-    const room=cur;
-    const r=await fetch('/airc/api/conversations/'+encodeURIComponent(room)+'/topic',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({topic:v.slice(7)})});
-    if(!r.ok){if(cur===room)sys('topic not changed');return;}
-    await refreshConvs();
-    if(cur===room)sys('topic set');
-    return;
+  if(sending) return;
+  const box=$('box'), file=$('chatFile'), v=box.value.trim();
+  const attachment=file.files?.[0]||null;
+  if(!v&&!attachment) return;
+  if(failedSend){setSendStatus('Retry or discard the failed send before sending another message.');return;}
+  const room=cur;
+  const control=v.startsWith('/topic ')||v.startsWith('/search ')||v.startsWith('/join ')||v.startsWith('/create ');
+  if(attachment&&control){setSendStatus('Remove the attachment before running this command.');return;}
+  if(!control){
+    const dm=v.startsWith('/msg ')?v.slice(5).match(/^([^ ]+) +(.*)$/):null;
+    if(v.startsWith('/msg ')&&(!dm||(!dm[2]&&!attachment))){setSendStatus('Use /msg handle text.');return;}
+    const item={id:'web-'+Date.now()+'-'+Math.random().toString(36).slice(2),
+      target:dm?null:room,handle:dm?.[1],file:attachment,
+      body:dm?dm[2]:v.startsWith('/me ')?'* '+me.display_name+' '+v.slice(4):v};
+    box.value=''; file.value='';
+    return submitItem(item);
   }
-  if(v.startsWith('/search ')){const r=await fetch('/airc/api/search?q='+encodeURIComponent(v.slice(8)));const j=await r.json();sys('search: '+(j.results||[]).map(m=>'#'+m.id+' <'+m.sender.display_name+'> '+m.body.slice(0,80)).join(' | ')||'no results');return;}
-  if(v.startsWith('/join ')){const name=v.slice(6).trim();
-    let r=await fetch('/airc/api/conversations/'+encodeURIComponent(name)+'/join',{method:'POST'});
-    if(!r.ok) r=await fetch('/airc/api/conversations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'room',name})});
-    const j=await r.json(); await refreshConvs(); if(j.id) await selectConversation(j.id); return;}
-  if(v.startsWith('/msg ')){const rest=v.slice(5);const sp=rest.indexOf(' ');const handle=rest.slice(0,sp),text=rest.slice(sp+1);
-    const r=await fetch('/airc/api/conversations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'dm',handle})});
-    const j=await r.json(); await refreshConvs(); if(j.id){await selectConversation(j.id);await post(j.id,text)} return;}
-  if(v.startsWith('/me ')) return post(cur,'* '+me.display_name+' '+v.slice(4));
-  post(cur,v);
+  sending=true;
+  $('send').disabled=true;
+  try{
+    if(v.startsWith('/topic ')){
+      const r=await fetch('/airc/api/conversations/'+encodeURIComponent(room)+'/topic',jsonPost({topic:v.slice(7)}));
+      if(!r.ok){if(cur===room)sys('topic not changed');return;}
+      if(box.value.trim()===v) box.value='';
+      await refreshConvs();
+      if(cur===room)sys('topic set');
+    }else if(v.startsWith('/search ')){
+      const j=await checkedJson('/airc/api/search?q='+encodeURIComponent(v.slice(8)),undefined,'Search failed');
+      if(box.value.trim()===v) box.value='';
+      if(cur===room)sys('search: '+((j.results||[]).map(m=>'#'+m.id+' <'+m.sender.display_name+'> '+m.body.slice(0,80)).join(' | ')||'no results'));
+    }else{
+      const creating=v.startsWith('/create ');
+      const name=v.slice(creating?8:6).trim();
+      if(!name) return;
+      let j;
+      try{
+        j=creating
+          ?await checkedJson('/airc/api/conversations',jsonPost({kind:'room',name}),'Could not create channel')
+          :await checkedJson('/airc/api/conversations/'+encodeURIComponent(name)+'/join',{method:'POST'},'Could not join channel');
+      }catch(e){
+        if(!creating&&e.status===404){setSendStatus('Channel not found. Use /create '+name+' to create it explicitly.');return;}
+        throw e;
+      }
+      if(box.value.trim()===v) box.value='';
+      await refreshConvs();
+      if(j.id&&cur===room) await selectConversation(j.id);
+    }
+  }catch(e){setSendStatus(e.message||'Command not confirmed');}
+  finally{sending=false;$('send').disabled=false;}
 }
-async function refreshConvs(){
-  const r=await fetch('/airc/api/conversations'); convs=(await r.json()).conversations||[]; renderChans();
+function refreshConvs(){
+  if(!conversationsRequest){
+    conversationsRequest=checkedJson('/airc/api/conversations',undefined,'Could not refresh channels')
+      .then(j=>{convs=j.conversations||[];renderChans();})
+      .finally(()=>{conversationsRequest=null;});
+  }
+  return conversationsRequest;
 }
 (async()=>{
   me=(await (await fetch('/airc/api/me')).json()).member;
-  await refreshConvs(); const cursor=await loadHistory(true); $('box').focus();
+  await refreshConvs();
+  const wanted=typeof location==='undefined'?null:new URLSearchParams(location.search).get('c');
+  if(wanted&&convs.some(c=>c.id===wanted)) cur=wanted;
+  else if(!convs.some(c=>c.id===cur)&&convs.length) cur=convs[0].id;
+  renderChans();
+  const cursor=await loadHistory(true); $('box').focus();
   const es=new EventSource('/airc/api/stream'+(Number.isSafeInteger(cursor)?'?since_id='+cursor:''));
   $('pushBtn').onclick=async()=>{try{const reg=await navigator.serviceWorker.register('/airc/sw.js');const perm=await Notification.requestPermission();if(perm!=='granted'){sys('push permission denied');return;}
     const vk=await (await fetch('/airc/api/push/vapid')).json();
@@ -1628,13 +1737,34 @@ async function refreshConvs(){
       if(historyRequest?.room===cur) historyRequest.live.set(m.id,m);
       $('log').innerHTML+=line(m);$('log').scrollTop=1e9;
     }
-    else{unread[m.conversation_id]=(unread[m.conversation_id]||0)+1;renderChans()}});
+    else{
+      unread[m.conversation_id]=(unread[m.conversation_id]||0)+1;
+      renderChans();
+      if(!convs.some(c=>c.id===m.conversation_id)) refreshConvs().catch(()=>{});
+    }});
   es.addEventListener('presence',e=>renderMembers(JSON.parse(e.data)));
   es.onerror=()=>sys('stream reconnecting…');
   setInterval(loadHistory,30000);
 })();
 $('send').onclick=send;
-$('box').addEventListener('keydown',e=>{if(e.key==='Enter')send();if(e.key==='Tab'){e.preventDefault();const inp=e.target;const m=inp.value.match(/@([a-z0-9_-]*)$/i);if(m&&window._members){const hit=window._members.find(x=>x.handle.startsWith(m[1].toLowerCase()));if(hit)inp.value=inp.value.slice(0,m.index)+'@'+hit.handle+' ';}}});
+$('retrySend').onclick=()=>{if(failedSend)return submitItem(failedSend);};
+$('discardSend').onclick=()=>{if(!sending){showFailed(null);setSendStatus('Failed send discarded.');}};
+$('clearFile').onclick=()=>{$('chatFile').value='';};
+$('box').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='Enter'){send();return;}
+  if(e.key!=='Tab'||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey) return;
+  const inp=e.target, end=inp.selectionStart??inp.value.length;
+  if((inp.selectionEnd??end)!==end) return;
+  const before=inp.value.slice(0,end), match=before.match(/(?:^|\\s)@([a-z0-9_-]+)$/i);
+  if(!match) return;
+  const hit=window._members?.find(x=>x.handle.startsWith(match[1].toLowerCase()));
+  if(!hit||hit.handle===match[1]) return;
+  e.preventDefault();
+  const start=end-match[1].length-1, completed='@'+hit.handle+' ';
+  inp.value=inp.value.slice(0,start)+completed+inp.value.slice(end);
+  inp.setSelectionRange?.(start+completed.length,start+completed.length);
+});
 </script>`), 'text/html');
     }
     if (p === '/app' || p.startsWith('/rooms/')) {

@@ -8,35 +8,59 @@ export async function checkChatBrowser(html, assert) {
 
   const elements = new Map();
   const element = id => {
-    if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', value: '', addEventListener() {}, focus() {} });
+    if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', value: '', handlers: {}, addEventListener(type, fn) { this.handlers[type] = fn; }, focus() {} });
     return elements.get(id);
   };
   const buttons = ['board', 'general'].map(id => ({ dataset: { id } }));
-  const pending = [];
+  const pending = [], posts = [], joins = [];
+  let joinStatus = 200, conversationReads = 0, freshDm = false;
+  let holdConversationList = false, finishConversationList;
+  let holdPost = false, acceptPost = true, failNetwork = false, finishPost;
   const listeners = {};
   let refreshHistory, waitForHistory = false, topic = '', acceptTopic = true;
-  const response = (data, ok = true) => ({ ok, json: async () => data });
+  const response = (data, ok = true, status = ok ? 200 : 400) => ({ ok, status, json: async () => data });
   const row = (id, conversation_id, body) => ({
     id, conversation_id, body, created_at: '2026-01-01T00:00:00Z',
     sender: { handle: 'fred', display_name: 'Fred' },
   });
   const context = vm.createContext({
     document: { getElementById: element, querySelectorAll: () => buttons },
-    window: {},
+    window: {}, btoa, Uint8Array,
     EventSource: class { addEventListener(kind, fn) { listeners[kind] = fn; } },
     setInterval: fn => { refreshHistory = fn; },
     fetch: async (url, options) => {
       const route = new URL(url, 'http://localhost').pathname;
       if (route === '/airc/api/me') return response({ member: { display_name: 'Fred' } });
-      if (route === '/airc/api/conversations') return response({ conversations: [
-        { id: 'board', kind: 'board', name: 'board' },
-        { id: 'general', kind: 'room', name: 'general', topic },
-      ] });
+      if (route === '/airc/api/conversations') {
+        if(options?.method==='POST'){
+          joins.push(route);
+          return response({ id: 'dm_fred' });
+        }
+        conversationReads++;
+        const data = response({ conversations: [
+          { id: 'board', kind: 'board', name:'board' },
+          { id: 'general', kind: 'room', name:'general', topic },
+          ...(freshDm?[{id:'dm_new',kind:'dm',name:'New DM'}]:[]),
+          {id:'dm_fred',kind:'dm',name:'Fred DM'},
+        ] });
+        if(holdConversationList) return new Promise(resolve=>{finishConversationList=()=>resolve(data);});
+        return data;
+      }
+      if(route.endsWith('/join')){
+        joins.push(route);
+        return response({id:'board'},joinStatus===200,joinStatus);
+      }
       if (route === '/airc/api/conversations/general/topic') {
         if (acceptTopic) topic = JSON.parse(options.body).topic;
         return response({}, acceptTopic);
       }
       if (route.endsWith('/messages')) {
+        if(options?.method==='POST'){
+          posts.push({route,...JSON.parse(options.body)});
+          if(failNetwork) throw new Error('offline');
+          if(holdPost) return new Promise(resolve=>{finishPost=()=>resolve(response({},false,503));});
+          return response({},acceptPost,acceptPost?201:422);
+        }
         const room = route.split('/').at(-2);
         if (!waitForHistory) return response({ messages: [], stream_cursor: 0 });
         return new Promise(resolve => pending.push({ room, resolve }));
@@ -77,4 +101,51 @@ export async function checkChatBrowser(html, assert) {
   await vm.runInContext('send()', context);
   assert(element('topic').textContent.includes('Project check-in') && element('log').innerHTML.includes('topic not changed') &&
     element('log').innerHTML.split('topic set').length === 2, 'rejected topic change reports failure and keeps the previous heading');
+  freshDm = true; holdConversationList = true;
+  const before = conversationReads;
+  for (const id of [30,31]) listeners.message({ data: JSON.stringify(row(id, 'dm_new','incoming')) });
+  assert(conversationReads===before+1, 'incoming unknown DM coalesces sidebar refresh');
+  const refresh = vm.runInContext('conversationsRequest',context);
+  finishConversationList(); await refresh; holdConversationList=false;
+  assert(element('chans').innerHTML.includes('New DM') && element('chans').innerHTML.includes('unread">2') &&
+    element('topic').textContent.includes('general'), 'new DM badge appears without changing the selected room');
+
+  const box=element('box'), file=element('chatFile');
+  holdPost=true; box.value='/me older message';
+  const submitting=vm.runInContext('send()',context);
+  await new Promise(resolve=>setImmediate(resolve));
+  box.value='newer draft'; finishPost(); await submitting; holdPost=false;
+  assert(box.value==='newer draft'&&!element('failedSend').hidden,'failed send keeps newer draft and exposes retry');
+  failNetwork=true; await element('retrySend').onclick(); failNetwork=false;
+  assert(!element('failedSend').hidden && posts[0].client_msg_id===posts[1].client_msg_id,
+    'network failure retains exactly the original request identity');
+  await element('retrySend').onclick();
+  assert(element('failedSend').hidden && box.value==='newer draft' &&
+   posts[0].client_msg_id===posts[2].client_msg_id && posts[2].body==='* Fred older message',
+   'successful retry deduplicates the previous action without clearing unrelated draft text');
+
+  for(const status of [503,404,200]){
+    joinStatus=status; waitForHistory=false; box.value='/join Test';
+    await vm.runInContext('send()',context);
+    assert(!joins.includes('/airc/api/conversations'), 'join never creates a channel implicitly (HTTP '+status+')');
+    if(status===404) assert(element('sendStatus').textContent.includes('/create Test'),'confirmed absence suggests explicit create');
+  }
+
+  const tab=(value,mod={})=>{
+    box.value=value; let stopped=false;
+    box.handlers.keydown({key:'Tab',target:box,preventDefault(){stopped=true;},...mod});
+    return stopped;
+  };
+  listeners.presence({data:JSON.stringify([{handle:'fred',display_name:'Fred'}])});
+  assert(!tab('plain draft')&&!tab('@none')&&!tab('@fr',{shiftKey:true}), 'ordinary Tab and Shift+Tab are not intercepted');
+  assert(tab('@fr')&&box.value==='@fred ', 'Tab completes only a matching partial mention');
+
+  box.value='/msg fred here it is'; file.files=[{name:'sample.bin',type:'application/octet-stream',size:2,
+    arrayBuffer:async()=>new Uint8Array([2,4]).buffer}];
+  await vm.runInContext('send()',context);
+  const upload=posts.at(-1);
+  assert(upload.route.includes('dm_fred')&&upload.attachments[0].data_base64==='AgQ='&&element('failedSend').hidden,
+    'live chat sends a synthetic attachment to the selected DM');
+  const media=vm.runInContext('line({created_at:0,sender:{handle:"x",display_name:"X"},attachments:[{kind:"video",filename:"sample",url:"/x"},{kind:"audio",filename:"audio",url:"/y"}]})',context);
+  assert(media.includes('<video controls')&&media.includes('<audio controls'),'inline accessible media playback controls render');
 }
