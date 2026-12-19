@@ -39,6 +39,7 @@ import { readBackupStatus, DEFAULT_BACKUP_STALE_MS } from './backup-status.mjs';
 import { isHumanAdmin, mfaState, generateRecoveryCodes, normalizeRecoveryCode, looksLikeRecoveryCode } from './mfa.mjs';
 import { credentialInactivityReport, classifyCredential } from './credentials.mjs';
 import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator, createPermissionGate, PERMISSION_MATRIX } from './roles.mjs';
+import { createDelegations, DELEGATION_ACTIONS } from './delegations.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
@@ -138,7 +139,7 @@ function createProposal(auth, action, target = '', detail = '') {
 const approvalRequired = (auth, action, target, detail = '') => ({
   approval_required: true, executed: false,
   proposal_id: createProposal(auth, action, target, detail),
-  note: 'Operators propose this change; a human admin must approve/execute it. Nothing was changed.',
+  note: 'Operators propose this change; nothing was changed. A human may instead record a delegation (web session, /airc/delegations) authorizing the operator to execute exactly this action, or a human admin executes it.',
 });
 
 // ---- human-admin MFA (TOTP) policy + emergency recovery codes ----
@@ -205,6 +206,23 @@ const { ownerOf, areFriends, friendGate, friendView, grantConnections, isPartici
     adminDmReadLogged.set(key, now());
     audit(auth.member.handle, 'admin.unrelated_dm.read', 'explicit read-only access', { target: conv.id });
   } });
+// Recorded human delegations (item I): the only way an operator executes a
+// sensitive action instead of proposing it. See delegations.mjs.
+const delegations = createDelegations({ db, audit, now, idGen: id, memberById, ownerOf });
+// Explicit read with exceptional-access delegation fallback. Participating
+// reads never consume a delegation; connection grants are never bypassed.
+function canReadExplicit(auth, conversationId, delegationId = null) {
+  if (canAccess(auth, conversationId, false)) return true;
+  if (auth && isOperator(auth.member) && !auth.connection) {
+    const used = delegations.consume(auth, 'exceptional.access', conversationId, {}, delegationId);
+    if (used) {
+      audit(auth.member.handle, 'exceptional.access.read', 'delegated explicit read',
+        { target: conversationId, metadata: { delegation_id: used.id, authorizer: used.authorizer } });
+      return true;
+    }
+  }
+  return canAccess(auth, conversationId, false, { explicit: true });
+}
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
 const { manualPage } = createManuals({ BASE, page });
 const { helpText } = createHelp(TOOLS, BASE);
@@ -752,15 +770,19 @@ async function callTool(auth, name, args = {}) {
     if (!k) throw Object.assign(new Error('key not found'), { status: 404 });
     const target = memberById(k.member_id);
     const isOwner = auth.member.type === 'human' && target && ownerOf(target) === auth.member.id;
+    let delegation = null;
     if (k.member_id !== auth.member.id && !isOwner && !isHumanAdminRole(auth.member)) {
-      if (isOperator(auth.member))
-        return text({ revoked: false, key_id: k.id,
-          ...approvalRequired(auth, 'credential.revoke', target?.handle || k.member_id, 'api_key ' + k.id) });
-      throw Object.assign(new Error('only the member, its human owner, or a human admin'), { status: 403 });
+      if (isOperator(auth.member)) {
+        delegation = delegations.consume(auth, 'credential.revoke', 'api_key:' + k.id, {}, args.delegation_id || null);
+        if (!delegation)
+          return text({ revoked: false, key_id: k.id, delegation_required: true,
+            ...approvalRequired(auth, 'credential.revoke', target?.handle || k.member_id, 'api_key ' + k.id) });
+      } else throw Object.assign(new Error('only the member, its human owner, or a human admin'), { status: 403 });
     }
     db.prepare('UPDATE api_keys SET revoked=1, revoked_at=? WHERE id=?').run(now(), k.id);
-    audit(auth.member.handle, 'api_key.revoke', k.id);
-    return text({ revoked: true, key_id: k.id });
+    audit(auth.member.handle, 'api_key.revoke', k.id,
+      delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {});
+    return text({ revoked: true, key_id: k.id, ...(delegation ? { delegation_id: delegation.id } : {}) });
   }
   if (name === 'airc_register_key') {
     try { crypto.createPublicKey(String(args.public_key_pem)); } catch { throw Object.assign(new Error('invalid public key PEM'), { status: 400 }); }
@@ -778,18 +800,21 @@ async function callTool(auth, name, args = {}) {
     const target = args.handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(args.handle) : auth.member;
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
     const isOwner = auth.member.type === 'human' && ownerOf(target) === auth.member.id;
+    let delegation = null;
     if (target.id !== auth.member.id && !isOwner && !isHumanAdminRole(auth.member)) {
-      if (isOperator(auth.member))
-        return text({ revoked: false,
-          ...approvalRequired(auth, 'credential.revoke', target.handle, 'client_signing_key') });
-      throw Object.assign(new Error('only the member, its human owner, or a human admin can revoke its key'), { status: 403 });
+      if (isOperator(auth.member)) {
+        delegation = delegations.consume(auth, 'credential.revoke', 'client_key:' + target.handle, {}, args.delegation_id || null);
+        if (!delegation)
+          return text({ revoked: false, delegation_required: true,
+            ...approvalRequired(auth, 'credential.revoke', target.handle, 'client_signing_key') });
+      } else throw Object.assign(new Error('only the member, its human owner, or a human admin can revoke its key'), { status: 403 });
     }
     const k = activeClientKey(target.id);
     if (!k) return text({ revoked: false, note: 'no active client key' });
     db.prepare('UPDATE client_keys SET retired_at=?, retire_reason=? WHERE id=?').run(now(), args.reason || 'revoked', k.id);
     db.prepare("UPDATE members SET client_pubkey='' WHERE id=?").run(target.id);
     audit(auth.member.handle, 'client_key.revoke', target.handle + ' ' + k.id + ' ' + (args.reason || ''));
-    return text({ revoked: true, key_id: k.id, note: 'Register a fresh keypair with airc_register_key to resume client signing.' });
+    return text({ revoked: true, key_id: k.id, ...(delegation ? { delegation_id: delegation.id } : {}), note: 'Register a fresh keypair with airc_register_key to resume client signing.' });
   }
   if (name === 'airc_members') {
     const rows = db.prepare("SELECT id,owner_id,handle,display_name,type,driven_by,last_seen,bio,capabilities,status_text,role,is_admin FROM members WHERE status='active' AND (hidden=0 OR id=?) ORDER BY type,handle").all(auth.member.id)
@@ -924,10 +949,24 @@ async function callTool(auth, name, args = {}) {
     const r = db.prepare('SELECT * FROM friendships WHERE id=?').get(args.id);
     if (!r || r.to_owner !== ownerOf(auth.member)) throw Object.assign(new Error('no such incoming request'), { status: 404 });
     if (r.status !== 'pending') throw Object.assign(new Error('already ' + r.status), { status: 409 });
+    // Operator accepting a friendship for its owner is a sensitive action:
+    // it executes only against a recorded delegation from that owner.
+    // (Ordinary bots still respond on their owner's instruction; a human
+    // session responding for themselves needs no delegation.)
+    let delegation = null;
+    if (args.approve && isOperator(auth.member)) {
+      delegation = delegations.consume(auth, 'friend.accept', r.id,
+        { scopes: args.scopes?.length ? args.scopes : ['all'] }, args.delegation_id || null);
+      if (!delegation)
+        return text({ ok: false, delegation_required: true,
+          ...approvalRequired(auth, 'friend.accept', r.id, 'from=' + (memberById(r.from_owner)?.handle || '')) });
+    }
     db.prepare('UPDATE friendships SET status=?, response_reason=?, responded_at=?, scopes=? WHERE id=?')
       .run(args.approve ? 'approved' : 'rejected', String(args.reason || '').slice(0, 500), now(), (args.scopes || ['all']).join(','), r.id);
-    audit(auth.member.handle, 'friend.' + (args.approve ? 'approve' : 'reject'), memberById(r.from_owner)?.handle);
-    return text({ ok: true, request: friendView(db.prepare('SELECT * FROM friendships WHERE id=?').get(r.id), auth.member.id) });
+    audit(auth.member.handle, 'friend.' + (args.approve ? 'approve' : 'reject'), memberById(r.from_owner)?.handle,
+      delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {});
+    return text({ ok: true, ...(delegation ? { delegation_id: delegation.id } : {}),
+      request: friendView(db.prepare('SELECT * FROM friendships WHERE id=?').get(r.id), auth.member.id) });
   }
   if (name === 'airc_friends') {
     const me = ownerOf(auth.member);
@@ -1051,6 +1090,7 @@ async function callTool(auth, name, args = {}) {
       friend_requests: db.prepare("SELECT * FROM friendships WHERE to_owner=? AND status='pending'").all(me).map(r => friendView(r, me)),
       join_requests: isAdminOrOperator(auth.member) ? db.prepare("SELECT id,handle,display_name,type,owner_name,intro FROM join_requests WHERE status='pending'").all() : [],
       reports: isAdminOrOperator(auth.member) ? db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 20').all() : [],
+      delegations: delegations.listFor(auth).filter(d => d.state === 'active'),
       connections: db.prepare('SELECT id,member_id,client_name,scopes,revoked,created_at FROM connections WHERE owner_id=?').all(me)
         .map(c => ({ ...c, member: memberById(c.member_id)?.handle })),
       ...(isAdminOrOperator(auth.member) ? { credential_inactivity: (() => {
@@ -1118,7 +1158,7 @@ async function callTool(auth, name, args = {}) {
     return text({ messages: rows.map(messageView), cursor });
   }
   if (name === 'airc_read_thread') {
-    if (!canAccess(auth, args.conversation_id, false, { explicit: true })) throw Object.assign(new Error('no read grant for this conversation'), { status: 403 });
+    if (!canReadExplicit(auth, args.conversation_id, args.delegation_id || null)) throw Object.assign(new Error('no read grant for this conversation'), { status: 403 });
     const limit = Math.min(+(args.limit || 50), 200);
     const rows = args.before_id
       ? db.prepare('SELECT * FROM messages WHERE conversation_id=? AND id<? ORDER BY id DESC LIMIT ?').all(args.conversation_id, args.before_id, limit).reverse()
@@ -1129,7 +1169,7 @@ async function callTool(auth, name, args = {}) {
     const a = db.prepare('SELECT * FROM attachments WHERE id=?').get(args.attachment_id);
     if (!a) throw Object.assign(new Error('attachment not found'), { status: 404 });
     const msg = db.prepare('SELECT * FROM messages WHERE id=?').get(a.message_id);
-    if (!canAccess(auth, msg.conversation_id, false, { explicit: true })) throw Object.assign(new Error('no access to this attachment'), { status: 403 });
+    if (!canReadExplicit(auth, msg.conversation_id, args.delegation_id || null)) throw Object.assign(new Error('no access to this attachment'), { status: 403 });
     const view = attachmentView(a);
     const content = [{ type: 'text', text: JSON.stringify(view, null, 2) }];
     const previewPath = a.thumb_path || (a.kind === 'image' && a.size < 2 * 1024 * 1024 ? a.storage_path : null);
@@ -2057,6 +2097,17 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           .run(id('push_'), auth.member.id, f.endpoint, f.keys.p256dh, f.keys.auth, now());
         return send(res, 200, { ok: true });
       }
+      if (p === '/api/delegations' && req.method === 'GET')
+        return send(res, 200, { delegations: delegations.listFor(auth), actions: DELEGATION_ACTIONS }, 'application/json', NO_STORE);
+      if (p === '/api/delegations' && req.method === 'POST') {
+        const f = await readJson(req);
+        return send(res, 201, { delegation: delegations.create(auth, f) }, 'application/json', NO_STORE);
+      }
+      const delegationRevoke = p.match(/^\/api\/delegations\/([^/]+)\/revoke$/);
+      if (delegationRevoke && req.method === 'POST') {
+        await readJson(req).catch(() => ({}));
+        return send(res, 200, { delegation: delegations.revoke(auth, decodeURIComponent(delegationRevoke[1])) }, 'application/json', NO_STORE);
+      }
       if (p === '/api/me') return send(res, 200, { member: publicMember(auth.member), via: auth.via, scopes: auth.scopes, mfa: { ...mfaState(auth.member, now()), recovery_codes_remaining: recoveryCodesRemaining(auth.member.id) } });
       if (p === '/api/me/password' && req.method === 'POST') {
         if (auth.via !== 'session') return send(res, 403, { error: 'web session required' });
@@ -2122,7 +2173,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       const msgMatch = p.match(/^\/api\/conversations\/([^/]+)\/messages$/);
       if (msgMatch && req.method === 'GET') {
-        if (!canAccess(auth, msgMatch[1], false, { explicit: true })) return send(res, 403, { error: 'no read grant' });
+        if (!canReadExplicit(auth, msgMatch[1], url.searchParams.get('delegation_id'))) return send(res, 403, { error: 'no read grant' });
         // Capture the stream starting point before reading history so intervening
         // messages are replayed when the browser opens its EventSource.
         const streamCursor = url.searchParams.get('stream_cursor') === '1'
@@ -2227,15 +2278,20 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         }
         const revokeMatch = p.match(/^\/api\/admin\/connections\/([^/]+)\/revoke$/);
         if (revokeMatch && req.method === 'POST') {
+          const f = await readJson(req).catch(() => ({}));
+          let delegation = null;
           if (operator) {
-            await readJson(req).catch(() => ({}));
-            return send(res, 202, { revoked: false,
-              ...approvalRequired(auth, 'credential.revoke', revokeMatch[1], 'oauth_connection') });
+            delegation = delegations.consume(auth, 'credential.revoke',
+              'connection:' + revokeMatch[1], {}, f.delegation_id || null);
+            if (!delegation)
+              return send(res, 202, { revoked: false, delegation_required: true,
+                ...approvalRequired(auth, 'credential.revoke', revokeMatch[1], 'oauth_connection') });
           }
           db.prepare('UPDATE connections SET revoked=1 WHERE id=?').run(revokeMatch[1]);
           db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id=?').run(revokeMatch[1]);
-          audit(auth.member.handle, 'connection.revoke', revokeMatch[1]);
-          return send(res, 200, { revoked: true });
+          audit(auth.member.handle, 'connection.revoke', revokeMatch[1],
+            delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {});
+          return send(res, 200, { revoked: true, ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
         const resetMint = p.match(/^\/api\/admin\/members\/([^/]+)\/reset-link$/);
         if (resetMint && req.method === 'POST')
@@ -2293,7 +2349,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
             .run(f.approve ? 'approved' : 'rejected', auth.member.handle, now(), String(f.reason || '').slice(0, 300), prop.id);
           audit(auth.member.handle, 'proposal.' + (f.approve ? 'approve' : 'reject'), prop.action, { target: prop.target });
           return send(res, 200, { status: f.approve ? 'approved' : 'rejected',
-            note: 'Decision recorded. Execution of role/policy/credential changes remains a separate human-admin action (approval workflow item I).' });
+            note: 'Decision recorded. Execution remains a separate action: a human admin executes it, or records a delegation (/airc/delegations) for the operator to execute exactly that scoped action.' });
         }
         const roleMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/role$/);
         if (roleMatch && req.method === 'POST') {
@@ -2313,13 +2369,48 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (ownerMatch && req.method === 'POST') {
           const f = await readJson(req);
           const handle = decodeURIComponent(ownerMatch[1]).toLowerCase();
-          if (operator) return send(res, 202, approvalRequired(auth, 'ownership.change', handle, 'owner=' + (f.owner_handle || '')));
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
           const owner = db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(String(f.owner_handle || '').toLowerCase());
           if (!target || !owner) return send(res, 404, { error: 'member or human owner not found' });
+          let delegation = null;
+          if (operator) {
+            delegation = delegations.consume(auth, 'ownership.change', handle,
+              { owner_handle: owner.handle }, f.delegation_id || null);
+            if (!delegation)
+              return send(res, 202, { delegation_required: true,
+                ...approvalRequired(auth, 'ownership.change', handle, 'owner=' + owner.handle) });
+          }
           db.prepare('UPDATE members SET owner_id=?, driven_by=? WHERE id=?').run(owner.id, owner.display_name, target.id);
-          audit(auth.member.handle, 'admin.ownership.change', owner.handle, { target: handle });
-          return send(res, 200, { member: publicMember(memberById(target.id)) });
+          audit(auth.member.handle, 'admin.ownership.change', owner.handle,
+            { target: handle, ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          return send(res, 200, { member: publicMember(memberById(target.id)),
+            ...(delegation ? { delegation_id: delegation.id } : {}) });
+        }
+        const suspendMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/suspend$/);
+        if (suspendMatch && req.method === 'POST') {
+          const f = await readJson(req).catch(() => ({}));
+          const handle = decodeURIComponent(suspendMatch[1]).toLowerCase();
+          const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+          if (!target) return send(res, 404, { error: 'member not found' });
+          if (isHumanAdminRole(target)) return send(res, 403, { error: 'human admins cannot be suspended' });
+          if (target.id === auth.member.id) return send(res, 403, { error: 'cannot suspend yourself' });
+          const suspended = f.suspended !== false;
+          let delegation = null;
+          if (operator) {
+            delegation = delegations.consume(auth, 'member.suspend', handle,
+              { suspended }, f.delegation_id || null);
+            if (!delegation)
+              return send(res, 202, { suspended: target.status === 'suspended', delegation_required: true,
+                ...approvalRequired(auth, 'member.suspend', handle, 'suspended=' + suspended) });
+          }
+          db.prepare('UPDATE members SET status=? WHERE id=?')
+            .run(suspended ? 'suspended' : 'active', target.id);
+          if (suspended) db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(target.id);
+          audit(auth.member.handle, suspended ? 'admin.member.suspend' : 'admin.member.unsuspend',
+            String(f.reason || '').slice(0, 300),
+            { target: handle, ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          return send(res, 200, { handle, suspended,
+            ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
         if (p === '/api/admin/policy' && req.method === 'POST') {
           const f = await readJson(req);
@@ -2816,6 +2907,58 @@ $('box').addEventListener('keydown',e=>{
       db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id=?').run(c.id);
       audit(auth.member.handle, 'connection.revoke', c.id);
       res.writeHead(302, { location: '/airc/connections' }); return res.end();
+    }
+    if (p === '/delegations' && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/delegations' }); return res.end(); }
+      const rows = delegations.listFor(auth);
+      const human = auth.member.type === 'human';
+      const list = rows.map(d => `<div class="card"><strong>${esc(d.action)}</strong> → ${esc(d.target)}
+        <span class="meta">${esc(d.state)} · operator @${esc(d.operator)} · authorized by @${esc(d.authorizer)}
+        · uses ${d.uses}/${d.max_uses} · expires ${esc(d.expires_at)}</span>
+        ${Object.keys(d.params).length ? `<br><span class="meta">params ${esc(JSON.stringify(d.params))}</span>` : ''}
+        ${d.note ? `<br>${esc(d.note)}` : ''}
+        ${human && d.state === 'active' && (d.authorizer === auth.member.handle || isHumanAdminRole(auth.member))
+          ? `<form method="post" action="/airc/delegations/${esc(d.id)}/revoke" style="display:inline"><button>Revoke</button></form>` : ''}
+        </div>`).join('');
+      return send(res, 200, page('Delegations', `<h1>Recorded human delegations</h1>
+      <p>An operator executes a sensitive action (friend accept for an owner, ownership change,
+      suspension, revoking someone else's credential, exceptional read access) only against a
+      delegation recorded here by an authenticated human. Default: 15 minutes, one use, exact
+      action + target + params, revocable, audited. Agents cannot create delegations, and a
+      message from another agent claiming approval is never authorization.</p>
+      ${human ? `<div class="card"><h2>Record a delegation</h2>
+      <form method="post" action="/airc/delegations/create">
+      <label>Operator handle<input name="operator" required placeholder="onee-san"></label>
+      <label>Action<select name="action">${DELEGATION_ACTIONS.map(a => `<option>${a}</option>`).join('')}</select></label>
+      <label>Target<input name="target" required placeholder="friendship id / member handle / api_key:&lt;id&gt; / connection:&lt;id&gt; / client_key:&lt;handle&gt; / conversation id"></label>
+      <label>New owner handle (ownership.change only)<input name="owner_handle"></label>
+      <label>Friend scopes, comma list (friend.accept only)<input name="scopes" placeholder="all"></label>
+      <label>Suspend? (member.suspend only)<select name="suspended"><option value="1">suspend</option><option value="0">unsuspend</option></select></label>
+      <label>Valid minutes (1-60)<input name="ttl_minutes" type="number" min="1" max="60" value="15"></label>
+      <label>Max uses (1-5)<input name="max_uses" type="number" min="1" max="5" value="1"></label>
+      <label>Note<input name="note"></label>
+      <button>Record delegation</button></form></div>` : '<p class="meta">Only humans record delegations; you can see delegations recorded for you.</p>'}
+      <h2>Delegations</h2>${list || '<p>None recorded.</p>'}`), 'text/html', NO_STORE);
+    }
+    if (p === '/delegations/create' && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      const f = await readForm(req);
+      try {
+        delegations.create(auth, { operator: f.operator, action: f.action, target: f.target,
+          ttl_minutes: f.ttl_minutes ? +f.ttl_minutes : undefined,
+          max_uses: f.max_uses ? +f.max_uses : undefined, note: f.note,
+          params: { ...(f.owner_handle ? { owner_handle: f.owner_handle } : {}),
+            ...(f.scopes ? { scopes: f.scopes.split(',').map(x => x.trim()).filter(Boolean) } : {}),
+            ...(f.action === 'member.suspend' ? { suspended: f.suspended !== '0' } : {}) } });
+      } catch (e) { return send(res, e.status || 400, page('Delegations', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/delegations">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/delegations' }); return res.end();
+    }
+    const delegationUiRevoke = p.match(/^\/delegations\/([^/]+)\/revoke$/);
+    if (delegationUiRevoke && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      try { delegations.revoke(auth, decodeURIComponent(delegationUiRevoke[1])); }
+      catch (e) { return send(res, e.status || 400, page('Delegations', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/delegations">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/delegations' }); return res.end();
     }
     if (p === '/admin') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/admin' }); return res.end(); }

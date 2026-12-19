@@ -18,7 +18,9 @@ test('roleOf and matrix', () => {
   assert.equal(roleOf({ type: 'human', is_admin: 1 }), 'admin');
   assert.equal(roleOf({ type: 'dot' }), 'member');
   assert.equal(PERMISSION_MATRIX.read_unrelated_dm.operator, 'deny');
-  assert.equal(PERMISSION_MATRIX.credential_revoke_other.operator, 'approval_required');
+  assert.equal(PERMISSION_MATRIX.credential_revoke_other.operator, 'delegation_or_propose');
+  assert.equal(PERMISSION_MATRIX.friend_accept_for_owner.operator, 'delegation_or_propose');
+  assert.equal(PERMISSION_MATRIX.exceptional_access.operator, 'delegation_only');
   assert.equal(PERMISSION_MATRIX.role_change.operator, 'propose');
   assert.equal(PERMISSION_MATRIX.mfa_change_other.admin, 'deny');
 });

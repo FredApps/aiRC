@@ -27,6 +27,7 @@ const FK_PLAN = {
   friendships: [['from_owner', 'members', 'id'], ['to_owner', 'members', 'id']],
   mfa_recovery_codes: [['member_id', 'members', 'id']],
   proposals: [['proposer_id', 'members', 'id']],
+  delegations: [['authorizer_id', 'members', 'id'], ['operator_id', 'members', 'id']],
 };
 const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_api_keys_member ON api_keys(member_id, revoked)',
@@ -44,6 +45,8 @@ const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_audit_request ON audit(request_id)',
   'CREATE INDEX IF NOT EXISTS idx_audit_category ON audit(category, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit(actor, created_at)',
+  'CREATE INDEX IF NOT EXISTS idx_delegations_operator ON delegations(operator_id, action, target)',
+  'CREATE INDEX IF NOT EXISTS idx_delegations_authorizer ON delegations(authorizer_id, created_at)',
 ];
 const qident = n => '"' + String(n).replaceAll('"', '""') + '"';
 
@@ -236,6 +239,13 @@ export function openDb(dataDir, mediaDir) {
     action TEXT NOT NULL, target TEXT DEFAULT '', detail TEXT DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL,
     decided_by TEXT, decided_at INTEGER, decision_reason TEXT DEFAULT '')`);
+  // ---- recorded human delegations (operator item I) ----
+  db.exec(`CREATE TABLE IF NOT EXISTS delegations(id TEXT PRIMARY KEY,
+    authorizer_id TEXT NOT NULL, operator_id TEXT NOT NULL, action TEXT NOT NULL,
+    target TEXT NOT NULL, params_json TEXT NOT NULL DEFAULT '{}', note TEXT DEFAULT '',
+    max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    revoked_at INTEGER, revoked_by TEXT, last_used_at INTEGER)`);
   db.exec(`DROP TRIGGER IF EXISTS revoke_member_sessions_role;
     CREATE TRIGGER revoke_member_sessions_role
       AFTER UPDATE OF role ON members WHEN OLD.role IS NOT NEW.role

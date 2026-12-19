@@ -16,8 +16,11 @@
 //   backup status              allow         allow                 deny
 //   role/policy/MFA/delete/    allow         propose only          deny
 //     ownership changes
-//   credential revoke (other)  allow         approval-required     own/owner only
-//                                            (proposal, item I)
+//   credential revoke (other)  allow         recorded delegation   own/owner only
+//                                            or proposal (item I)
+//   friend accept for owner /  allow/owner   recorded delegation   own owner only
+//     ownership / suspend /
+//     exceptional access
 //
 // Observation mode: for 72h after first startup with roles, soft would-deny
 // decisions (friend-gating exemption removal etc.) are logged as
@@ -58,8 +61,11 @@ export const PERMISSION_MATRIX = {
   policy_change: { admin: 'allow', operator: 'propose', member: 'deny' },
   mfa_change_other: { admin: 'deny', operator: 'deny', member: 'deny' },
   delete_member: { admin: 'allow', operator: 'propose', member: 'deny' },
-  ownership_change: { admin: 'allow', operator: 'propose', member: 'deny' },
-  credential_revoke_other: { admin: 'allow', operator: 'approval_required', member: 'own_or_owner' },
+  ownership_change: { admin: 'allow', operator: 'delegation_or_propose', member: 'deny' },
+  friend_accept_for_owner: { admin: 'allow', operator: 'delegation_or_propose', member: 'own_owner_only' },
+  member_suspend: { admin: 'allow', operator: 'delegation_or_propose', member: 'deny' },
+  exceptional_access: { admin: 'explicit_audited_read_only', operator: 'delegation_only', member: 'deny' },
+  credential_revoke_other: { admin: 'allow', operator: 'delegation_or_propose', member: 'own_or_owner' },
 };
 
 export function createPermissionGate({ db, audit = () => {}, now = Date.now, env = process.env } = {}) {
