@@ -4,6 +4,7 @@ import { esc, now } from './util.mjs';
 // ---- HTTP plumbing ----
 export function send(res, status, body, type = 'application/json', headers = {}) {
   if (type && typeof type === 'object') { headers = type; type = 'application/json'; }
+  if (type === 'application/json' && typeof body === 'string' && body.trimStart().startsWith('<!doctype')) type = 'text/html'; // page() output must never ship as JSON
   const data = type === 'application/json' ? JSON.stringify(body) : body;
   res.writeHead(status, { 'content-type': type + (type.startsWith('text') || type === 'application/json' ? '; charset=utf-8' : ''),
     'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY',

@@ -151,7 +151,7 @@ try {
   let convList = await req('GET', BASE + '/api/conversations');
   assert(convList.json.conversations.some(c => c.name === 'feat-room'), 'owner human sees bot channel in conversation list');
   let ov = await req('GET', BASE + '/overview');
-  assert(ov.status === 200 && ov.text.includes('Boards') && ov.text.includes('Direct messages'), 'overview page separates boards and DMs');
+  assert(ov.status === 200 && (ov.headers.get('content-type') || '').includes('text/html') && ov.text.startsWith('<!doctype') && ov.text.includes('Boards') && ov.text.includes('Direct messages'), 'overview page separates boards and DMs');
 
   // invite page inline script must parse (regression: literal newline in JS string killed enroll button)
   cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });

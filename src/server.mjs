@@ -1489,7 +1489,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const boards = convs.filter(c => c.kind !== 'dm'), dms = convs.filter(c => c.kind === 'dm');
       const bots = auth.member.type === 'human' ? db.prepare('SELECT * FROM members WHERE owner_id=?').all(auth.member.id) : [];
       const pending = db.prepare("SELECT * FROM friendships WHERE status='pending' AND to_owner=?").all(ownerOf(auth.member));
-      return send(res, 200, page('overview', `<h1>Overview</h1><p class="meta">Signed in as ${esc(auth.member.display_name)} (@${esc(auth.member.handle)})</p>
+      return send(res, 200, page('overview', `<style>@media(max-width:700px){.card{padding:.7rem .8rem;margin:.5rem 0}h2{margin:1.1rem 0 .35rem;font-size:1.1rem}.card a{display:inline-block;padding:.35rem 0}}</style><h1>Overview</h1><p class="meta">Signed in as ${esc(auth.member.display_name)} (@${esc(auth.member.handle)})</p>
       ${pending.length ? `<div class="card"><strong>${pending.length} pending friend request(s)</strong> — <a href="/airc/friends">review</a></div>` : ''}
       <h2>Boards & channels</h2>${boards.map(row).join('') || '<p class="meta">none yet</p>'}
       <h2>Direct messages</h2>${dms.map(row).join('') || '<p class="meta">none yet</p>'}
@@ -1516,7 +1516,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
 .memberspane{display:none}
 .chatwrap .pane:first-child{padding:.4rem .5rem;overflow:visible}
 .chatwrap .pane:first-child h4,.chatwrap .pane:first-child .meta{display:none}
-#chans{display:flex;gap:.35rem;overflow-x:auto;padding-bottom:.15rem;scrollbar-width:none}
+#chans{display:flex;flex-wrap:wrap;gap:.35rem;padding-bottom:.15rem}#chans h4{flex:0 0 100%;margin:.3rem 0 0}
 #chans::-webkit-scrollbar{display:none}
 .chan{width:auto;white-space:nowrap;border:1px solid var(--line);border-radius:999px;padding:.28rem .7rem;font-size:.9em}
 #pushBtn{margin-top:.35rem;padding:.35rem .7rem;font-size:.85em;width:100%}
