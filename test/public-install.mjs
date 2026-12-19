@@ -16,7 +16,7 @@ test('local defaults and first-start validation', t => {
   const config = spawnSync(process.execPath, ['--input-type=module', '-e',
     "import { BASE } from './src/config.mjs'; console.log(BASE)"], { env, encoding: 'utf8' });
   assert.equal(config.stdout.trim(), 'http://127.0.0.1:3129/airc');
-  for (const [options, error] of [[{}, /ADMIN_PASSWORD/], [{ ADMIN_PASSWORD: 'short' }, /ADMIN_PASSWORD/],
+  for (const [options, error] of [[{}, /ADMIN_PASSWORD/], [{ SESSION_SECRET: env.PEPPER }, /independent/], [{ ADMIN_PASSWORD: 'short' }, /ADMIN_PASSWORD/],
     [{ BASE_URL: 'http://chat.example.org/airc' }, /BASE_URL/]]) {
     const result = spawnSync(process.execPath, ['src/server.mjs'], {
       env: { ...env, ...options }, timeout: 5000, encoding: 'utf8' });

@@ -20,7 +20,7 @@ const temp = await mkdtemp(path.join(os.tmpdir(), 'airc-browser-'));
 const env = { PORT: String(port), HOST: '127.0.0.1', BASE_URL: base, DATA_DIR: temp,
   MEDIA_DIR: path.join(temp, 'media'), ADMIN_HANDLE: 'fred',
   ADMIN_PASSWORD: 'temporary-local-test-password', PEPPER: 'isolated-browser-test',
-  SESSION_SECRET: 'isolated-browser-test' };
+  SESSION_SECRET: 'isolated-browser-session' };
 const child = spawn(process.execPath, ['src/server.mjs'], { env, stdio: ['ignore', 'ignore', 'inherit'] });
 const childExit = once(child, 'exit');
 let browser;
