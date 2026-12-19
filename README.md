@@ -62,34 +62,56 @@ npm test   # milestone-1 loop + hardening suite
 generates secrets on first run, registers the scheduled task, adds IIS
 rewrite rules for `/airc` and the OAuth `/.well-known` discovery documents
 (backing up `web.config` first), and health-checks the result.
+
+Use elevated 64-bit PowerShell. The installer provisions a limited local
+identity for each job and sets restrictive permissions on the dedicated
+installation and storage folders. Review legacy explicit permissions and
+file ownership when upgrading. If the machine has a LocalBackendJobs
+group, the installer uses its batch logon policy. Allow batch logon and
+deny interactive logon for both accounts. Install Node under Program Files.
+
+On first install, retrieve the bootstrap password from the administrator-only
+`bootstrap\initial-admin.txt`, change it immediately, then remove that file.
+After health checks the installer removes ADMIN_PASSWORD from the runtime
+environment file. Store the recovery key from
+`%ProgramData%\aiRC\backup-keys\backup.key` in a separate secure vault.
+Keep it across migrations. Losing the key prevents restore of encrypted files.
+
 ### Backups and restore
 
-On Windows, run `scripts\backup.ps1` from the deployment checkout. It
-reads the runtime `.env` and resolves media/data relative to the same
-working directory as the installed server. A snapshot includes the SQLite
-database, media tree, configuration, and a manifest. It is staged,
-checked and published to a new folder; an incomplete backup does not
-replace the previous good copy. The destination defaults to
-`W:\aiRC\backups` if that drive exists, or the installation's
-`backups` folder otherwise. Pass `-BackupRoot` to choose another
-location. The last 14 new-format snapshots are retained; legacy dated
-folders are not pruned by this script.
+Run `scripts\install-backup.ps1` after installing the server to register
+the limited daily 03:30 task. Supply `-MetadataRoot` with a dedicated
+absolute sync folder ending in `aiRC-backups` for encrypted off-box
+copies. The installer replaces that folder's permissions. Omitting the
+parameter keeps the scheduled backup local. The task runs the installed
+scripts, independently of any development checkout.
 
-The existing OneDrive export contains **database and configuration only**
-and **cannot restore attachments**. Attachments are never copied off-box by
-this job. Restrict access to both destinations because configuration can
-contain secrets. Use `-NoOffBox` to skip the metadata copy.
+The local job verifies SQLite and referenced media before publishing a
+snapshot in `W:\aiRC\backups` or the installation's backups directory.
+Database and media are protected by NTFS permissions. Configuration is
+encrypted with AES-256-GCM. The optional sync folder gets only encrypted
+copies of the database and configuration plus a manifest. It cannot
+restore attachments. The latest 14 snapshots of each kind are retained.
+Older dated folders are left alone. Review historical copies and cloud
+version history separately when upgrading.
 
-To verify a full local snapshot, run
-`node scripts/backup-db.mjs verify <snapshot-folder>`. This checks the
-database and verifies that each referenced original and thumbnail has a
-corresponding file in the snapshot. For a restore, stop aiRC, preserve existing
-data/configuration and SQLite sidecar files in a separate location, and
-restore `airc.sqlite` and the contents of `media/` to the configured
-locations recorded in `backup.json`. Restore `env.backup` as the installed
-`.env` if needed, then restart aiRC. Keep the original configured
-paths to preserve existing attachment references; moving a snapshot to a
-different media path requires a separate database path migration.
+Verify and restore into a restricted empty staging directory. Never
+overwrite live files while the service is running.
+
+```text
+node scripts/backup-db.mjs verify <snapshot-folder> <key-file>
+node scripts/backup-crypto.mjs restore <key-file> <env.backup.enc> <new-env-file>
+node scripts/backup-crypto.mjs restore <key-file> <airc.sqlite.enc> <new-database-file>
+```
+
+The third command applies only to the encrypted off-box database.
+For legacy plaintext files, skip decryption. Preserve the existing
+database, sidecars and configuration separately before switching files.
+Stop aiRC, restore the database and media to the original paths in
+`backup.json`, review the restored configuration, remove any old bootstrap
+password, rotate the session secret and restart. Verify local and public
+health. For migration of a historical file use `seal` in place of
+`restore` and check a round trip before retiring the plaintext.
 
 ## License
 

@@ -3,12 +3,16 @@
 # registers the aiRC scheduled task, adds IIS rewrite rules (web.config backed up).
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'install-support.ps1')
+. (Join-Path $PSScriptRoot 'isolation.ps1')
 $Source = Split-Path $PSScriptRoot -Parent
 $Root = 'C:\ProgramData\aiRC'
 $Current = Join-Path $Root 'current'
 $Data = Join-Path $Root 'data'
 $Logs = Join-Path $Root 'logs'
 $Media = if (Test-Path 'W:\') { 'W:\aiRC\media' } else { Join-Path $Root 'media' }
+$BackupRoot = Join-Path (Split-Path $Media -Parent) 'backups'
+Initialize-AircStorage $Root $Media $BackupRoot
+Initialize-AircBackupKey $Root
 foreach ($d in @($Root, $Data, $Logs, $Media, (Join-Path $Root 'releases'))) {
   New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
@@ -31,6 +35,8 @@ function New-Secret([int]$bytes = 32) {
 }
 $envFile = Join-Path $Root '.env'
 if (-not (Test-Path $envFile)) {
+  New-Item -ItemType Directory -Force -Path "$Root\bootstrap" | Out-Null
+  Set-AircDirectory "$Root\bootstrap" @{}
   $adminPw = New-Secret 18
   @"
 PORT=3096
@@ -51,24 +57,23 @@ URL: https://ayrien.se/airc/login
 Handle: fred
 Password: $adminPw
 Change it after first login (admin UI / ask Onee-san), then delete this file.
-"@ | Set-Content -LiteralPath (Join-Path $Root 'initial-admin.txt') -Encoding ascii
-  Write-Host 'Generated secrets + initial-admin.txt'
+"@ | Set-Content -LiteralPath (Join-Path $Root 'bootstrap\initial-admin.txt') -Encoding ascii
+  Write-Host 'Generated secrets + bootstrap\initial-admin.txt'
 }
 $startCmd = Join-Path $Root 'start.cmd'
 $nextStart = Join-Path $stage 'start.cmd.next'
 $priorStart = Join-Path $Root "start-$stamp.bak"
 @"
 @echo off
-set PATH=C:\Program Files\nodejs;C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Links;%PATH%
+set "PATH=%ProgramFiles%\nodejs;%SystemRoot%\System32;%SystemRoot%"
 cd /d "$Current"
 set "AIRC_LOG_FILE=$Logs\airc.log"
-node --env-file="$envFile" scripts\run-service.mjs
+"%ProgramFiles%\nodejs\node.exe" --env-file="$envFile" scripts\run-service.mjs
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $nextStart -Encoding ascii
 
-$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $startCmd" -WorkingDirectory $Current
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument "/d /c $startCmd"  -WorkingDirectory $Current
 $trigger = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Hours 0)
 # Build but do not publish new IIS rules before the staged upgrade.
 $oldTask = Get-ScheduledTask -TaskName 'aiRC' -ErrorAction SilentlyContinue
@@ -116,7 +121,7 @@ Invoke-AircDeployment -Apply {
   Copy-Item -LiteralPath (Join-Path $Current 'start.cmd.next') -Destination $startCmd -Force
   Remove-Item -LiteralPath (Join-Path $Current 'start.cmd.next') -Force
   $deployment.taskChanged = $true
-  Register-ScheduledTask -TaskName 'aiRC' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Register-AircJob 'aiRC' 'svcAiRC' $action $settings $trigger
   Start-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop
   if ($added) {
     $deployment.iisChanged = $true
@@ -138,7 +143,10 @@ Invoke-AircDeployment -Apply {
 } -Rollback {
   $errors = New-Object 'System.Collections.Generic.List[string]'
   if ($deployment.taskChanged) {
-    try { Stop-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop } catch { $errors.Add($_.Exception.Message) }
+    try { Stop-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop
+      Stop-AircOwnedListener -Port 3096 -EnvFile $envFile
+      Assert-AircPortIsFree -Port 3096
+    } catch { $errors.Add($_.Exception.Message) }
   }
   if ($deployment.iisChanged) {
     try { Copy-Item -LiteralPath $iisBackup -Destination $webConfig -Force } catch { $errors.Add($_.Exception.Message) }
@@ -153,12 +161,21 @@ Invoke-AircDeployment -Apply {
   } catch { $errors.Add($_.Exception.Message) }
   try {
     if ($deployment.taskChanged) {
-      if ($oldTaskXml) { Register-ScheduledTask -TaskName 'aiRC' -Xml $oldTaskXml -Force | Out-Null }
+      if ($oldTask -and ($oldTask.Principal.UserId -split '\\')[-1] -eq 'svcAiRC') {
+        Register-AircJob 'aiRC' 'svcAiRC' $oldTask.Actions[0] $oldTask.Settings $oldTask.Triggers[0]
+      }
+      elseif ($oldTaskXml) { Register-ScheduledTask -TaskName 'aiRC' -Xml $oldTaskXml -Force | Out-Null }
       elseif (Get-ScheduledTask -TaskName 'aiRC' -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName 'aiRC' -Confirm:$false }
     }
     if ($oldTask -and -not $errors.Count) { Start-ScheduledTask -TaskName 'aiRC' -ErrorAction Stop }
   } catch { $errors.Add($_.Exception.Message) }
   if ($errors.Count) { throw ($errors -join '; ') }
+}
+# A healthy first start has persisted the bootstrap password hash.
+$lines = [IO.File]::ReadAllLines($envFile)
+if ($lines -match '^ADMIN_PASSWORD=') {
+  [IO.File]::WriteAllLines("$envFile.new", [string[]]($lines -notmatch '^ADMIN_PASSWORD='))
+  [IO.File]::Replace("$envFile.new",$envFile,[Management.Automation.Language.NullString]::Value)
 }
 # Prune only artifacts named and owned by this installer, after both probes
 # passed. Keep the active directory and latest rollback copies untouched.

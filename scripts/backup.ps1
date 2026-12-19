@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $envFile = Join-Path $InstallRoot '.env'
 if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) { throw 'aiRC runtime configuration is missing' }
+$env:AIRC_BACKUP_KEY_FILE = Join-Path $InstallRoot 'backup-keys\backup.key'
 $runtime = Join-Path $InstallRoot 'current'
 if (-not $BackupRoot) {
   $BackupRoot = if (Test-Path -LiteralPath 'W:\' -PathType Container) { 'W:\aiRC\backups' } else { Join-Path $InstallRoot 'backups' }
@@ -23,6 +24,8 @@ $arguments = @("--env-file=$envFile", (Join-Path $PSScriptRoot 'backup-db.mjs'),
 if (-not $NoOffBox -and $MetadataRoot) { $arguments += $MetadataRoot }
 Push-Location -LiteralPath $runtime
 try {
-  & node @arguments
+  $node = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+  if (!(Test-Path -LiteralPath $node)) { $node = (Get-Command node.exe -CommandType Application).Source }
+  & $node @arguments
   if ($LASTEXITCODE -ne 0) { throw "aiRC backup failed (exit $LASTEXITCODE)" }
 } finally { Pop-Location }

@@ -29,7 +29,7 @@ function Stop-AircOwnedListener {
   $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object LocalPort -eq $Port)
   foreach ($pid_ in @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)) {
     $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$pid_" -ErrorAction SilentlyContinue
-    if ($proc -and $proc.Name -eq 'node.exe' -and $proc.CommandLine -like "*--env-file=$EnvFile*" -and $proc.CommandLine -like '*src\server.mjs*') {
+    if ($proc -and $proc.Name -eq 'node.exe' -and $proc.CommandLine.Replace('"','') -match ('(?:^|\s)--env-file=' + [regex]::Escape($EnvFile) + '\s+(?:src\\server|scripts\\run-service)\.mjs\s*$')) {
       Stop-Process -Id $pid_ -Force -ErrorAction SilentlyContinue
     }
   }
