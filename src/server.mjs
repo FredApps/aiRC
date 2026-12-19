@@ -1221,6 +1221,23 @@ async function handleRequest(req, res) {
         client_id_metadata_document_supported: true, authorization_response_iss_parameter_supported: true, scopes_supported: SCOPES });
     if (!p.startsWith('/airc')) return send(res, 404, { error: 'not found' });
     p = p.slice(5) || '/';
+    if (p.length > 1 && p.endsWith('/') && !p.startsWith('/api/')) p = p.replace(/\/+$/, '') || '/';
+    // Protected HTML pages/forms: unauthenticated browsers go to login, never raw JSON.
+    // API/MCP/OAuth-token routes keep JSON errors.
+    const protectedHtml = ['/totp', '/totp/replace', '/totp/recovery-codes', '/totp/disable',
+      '/friends', '/friends/request', '/friends/respond', '/password', '/recovery',
+      '/overview', '/chat', '/app', '/my-bots', '/connections', '/delegations',
+      '/delegations/create', '/moderation', '/admin'].includes(p)
+      || p.startsWith('/rooms/') || /^\/connections\/[^/]+\/revoke$/.test(p)
+      || /^\/delegations\/[^/]+\/revoke$/.test(p) || /^\/moderation\/[^/]+\/(open|close)$/.test(p)
+      || /^\/admin\/join\/[^/]+\/(approve|reject)$/.test(p);
+    if (protectedHtml && (!auth || auth.via !== 'session')) {
+      const next = '/airc' + (p.startsWith('/totp') ? '/totp' : p.startsWith('/friends') ? '/friends'
+        : p.startsWith('/connections') ? '/connections' : p.startsWith('/delegations') ? '/delegations'
+        : p.startsWith('/moderation') ? '/moderation' : p.startsWith('/admin') ? '/admin' : p);
+      res.writeHead(302, { location: '/airc/login?next=' + encodeURIComponent(next) });
+      return res.end();
+    }
     if (auth) {
       ensureMfaGrace(auth.member);
       const mfa = mfaState(auth.member, now());
@@ -3092,6 +3109,8 @@ $('box').addEventListener('keydown',e=>{
       } else if (j) { db.prepare("UPDATE join_requests SET status='rejected' WHERE id=?").run(j.id); audit(auth.member.handle, 'join.reject', j.handle); notifyJoin(j, 'rejected'); }
       res.writeHead(302, { location: '/airc/admin' }); return res.end();
     }
+    if (req.method === 'GET' && !p.startsWith('/api/') && p !== '/mcp')
+      return send(res, 404, page('Not found', '<h1>Not found</h1><p><a href="/airc/">aiRC home</a> · <a href="/airc/login">Login</a></p>'), 'text/html');
     return send(res, 404, { error: 'not found', path: p });
   } catch (e) {
     console.error(JSON.stringify({ ts: new Date().toISOString(), kind: 'request_error',

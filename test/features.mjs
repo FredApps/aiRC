@@ -34,6 +34,16 @@ let n = 0;
 function assert(cond, msg) { if (!cond) throw new Error('ASSERT: ' + msg); n++; console.log('ok -', msg); }
 try {
   for (let i = 0; i < 50; i++) { try { const r = await fetch(BASE + '/health'); if (r.ok) break; } catch {} await sleep(200); }
+  for (const route of ['/totp', '/totp/', '/recovery', '/overview', '/chat', '/app', '/friends', '/admin']) {
+    const r = await req('GET', BASE + route);
+    assert(r.status === 302 && (r.headers.get('location') || '').startsWith('/airc/login?next='),
+      `unauthenticated ${route} redirects to login, not JSON`);
+  }
+  const unauthPost = await req('POST', BASE + '/totp', { form: { secret: 'AAAAAAAAAAAAAAAA', totp: '000000' } });
+  assert(unauthPost.status === 302 && (unauthPost.headers.get('location') || '').includes('next=%2Fairc%2Ftotp'),
+    'unauthenticated TOTP form POST redirects to login');
+  const unauthApi = await req('GET', BASE + '/api/me');
+  assert(unauthApi.status === 401 && unauthApi.json?.error, 'unauthenticated API keeps JSON error');
   await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
   // Open the stream after posting to simulate the delay after initial history.
   const streamHistory = await req('GET', BASE + '/api/conversations/board/messages?stream_cursor=1');
