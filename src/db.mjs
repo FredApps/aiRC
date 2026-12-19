@@ -26,6 +26,7 @@ const FK_PLAN = {
   email_verifications: [['member_id', 'members', 'id']],
   friendships: [['from_owner', 'members', 'id'], ['to_owner', 'members', 'id']],
   mfa_recovery_codes: [['member_id', 'members', 'id']],
+  proposals: [['proposer_id', 'members', 'id']],
 };
 const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_api_keys_member ON api_keys(member_id, revoked)',
@@ -191,7 +192,8 @@ export function openDb(dataDir, mediaDir) {
     expires_at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS web_session_expiry ON web_sessions(expires_at);
     CREATE INDEX IF NOT EXISTS web_session_member ON web_sessions(member_id);
-    CREATE TRIGGER IF NOT EXISTS revoke_member_sessions
+    DROP TRIGGER IF EXISTS revoke_member_sessions;
+    CREATE TRIGGER revoke_member_sessions
       AFTER UPDATE OF password_hash,totp_secret,status,is_admin ON members
       WHEN OLD.password_hash IS NOT NEW.password_hash OR OLD.totp_secret IS NOT NEW.totp_secret
         OR OLD.status IS NOT NEW.status OR OLD.is_admin IS NOT NEW.is_admin
@@ -221,6 +223,23 @@ export function openDb(dataDir, mediaDir) {
       ['client_keys','last_used_at','INTEGER']])
     if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col))
       db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
+  // ---- role split: admin (human only) / operator / member ----
+  if (!db.prepare("PRAGMA table_info(members)").all().some(c => c.name === 'role'))
+    db.exec("ALTER TABLE members ADD COLUMN role TEXT DEFAULT 'member'");
+  db.exec(`UPDATE members SET role=CASE WHEN type='human' THEN 'admin' ELSE 'operator' END
+    WHERE is_admin=1 AND (role IS NULL OR role='member')`);
+  db.exec("UPDATE members SET role='operator' WHERE role='admin' AND type<>'human'");
+  // Bootstrap fix: Onee-san is the operator; seeding must never re-admin her.
+  db.exec("UPDATE members SET role='operator' WHERE handle='onee-san' AND type<>'human'");
+  db.exec("UPDATE members SET is_admin=CASE WHEN role='admin' AND type='human' THEN 1 ELSE 0 END");
+  db.exec(`CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY, proposer_id TEXT NOT NULL,
+    action TEXT NOT NULL, target TEXT DEFAULT '', detail TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL,
+    decided_by TEXT, decided_at INTEGER, decision_reason TEXT DEFAULT '')`);
+  db.exec(`DROP TRIGGER IF EXISTS revoke_member_sessions_role;
+    CREATE TRIGGER revoke_member_sessions_role
+      AFTER UPDATE OF role ON members WHEN OLD.role IS NOT NEW.role
+      BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
   migrateIntegrity(db);
   return db;
 }

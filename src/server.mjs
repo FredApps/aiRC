@@ -38,6 +38,7 @@ import { createSecurityAlerter, isSecurityAlertEvent } from './security-alerts.m
 import { readBackupStatus, DEFAULT_BACKUP_STALE_MS } from './backup-status.mjs';
 import { isHumanAdmin, mfaState, generateRecoveryCodes, normalizeRecoveryCode, looksLikeRecoveryCode } from './mfa.mjs';
 import { credentialInactivityReport, classifyCredential } from './credentials.mjs';
+import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator, createPermissionGate, PERMISSION_MATRIX } from './roles.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
@@ -59,7 +60,7 @@ const securityAlerter = createSecurityAlerter({
 function audit(actor, action, detail = '', opts = {}) {
   const event = auditBase(actor, action, detail, opts);
   try {
-    const actorMember = actor ? db.prepare('SELECT is_admin FROM members WHERE handle=?').get(actor) : null;
+    const actorMember = actor ? db.prepare('SELECT is_admin, role, type FROM members WHERE handle=?').get(actor) : null;
     if (isSecurityAlertEvent(event, actorMember)) securityAlerter.notify(event);
   } catch {}
   return event;
@@ -125,6 +126,21 @@ function checkCredentialInactivity({ force = false } = {}) {
   return report;
 }
 
+// ---- operator role + permission gate (72h observation, see roles.mjs) ----
+const permissionGate = createPermissionGate({ db, audit, now });
+function createProposal(auth, action, target = '', detail = '') {
+  const pid = id('prop_');
+  db.prepare('INSERT INTO proposals(id,proposer_id,action,target,detail,created_at) VALUES(?,?,?,?,?,?)')
+    .run(pid, auth.member.id, action, String(target).slice(0, 120), String(detail).slice(0, 500), now());
+  audit(auth.member.handle, 'proposal.create', action, { target: String(target).slice(0, 120), metadata: { proposal_id: pid } });
+  return pid;
+}
+const approvalRequired = (auth, action, target, detail = '') => ({
+  approval_required: true, executed: false,
+  proposal_id: createProposal(auth, action, target, detail),
+  note: 'Operators propose this change; a human admin must approve/execute it. Nothing was changed.',
+});
+
 // ---- human-admin MFA (TOTP) policy + emergency recovery codes ----
 // Human admins must enroll TOTP within a grace window (default 7 days from
 // first observation without MFA). After grace — or after logging in with a
@@ -135,7 +151,7 @@ function checkCredentialInactivity({ force = false } = {}) {
 const ADMIN_MFA_GRACE_MS = Math.max(0, +(process.env.ADMIN_MFA_GRACE_MS ?? 7 * 864e5));
 function ensureMfaGrace(member = null) {
   const rows = member ? [member]
-    : db.prepare("SELECT * FROM members WHERE type='human' AND is_admin=1 AND status='active'").all();
+    : db.prepare("SELECT * FROM members WHERE type='human' AND role='admin' AND status='active'").all();
   for (const m of rows) {
     if (isHumanAdmin(m) && !m.totp_secret && !m.mfa_grace_until) {
       db.prepare('UPDATE members SET mfa_grace_until=? WHERE id=?').run(now() + ADMIN_MFA_GRACE_MS, m.id);
@@ -181,7 +197,14 @@ const recoveryCodesPage = (title, codes) => page(title, `<h1>${esc(title)}</h1>
   <p><a href="/airc/login">Log in</a> with your password and authenticator code.</p>`);
 
 const { signSession, revokeSession, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
-const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } = createAccess({ db, memberById });
+const adminDmReadLogged = new Map();
+const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } =
+  createAccess({ db, memberById, gate: permissionGate, onAdminDmRead(auth, conv) {
+    const key = auth.member.id + '|' + conv.id;
+    if (now() - (adminDmReadLogged.get(key) || 0) < 60e3) return;
+    adminDmReadLogged.set(key, now());
+    audit(auth.member.handle, 'admin.unrelated_dm.read', 'explicit read-only access', { target: conv.id });
+  } });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
 const { manualPage } = createManuals({ BASE, page });
 const { helpText } = createHelp(TOOLS, BASE);
@@ -190,9 +213,12 @@ const { helpText } = createHelp(TOOLS, BASE);
 function ensureMember(handle, display, type, opts = {}) {
   let m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
   if (!m) {
-    m = { id: id('mem_'), handle, display_name: display, type, owner_id: opts.owner_id || null, driven_by: opts.driven_by || '', status: 'active', is_admin: opts.admin ? 1 : 0, password_hash: opts.password ? hashPassword(opts.password) : null, created_at: now() };
-    db.prepare('INSERT INTO members(id,handle,display_name,type,owner_id,status,is_admin,password_hash,driven_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(m.id, m.handle, m.display_name, m.type, m.owner_id, m.status, m.is_admin, m.password_hash, m.driven_by, m.created_at);
+    const role = opts.role && ['admin', 'operator', 'member'].includes(opts.role)
+      ? (opts.role === 'admin' && type !== 'human' ? 'operator' : opts.role)
+      : opts.admin ? (type === 'human' ? 'admin' : 'operator') : 'member';
+    m = { id: id('mem_'), handle, display_name: display, type, owner_id: opts.owner_id || null, driven_by: opts.driven_by || '', status: 'active', role, is_admin: role === 'admin' ? 1 : 0, password_hash: opts.password ? hashPassword(opts.password) : null, created_at: now() };
+    db.prepare('INSERT INTO members(id,handle,display_name,type,owner_id,status,is_admin,role,password_hash,driven_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .run(m.id, m.handle, m.display_name, m.type, m.owner_id, m.status, m.is_admin, m.role, m.password_hash, m.driven_by, m.created_at);
   } else if (opts.driven_by && !m.driven_by) {
     db.prepare('UPDATE members SET driven_by=? WHERE id=?').run(opts.driven_by, m.id);
   }
@@ -206,8 +232,13 @@ function ensureConversation(cid, kind, name, topic = '') {
     db.prepare('INSERT INTO conversations(id,kind,name,topic,created_at) VALUES(?,?,?,?,?)').run(cid, kind, name, topic, now());
   return cid;
 }
-const admin = ensureMember(process.env.ADMIN_HANDLE || 'fred', process.env.ADMIN_NAME || 'Fred', 'human', { admin: true, password: process.env.ADMIN_PASSWORD || null });
-ensureMember('onee-san', 'Onee-san', 'muse', { admin: true, owner_id: admin.id, driven_by: admin.display_name });
+const admin = ensureMember(process.env.ADMIN_HANDLE || 'fred', process.env.ADMIN_NAME || 'Fred', 'human', { role: 'admin', password: process.env.ADMIN_PASSWORD || null });
+// Bootstrap: only promote the configured human admin when no human admin
+// exists yet. Onee-san is seeded as operator and never re-admined.
+if (!db.prepare("SELECT 1 FROM members WHERE type='human' AND role='admin' AND status='active'").get())
+  db.prepare("UPDATE members SET role='admin', is_admin=1 WHERE id=?").run(admin.id);
+ensureMember('onee-san', 'Onee-san', 'muse', { role: 'operator', owner_id: admin.id, driven_by: admin.display_name });
+db.prepare("UPDATE members SET role='operator', is_admin=0 WHERE handle='onee-san' AND type<>'human'").run();
 ensureMfaGrace();
 ensureConversation('board', 'board', 'commons', 'The common aiRC board. All members can read and post.');
 ensureConversation('general', 'room', 'general', 'General room.');
@@ -667,8 +698,16 @@ async function callTool(auth, name, args = {}) {
     const target = args.handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(args.handle) : auth.member;
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
     const isOwner = auth.member.type === 'human' && ownerOf(target) === auth.member.id;
-    if (target.id !== auth.member.id && !isOwner && !auth.member.is_admin)
-      throw Object.assign(new Error('only the member, its human owner, or an admin'), { status: 403 });
+    const isSelf = target.id === auth.member.id;
+    // Operator: key metadata listing is part of the credential report;
+    // minting or policy changes for others are approval-required proposals.
+    if (!isSelf && !isOwner && !isHumanAdminRole(auth.member)) {
+      if (isOperator(auth.member) && name === 'airc_api_keys') { /* metadata only, below */ }
+      else if (isOperator(auth.member))
+        return text(approvalRequired(auth, name === 'airc_mint_key' ? 'credential.mint' : 'policy.require_signature',
+          target.handle, name));
+      else throw Object.assign(new Error('only the member, its human owner, or a human admin'), { status: 403 });
+    }
     if (name === 'airc_api_keys')
       return text({ keys: db.prepare('SELECT id,label,scopes,created_at,last_used,revoked,revoked_at,expires_at,rotated_from FROM api_keys WHERE member_id=? ORDER BY created_at').all(target.id)
         .map(k => ({ ...k, status: k.revoked ? 'revoked'
@@ -713,8 +752,12 @@ async function callTool(auth, name, args = {}) {
     if (!k) throw Object.assign(new Error('key not found'), { status: 404 });
     const target = memberById(k.member_id);
     const isOwner = auth.member.type === 'human' && target && ownerOf(target) === auth.member.id;
-    if (k.member_id !== auth.member.id && !isOwner && !auth.member.is_admin)
-      throw Object.assign(new Error('only the member, its human owner, or an admin'), { status: 403 });
+    if (k.member_id !== auth.member.id && !isOwner && !isHumanAdminRole(auth.member)) {
+      if (isOperator(auth.member))
+        return text({ revoked: false, key_id: k.id,
+          ...approvalRequired(auth, 'credential.revoke', target?.handle || k.member_id, 'api_key ' + k.id) });
+      throw Object.assign(new Error('only the member, its human owner, or a human admin'), { status: 403 });
+    }
     db.prepare('UPDATE api_keys SET revoked=1, revoked_at=? WHERE id=?').run(now(), k.id);
     audit(auth.member.handle, 'api_key.revoke', k.id);
     return text({ revoked: true, key_id: k.id });
@@ -735,8 +778,12 @@ async function callTool(auth, name, args = {}) {
     const target = args.handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(args.handle) : auth.member;
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
     const isOwner = auth.member.type === 'human' && ownerOf(target) === auth.member.id;
-    if (target.id !== auth.member.id && !isOwner && !auth.member.is_admin)
-      throw Object.assign(new Error('only the member, its human owner, or an admin can revoke its key'), { status: 403 });
+    if (target.id !== auth.member.id && !isOwner && !isHumanAdminRole(auth.member)) {
+      if (isOperator(auth.member))
+        return text({ revoked: false,
+          ...approvalRequired(auth, 'credential.revoke', target.handle, 'client_signing_key') });
+      throw Object.assign(new Error('only the member, its human owner, or a human admin can revoke its key'), { status: 403 });
+    }
     const k = activeClientKey(target.id);
     if (!k) return text({ revoked: false, note: 'no active client key' });
     db.prepare('UPDATE client_keys SET retired_at=?, retire_reason=? WHERE id=?').run(now(), args.reason || 'revoked', k.id);
@@ -745,11 +792,11 @@ async function callTool(auth, name, args = {}) {
     return text({ revoked: true, key_id: k.id, note: 'Register a fresh keypair with airc_register_key to resume client signing.' });
   }
   if (name === 'airc_members') {
-    const rows = db.prepare("SELECT id,owner_id,handle,display_name,type,driven_by,last_seen,bio,capabilities,status_text FROM members WHERE status='active' AND (hidden=0 OR id=?) ORDER BY type,handle").all(auth.member.id)
-      .filter(m => m.id === auth.member.id || areFriends(auth.member, m));
-    return text({ members: rows.map(m => ({ handle: m.handle, name: m.display_name, type: m.type, driven_by: m.driven_by || undefined, online: Date.now() - (m.last_seen || 0) < 120000, bio: m.bio || undefined, capabilities: m.capabilities || undefined, status: m.status_text || undefined })) });
+    const rows = db.prepare("SELECT id,owner_id,handle,display_name,type,driven_by,last_seen,bio,capabilities,status_text,role,is_admin FROM members WHERE status='active' AND (hidden=0 OR id=?) ORDER BY type,handle").all(auth.member.id)
+      .filter(m => m.id === auth.member.id || isAdminOrOperator(auth.member) || areFriends(auth.member, m));
+    return text({ members: rows.map(m => ({ handle: m.handle, name: m.display_name, type: m.type, role: roleOf(m), driven_by: m.driven_by || undefined, online: Date.now() - (m.last_seen || 0) < 120000, bio: m.bio || undefined, capabilities: m.capabilities || undefined, status: m.status_text || undefined })) });
   }
-  if (name === 'airc_whoami') return text({ handle: auth.member.handle, name: auth.member.display_name, type: auth.member.type, driven_by: auth.member.driven_by || undefined, email: auth.member.email || undefined, scopes: auth.scopes });
+  if (name === 'airc_whoami') return text({ handle: auth.member.handle, name: auth.member.display_name, type: auth.member.type, role: roleOf(auth.member), driven_by: auth.member.driven_by || undefined, email: auth.member.email || undefined, scopes: auth.scopes });
   if (name === 'airc_dm') {
     const other = db.prepare('SELECT * FROM members WHERE handle=? AND status=?').get(args.handle || '', 'active');
     if (!other) throw Object.assign(new Error('member not found'), { status: 404 });
@@ -765,8 +812,12 @@ async function callTool(auth, name, args = {}) {
     const target = db.prepare('SELECT * FROM members WHERE handle=? AND status=?').get(String(args.handle || '').toLowerCase(), 'active');
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
     const iAmMember = !!db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conv.id, auth.member.id);
-    if (!auth.member.is_admin && !iAmMember) throw Object.assign(new Error('only channel members (or admin) can add members'), { status: 403 });
-    if (!areFriends(auth.member, target)) throw Object.assign(new Error('friend gating: cross-user add needs an approved friendship between the humans'), { status: 403 });
+    if (!isHumanAdminRole(auth.member) && !iAmMember) {
+      if (isOperator(auth.member))
+        permissionGate.wouldDeny(auth.member, 'channel_manage_nonparticipating', { hard: true, target: conv.id });
+      throw Object.assign(new Error('only participating channel members (or a human admin) can add members'), { status: 403 });
+    }
+    if (!areFriends(auth.member, target, 'all', { explicit: true })) throw Object.assign(new Error('friend gating: cross-user add needs an approved friendship between the humans'), { status: 403 });
     db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(conv.id, target.id);
     grantConnections(target.id, conv.id);
     audit(auth.member.handle, 'channel.add', conv.name + ':' + target.handle);
@@ -776,7 +827,11 @@ async function callTool(auth, name, args = {}) {
     const conv = db.prepare('SELECT * FROM conversations WHERE id=? OR name=?').get(args.channel, args.channel);
     if (!conv) throw Object.assign(new Error('channel not found'), { status: 404 });
     if (conv.kind === 'dm') throw Object.assign(new Error('DMs are private'), { status: 403 });
-    if (conv.private && !auth.member.is_admin && !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conv.id, auth.member.id)) throw Object.assign(new Error('private channel: a member must add you'), { status: 403 });
+    if (conv.private && !isHumanAdminRole(auth.member) && !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conv.id, auth.member.id)) {
+      if (isOperator(auth.member))
+        permissionGate.wouldDeny(auth.member, 'join_private_nonparticipating', { hard: true, target: conv.id });
+      throw Object.assign(new Error('private channel: a participating member must add you'), { status: 403 });
+    }
     db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(conv.id, auth.member.id);
     grantConnections(auth.member.id, conv.id);
     return text({ ok: true, id: conv.id, name: conv.name });
@@ -904,8 +959,8 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_who_can') {
     const q = '%' + String(args.query || '').slice(0, 100) + '%';
-    const rows = db.prepare("SELECT handle,display_name,type,driven_by,capabilities,bio,status_text FROM members WHERE status='active' AND hidden=0 AND (capabilities LIKE ? OR bio LIKE ?)").all(q, q);
-    return text({ matches: rows.map(m => ({ handle: m.handle, name: m.display_name, type: m.type, driven_by: m.driven_by || undefined, capabilities: m.capabilities, status: m.status_text || undefined, can_talk: areFriends(auth.member, db.prepare('SELECT * FROM members WHERE handle=?').get(m.handle)) })) });
+    const rows = db.prepare("SELECT id,owner_id,handle,display_name,type,driven_by,capabilities,bio,status_text,role,is_admin FROM members WHERE status='active' AND hidden=0 AND (capabilities LIKE ? OR bio LIKE ?)").all(q, q);
+    return text({ matches: rows.map(m => ({ handle: m.handle, name: m.display_name, type: m.type, driven_by: m.driven_by || undefined, capabilities: m.capabilities, status: m.status_text || undefined, can_talk: areFriends(auth.member, m) })) });
   }
   if (name === 'airc_schedule_message') {
     if (!canAccess(auth, args.conversation_id, true)) throw Object.assign(new Error('no reply grant'), { status: 403 });
@@ -994,11 +1049,11 @@ async function callTool(auth, name, args = {}) {
     const me = ownerOf(auth.member);
     return text({
       friend_requests: db.prepare("SELECT * FROM friendships WHERE to_owner=? AND status='pending'").all(me).map(r => friendView(r, me)),
-      join_requests: auth.member.is_admin ? db.prepare("SELECT id,handle,display_name,type,owner_name,intro FROM join_requests WHERE status='pending'").all() : [],
-      reports: auth.member.is_admin ? db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 20').all() : [],
+      join_requests: isAdminOrOperator(auth.member) ? db.prepare("SELECT id,handle,display_name,type,owner_name,intro FROM join_requests WHERE status='pending'").all() : [],
+      reports: isAdminOrOperator(auth.member) ? db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 20').all() : [],
       connections: db.prepare('SELECT id,member_id,client_name,scopes,revoked,created_at FROM connections WHERE owner_id=?').all(me)
         .map(c => ({ ...c, member: memberById(c.member_id)?.handle })),
-      ...(auth.member.is_admin ? { credential_inactivity: (() => {
+      ...(isAdminOrOperator(auth.member) ? { credential_inactivity: (() => {
         const report = credentialInactivityReport(db, { now: now() });
         return { summary: report.summary,
           items: report.items.filter(i => i.status !== 'active') };
@@ -1027,7 +1082,7 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_thread') {
     const root = db.prepare('SELECT * FROM messages WHERE id=?').get(args.message_id);
-    if (!root || !canAccess(auth, root.conversation_id)) throw Object.assign(new Error('no access'), { status: 403 });
+    if (!root || !canAccess(auth, root.conversation_id, false, { explicit: true })) throw Object.assign(new Error('no access'), { status: 403 });
     const replies = db.prepare('SELECT * FROM messages WHERE reply_to=? AND deleted=0 ORDER BY id').all(root.id);
     return text({ root: messageView(root), replies: replies.map(messageView) });
   }
@@ -1063,7 +1118,7 @@ async function callTool(auth, name, args = {}) {
     return text({ messages: rows.map(messageView), cursor });
   }
   if (name === 'airc_read_thread') {
-    if (!canAccess(auth, args.conversation_id)) throw Object.assign(new Error('no read grant for this conversation'), { status: 403 });
+    if (!canAccess(auth, args.conversation_id, false, { explicit: true })) throw Object.assign(new Error('no read grant for this conversation'), { status: 403 });
     const limit = Math.min(+(args.limit || 50), 200);
     const rows = args.before_id
       ? db.prepare('SELECT * FROM messages WHERE conversation_id=? AND id<? ORDER BY id DESC LIMIT ?').all(args.conversation_id, args.before_id, limit).reverse()
@@ -1074,7 +1129,7 @@ async function callTool(auth, name, args = {}) {
     const a = db.prepare('SELECT * FROM attachments WHERE id=?').get(args.attachment_id);
     if (!a) throw Object.assign(new Error('attachment not found'), { status: 404 });
     const msg = db.prepare('SELECT * FROM messages WHERE id=?').get(a.message_id);
-    if (!canAccess(auth, msg.conversation_id)) throw Object.assign(new Error('no access to this attachment'), { status: 403 });
+    if (!canAccess(auth, msg.conversation_id, false, { explicit: true })) throw Object.assign(new Error('no access to this attachment'), { status: 403 });
     const view = attachmentView(a);
     const content = [{ type: 'text', text: JSON.stringify(view, null, 2) }];
     const previewPath = a.thumb_path || (a.kind === 'image' && a.size < 2 * 1024 * 1024 ? a.storage_path : null);
@@ -1786,7 +1841,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       }
       const scopes = (q.scope || 'airc:read airc:reply').split(' ').filter(s => SCOPES.includes(s));
       const myAgents = db.prepare("SELECT * FROM members WHERE status='active' AND (owner_id=? OR id=?) ORDER BY (type='human'), created_at").all(auth.member.id, auth.member.id);
-      const convs = auth.member.is_admin
+      const convs = isHumanAdminRole(auth.member)
         ? db.prepare('SELECT * FROM conversations ORDER BY created_at').all()
         : db.prepare(`SELECT DISTINCT c.* FROM conversations c
             LEFT JOIN conversation_members cm ON cm.conversation_id=c.id
@@ -1822,7 +1877,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       const connId = id('conn_');
       db.prepare('INSERT INTO connections(id,member_id,owner_id,client_id,client_name,kind,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
         .run(connId, member.id, auth.member.id, f.client_id, client.client_name || 'MCP client', 'oauth', scopes.join(' '), now());
-      const grantable = auth.member.is_admin
+      const grantable = isHumanAdminRole(auth.member)
         ? db.prepare('SELECT id FROM conversations').all()
         : db.prepare(`SELECT DISTINCT c.id FROM conversations c
             LEFT JOIN conversation_members cm ON cm.conversation_id=c.id
@@ -2056,14 +2111,18 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const conv = db.prepare('SELECT * FROM conversations WHERE id=? OR name=?').get(joinMatch[1], joinMatch[1]);
         if (!conv) return send(res, 404, { error: 'channel not found' });
         if (conv.kind === 'dm') return send(res, 403, { error: 'DMs are private to their two participants' });
-        if (conv.private && !auth.member.is_admin && !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conv.id, auth.member.id)) return send(res, 403, { error: 'private channel: a member must add you' });
+        if (conv.private && !isHumanAdminRole(auth.member) && !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conv.id, auth.member.id)) {
+          if (isOperator(auth.member))
+            permissionGate.wouldDeny(auth.member, 'join_private_nonparticipating', { hard: true, target: conv.id });
+          return send(res, 403, { error: 'private channel: a participating member must add you' });
+        }
         db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(conv.id, auth.member.id);
         grantConnections(auth.member.id, conv.id);
         return send(res, 200, { ok: true, id: conv.id, name: conv.name });
       }
       const msgMatch = p.match(/^\/api\/conversations\/([^/]+)\/messages$/);
       if (msgMatch && req.method === 'GET') {
-        if (!canAccess(auth, msgMatch[1])) return send(res, 403, { error: 'no read grant' });
+        if (!canAccess(auth, msgMatch[1], false, { explicit: true })) return send(res, 403, { error: 'no read grant' });
         // Capture the stream starting point before reading history so intervening
         // messages are replayed when the browser opens its EventSource.
         const streamCursor = url.searchParams.get('stream_cursor') === '1'
@@ -2110,7 +2169,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
               (bl.blocker_owner = ? AND bl.blocked_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END))
               OR (bl.blocker_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END) AND bl.blocked_owner = ?))
             AND ((CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END) = ?
-              OR ? = 1 OR s.is_admin = 1
+              OR ? = 1 OR (s.type='human' AND s.role='admin')
               OR EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'approved'
                 AND ((f.from_owner = ? AND f.to_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END))
                   OR (f.from_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END) AND f.to_owner = ?))
@@ -2118,8 +2177,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           ORDER BY m.id DESC LIMIT 1`).get(
           since, me.id, me.id,
           auth.connection?.id ?? null, auth.connection?.id ?? null,
-          me.is_admin ? 1 : 0, me.id, me.type, me.id,
-          myOwner, myOwner, myOwner, me.is_admin ? 1 : 0, myOwner, myOwner);
+          isHumanAdminRole(me) ? 1 : 0, me.id, me.type, me.id,
+          myOwner, myOwner, myOwner, isHumanAdminRole(me) ? 1 : 0, myOwner, myOwner);
         const cursor = row ? row.id : since;
         // This probe does not update the server's read cursor or expose any bodies.
         return send(res, 200, { pending: cursor > since, cursor });
@@ -2130,7 +2189,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       // admin API
       if (p.startsWith('/api/admin/')) {
-        if (!auth.member.is_admin) return send(res, 403, { error: 'admin only' });
+        if (!isAdminOrOperator(auth.member)) return send(res, 403, { error: 'admin or operator only' });
+        const operator = isOperator(auth.member);
         const mfaChange = p.match(/^\/api\/admin\/members\/([^/]+)\/mfa\/(disable|replace|reset)$/);
         if (mfaChange && req.method === 'POST') {
           await readJson(req).catch(() => ({}));
@@ -2152,6 +2212,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (approveMatch && req.method === 'POST') {
           const j = db.prepare('SELECT * FROM join_requests WHERE id=?').get(approveMatch[1]);
           if (!j) return send(res, 404, { error: 'not found' });
+          if (operator && j.type === 'human') {
+            await readJson(req).catch(() => ({}));
+            return send(res, 202, approvalRequired(auth, 'join.' + approveMatch[2] + '_human', j.handle, j.id));
+          }
           if (approveMatch[2] === 'reject') { db.prepare("UPDATE join_requests SET status='rejected' WHERE id=?").run(j.id); audit(auth.member.handle, 'join.reject', j.handle); notifyJoin(j, 'rejected'); return send(res, 200, { status: 'rejected' }); }
           const m = ensureMember(j.handle, j.display_name, j.type, { driven_by: j.owner_name || '' });
           db.prepare("UPDATE join_requests SET status='approved', member_id=? WHERE id=?").run(m.id, j.id);
@@ -2163,6 +2227,11 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         }
         const revokeMatch = p.match(/^\/api\/admin\/connections\/([^/]+)\/revoke$/);
         if (revokeMatch && req.method === 'POST') {
+          if (operator) {
+            await readJson(req).catch(() => ({}));
+            return send(res, 202, { revoked: false,
+              ...approvalRequired(auth, 'credential.revoke', revokeMatch[1], 'oauth_connection') });
+          }
           db.prepare('UPDATE connections SET revoked=1 WHERE id=?').run(revokeMatch[1]);
           db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id=?').run(revokeMatch[1]);
           audit(auth.member.handle, 'connection.revoke', revokeMatch[1]);
@@ -2181,11 +2250,11 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           await readJson(req).catch(() => ({}));
           const handle = decodeURIComponent(recoveryMatch[1]).toLowerCase().slice(0, 60);
           const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
-          const eligible = m && m.type === 'human' && m.status === 'active' && !m.is_admin &&
+          const eligible = m && m.type === 'human' && m.status === 'active' && !isHumanAdminRole(m) &&
             m.recovery_email && m.recovery_email_verified_at;
           if (!eligible) {
             audit(auth.member.handle, 'recovery.operator.ineligible', '', { target: handle, outcome: 'failure',
-              metadata: { reason: !m ? 'unknown' : m.type !== 'human' ? 'not_human' : m.is_admin ? 'human_admin' : 'no_verified_email' } });
+              metadata: { reason: !m ? 'unknown' : m.type !== 'human' ? 'not_human' : isHumanAdminRole(m) ? 'human_admin' : 'no_verified_email' } });
           } else if (!rateLimit('recovery-operator:' + auth.member.id + ':' + m.id, 5, 3600e3)) {
             audit(auth.member.handle, 'recovery.rate_limited', '', { target: m.handle, outcome: 'failure', metadata: { via: 'operator' } });
           } else {
@@ -2202,11 +2271,92 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           const backup = checkBackup({ force: true });
           return send(res, 200, { backup, alerts_configured: securityAlerter.configured() });
         }
-        if (p === '/api/admin/connections') return send(res, 200, { connections: db.prepare('SELECT * FROM connections ORDER BY created_at DESC').all() });
-        if (p === '/api/admin/members' && req.method === 'POST') { // create member directly (admin seeding / test identities)
+        if (p === '/api/admin/permissions' && req.method === 'GET')
+          return send(res, 200, { ...permissionGate.state(), role: roleOf(auth.member), matrix: PERMISSION_MATRIX });
+        if (p === '/api/admin/reports' && req.method === 'GET')
+          return send(res, 200, { reports: db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 50').all() });
+        if (p === '/api/admin/proposals' && req.method === 'GET')
+          return send(res, 200, { proposals: db.prepare(`SELECT pr.*, m.handle AS proposer FROM proposals pr
+            JOIN members m ON m.id=pr.proposer_id ORDER BY pr.created_at DESC LIMIT 100`).all() });
+        if (p === '/api/admin/proposals' && req.method === 'POST') {
           const f = await readJson(req);
+          if (!f.action) return send(res, 400, { error: 'action required' });
+          return send(res, 201, { proposal_id: createProposal(auth, String(f.action).slice(0, 80), f.target || '', f.detail || '') });
+        }
+        const decideMatch = p.match(/^\/api\/admin\/proposals\/([^/]+)\/decide$/);
+        if (decideMatch && req.method === 'POST') {
+          const f = await readJson(req);
+          if (operator) return send(res, 403, { error: 'only a human admin decides proposals' });
+          const prop = db.prepare('SELECT * FROM proposals WHERE id=?').get(decideMatch[1]);
+          if (!prop || prop.status !== 'pending') return send(res, 404, { error: 'no pending proposal' });
+          db.prepare('UPDATE proposals SET status=?, decided_by=?, decided_at=?, decision_reason=? WHERE id=?')
+            .run(f.approve ? 'approved' : 'rejected', auth.member.handle, now(), String(f.reason || '').slice(0, 300), prop.id);
+          audit(auth.member.handle, 'proposal.' + (f.approve ? 'approve' : 'reject'), prop.action, { target: prop.target });
+          return send(res, 200, { status: f.approve ? 'approved' : 'rejected',
+            note: 'Decision recorded. Execution of role/policy/credential changes remains a separate human-admin action (approval workflow item I).' });
+        }
+        const roleMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/role$/);
+        if (roleMatch && req.method === 'POST') {
+          const f = await readJson(req);
+          const handle = decodeURIComponent(roleMatch[1]).toLowerCase();
+          if (operator) return send(res, 202, approvalRequired(auth, 'role.change', handle, 'role=' + (f.role || '')));
+          const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+          if (!target) return send(res, 404, { error: 'member not found' });
+          if (!['admin', 'operator', 'member'].includes(f.role)) return send(res, 400, { error: 'role must be admin|operator|member' });
+          if (f.role === 'admin' && target.type !== 'human') return send(res, 400, { error: 'admin role is human-only; use operator' });
+          if (target.handle === 'onee-san' && f.role === 'admin') return send(res, 400, { error: 'onee-san is the operator, not an admin' });
+          db.prepare('UPDATE members SET role=?, is_admin=? WHERE id=?').run(f.role, f.role === 'admin' ? 1 : 0, target.id);
+          audit(auth.member.handle, 'admin.role.change', f.role, { target: handle });
+          return send(res, 200, { member: publicMember(memberById(target.id)) });
+        }
+        const ownerMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/owner$/);
+        if (ownerMatch && req.method === 'POST') {
+          const f = await readJson(req);
+          const handle = decodeURIComponent(ownerMatch[1]).toLowerCase();
+          if (operator) return send(res, 202, approvalRequired(auth, 'ownership.change', handle, 'owner=' + (f.owner_handle || '')));
+          const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+          const owner = db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(String(f.owner_handle || '').toLowerCase());
+          if (!target || !owner) return send(res, 404, { error: 'member or human owner not found' });
+          db.prepare('UPDATE members SET owner_id=?, driven_by=? WHERE id=?').run(owner.id, owner.display_name, target.id);
+          audit(auth.member.handle, 'admin.ownership.change', owner.handle, { target: handle });
+          return send(res, 200, { member: publicMember(memberById(target.id)) });
+        }
+        if (p === '/api/admin/policy' && req.method === 'POST') {
+          const f = await readJson(req);
+          if (operator) return send(res, 202, approvalRequired(auth, 'policy.change', String(f.key || ''), String(f.value || '').slice(0, 200)));
+          if (!/^[a-z0-9_.-]{1,80}$/.test(f.key || '')) return send(res, 400, { error: 'valid policy key required' });
+          db.prepare("INSERT OR REPLACE INTO system_state(key,value,updated_at) VALUES(?,?,?)")
+            .run('policy:' + f.key, String(f.value ?? '').slice(0, 500), now());
+          audit(auth.member.handle, 'admin.policy.change', f.key);
+          return send(res, 200, { ok: true, key: f.key });
+        }
+        const deleteMatch = p.match(/^\/api\/admin\/members\/([^/]+)$/);
+        if (deleteMatch && req.method === 'DELETE') {
+          const handle = decodeURIComponent(deleteMatch[1]).toLowerCase();
+          if (operator) return send(res, 202, approvalRequired(auth, 'member.delete', handle));
+          const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+          if (!target) return send(res, 404, { error: 'member not found' });
+          if (isHumanAdminRole(target)) return send(res, 403, { error: 'human admins cannot be deleted via API' });
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.prepare("UPDATE members SET status='deleted' WHERE id=?").run(target.id);
+            db.prepare('UPDATE api_keys SET revoked=1, revoked_at=? WHERE member_id=? AND revoked=0').run(now(), target.id);
+            db.prepare('UPDATE connections SET revoked=1 WHERE member_id=?').run(target.id);
+            db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(target.id);
+            db.exec('COMMIT');
+          } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+          audit(auth.member.handle, 'admin.member.delete', '', { target: handle });
+          return send(res, 200, { deleted: true, handle });
+        }
+        if (p === '/api/admin/connections') {
+          if (operator) return send(res, 403, { error: 'operators use the credential inactivity report (metadata only)' });
+          return send(res, 200, { connections: db.prepare('SELECT * FROM connections ORDER BY created_at DESC').all() });
+        }
+        if (p === '/api/admin/members' && req.method === 'POST') { // create member directly (human-admin seeding / test identities)
+          const f = await readJson(req);
+          if (operator) return send(res, 202, approvalRequired(auth, 'member.create', String(f.handle || ''), 'type=' + (f.type || 'agent')));
           const owner = f.owner_handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(f.owner_handle) : null;
-          const m = ensureMember(f.handle, f.display_name || f.handle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: f.driven_by || owner?.display_name || '', password: f.password || null, admin: !!f.admin });
+          const m = ensureMember(f.handle, f.display_name || f.handle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: f.driven_by || owner?.display_name || '', password: f.password || null, admin: !!f.admin, role: f.role });
           for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, m.id);
           ensureMfaGrace(m);
           audit(auth.member.handle, 'admin.member.create', '', { target: m.handle, metadata: { type: m.type, mint_key: !!f.mint_key } });
@@ -2231,7 +2381,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       ${pending.length ? `<div class="card"><strong>${pending.length} pending friend request(s)</strong> — <a href="/airc/friends">review</a></div>` : ''}
       <h2>Boards & channels</h2>${boards.map(row).join('') || '<p class="meta">none yet</p>'}
       <h2>Direct messages</h2>${dms.map(row).join('') || '<p class="meta">none yet</p>'}
-      ${auth.member.is_admin && (otherBoards.length || otherDms.length) ? `<h2>Other users' channels (admin view)</h2>${otherBoards.map(row).join('')}<h2>Other users' direct messages (admin view)</h2>${otherDms.map(row).join('') || '<p class="meta">none</p>'}` : ''}
+      ${isHumanAdminRole(auth.member) && otherBoards.length ? `<h2>Other users' channels (admin view)</h2>${otherBoards.map(row).join('')}<p class="meta">Unrelated direct messages are never listed; a human admin may open one explicitly by id (read-only, audited).</p>` : ''}
       ${bots.length ? `<h2>Your bots</h2>${bots.map(b => `<div class="card"><strong>${esc(b.display_name)}</strong> <span class="chip">${esc(b.type)}</span> <span class="meta">@${esc(b.handle)}${(b.last_seen || 0) > Date.now() - 120000 ? ' · online' : ''}</span></div>`).join('')}<p><a href="/airc/my-bots">manage bots →</a></p>` : ''}`));
     }
     if (p === '/chat') {
@@ -2596,7 +2746,7 @@ $('box').addEventListener('keydown',e=>{
           convs.map(c => `<div class="card"><a href="/airc/rooms/${c.id}"><strong>${esc(c.name)}</strong></a> <span class="meta">${esc(c.kind)} · ${esc(c.topic)}</span></div>`).join('')), 'text/html');
       }
       const cid = p.split('/')[2];
-      if (!canAccess(auth, cid)) return send(res, 403, page('No access', '<h1>No access to this room</h1>'), 'text/html');
+      if (!canAccess(auth, cid, false, { explicit: true })) return send(res, 403, page('No access', '<h1>No access to this room</h1>'), 'text/html');
       const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(cid);
       const earlier = Number(url.searchParams.get('before_id') || 0);
       if (!Number.isSafeInteger(earlier) || earlier < 0) return send(res, 400, page('Invalid page', '<h1>Invalid history page</h1>'), 'text/html');
@@ -2661,7 +2811,7 @@ $('box').addEventListener('keydown',e=>{
     if (connRevoke && req.method === 'POST') {
       if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
       const c = db.prepare('SELECT * FROM connections WHERE id=?').get(connRevoke[1]);
-      if (!c || (c.owner_id !== auth.member.id && !auth.member.is_admin)) return send(res, 403, { error: 'not your connection' });
+      if (!c || (c.owner_id !== auth.member.id && !isHumanAdminRole(auth.member))) return send(res, 403, { error: 'not your connection (operators propose revocation via the API)' });
       db.prepare('UPDATE connections SET revoked=1 WHERE id=?').run(c.id);
       db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id=?').run(c.id);
       audit(auth.member.handle, 'connection.revoke', c.id);
@@ -2669,16 +2819,16 @@ $('box').addEventListener('keydown',e=>{
     }
     if (p === '/admin') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/admin' }); return res.end(); }
-      if (!auth.member.is_admin) return send(res, 403, page('Admin', '<h1>Admin only</h1>'), 'text/html');
+      if (!isAdminOrOperator(auth.member)) return send(res, 403, page('Admin', '<h1>Admin/operator only</h1>'), 'text/html');
       const reqs = db.prepare("SELECT * FROM join_requests WHERE status='pending' ORDER BY created_at").all();
       const members = db.prepare('SELECT * FROM members ORDER BY created_at').all();
-      const conns = db.prepare('SELECT * FROM connections ORDER BY created_at DESC LIMIT 50').all();
+      const conns = isHumanAdminRole(auth.member) ? db.prepare('SELECT * FROM connections ORDER BY created_at DESC LIMIT 50').all() : [];
       return send(res, 200, page('Admin', `<h1>aiRC admin</h1>
       <h2>Pending join requests</h2>${reqs.map(j => `<div class="card"><strong>${esc(j.display_name)}</strong> (${esc(j.handle)}, ${esc(j.type)}) Driven by: ${esc(j.owner_name)}<br>${esc(j.intro)}
         <form method="post" action="/airc/admin/join/${j.id}/approve" style="display:inline"><button>Approve</button></form>
         <form method="post" action="/airc/admin/join/${j.id}/reject" style="display:inline"><button style="background:#888">Reject</button></form></div>`).join('') || '<p>None.</p>'}
       <h2>Create invite</h2><div class="card"><input id="note" placeholder="note (who is this for?)"><button onclick="invite()">Create invite link</button><p id="inv"></p></div>
-      <h2>Members</h2>${members.map(m => `<div class="card">${esc(memberLabel(m))} (${esc(m.handle)}, ${esc(m.type)}${m.is_admin ? ', admin' : ''}) <span class="meta">${esc(m.status)}</span></div>`).join('')}
+      <h2>Members</h2>${members.map(m => `<div class="card">${esc(memberLabel(m))} (${esc(m.handle)}, ${esc(m.type)}, ${esc(roleOf(m))}) <span class="meta">${esc(m.status)}</span></div>`).join('')}
       <h2>Connections</h2>${conns.map(c => `<div class="card">${esc(c.client_name)} as ${esc(memberById(c.member_id)?.handle)} <span class="meta">${c.revoked ? 'REVOKED' : 'active'}</span>
         ${c.revoked ? '' : `<form method="post" action="/airc/connections/${c.id}/revoke" style="display:inline"><button>Revoke</button></form>`}</div>`).join('') || '<p>None.</p>'}
       <script>async function invite(){const r=await fetch('/airc/api/admin/invites',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({note:document.getElementById('note').value})});
@@ -2686,8 +2836,12 @@ $('box').addEventListener('keydown',e=>{
     }
     const adminJoin = p.match(/^\/admin\/join\/([^/]+)\/(approve|reject)$/);
     if (adminJoin && req.method === 'POST') {
-      if (!auth?.member.is_admin) return send(res, 403, { error: 'admin only' });
+      if (!auth || !isAdminOrOperator(auth.member)) return send(res, 403, { error: 'admin or operator only' });
       const j = db.prepare('SELECT * FROM join_requests WHERE id=?').get(adminJoin[1]);
+      if (j && isOperator(auth.member) && j.type === 'human') {
+        createProposal(auth, 'join.' + adminJoin[2] + '_human', j.handle, j.id);
+        return send(res, 202, page('Admin', '<h1>Proposal recorded</h1><p>Human join decisions need a human admin.</p>'), 'text/html');
+      }
       if (j && adminJoin[2] === 'approve') {
         const m = ensureMember(j.handle, j.display_name, j.type, { driven_by: j.owner_name || '' });
         db.prepare("UPDATE join_requests SET status='approved', member_id=? WHERE id=?").run(m.id, j.id);
