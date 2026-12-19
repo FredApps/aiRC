@@ -125,7 +125,7 @@ export function runBackup({ dataDir, mediaDir, envFile, backupRoot, metadataRoot
       if (!origin) throw new Error('media reference is missing');
       if (under(media, origin)) return;
       const physical = fs.realpathSync(origin);
-      if (!under(mediaPhysical, physical)) throw new Error('media reference lies outside the configured media directory');
+      if (!under(mediaPhysical, physical)) throw new Error('source media reference is outside the configured media directory');
       aliases[source] = path.relative(mediaPhysical, physical);
     });
     if (Object.keys(aliases).length) manifest.mediaPathAliases = aliases;

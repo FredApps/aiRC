@@ -105,7 +105,13 @@ test('Windows wrapper backs up configured media using the installed working dire
   fs.writeFileSync(path.join(installRoot, '.env'), 'DATA_DIR="' + relData + '"\nMEDIA_DIR="' + relMedia + '"\n');
   const proc = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', path.resolve('scripts/backup.ps1'),
     '-InstallRoot', installRoot, '-BackupRoot', f.backupRoot, '-NoOffBox'], { encoding: 'utf8', env });
-  assert.equal(proc.status, 0, proc.error || proc.stderr);
+  if (proc.status !== 0) {
+    const probe = spawnSync(process.execPath, ['--env-file=' + path.join(installRoot, '.env'), '-e',
+      'console.log(JSON.stringify({ cwd: process.cwd(), data: process.env.DATA_DIR, media: process.env.MEDIA_DIR }))'],
+    { cwd: current, encoding: 'utf8', env });
+    assert.fail((proc.error || proc.stderr) + '\nSynthetic configuration: ' + probe.stdout +
+      '\nSynthetic media expected: ' + f.mediaDir);
+  }
   const snapshot = path.join(f.backupRoot, fs.readdirSync(f.backupRoot)[0]);
   fs.rmSync(f.mediaDir, { recursive: true });
   assert.equal(verifySnapshot(snapshot).mediaReferences, 3);
