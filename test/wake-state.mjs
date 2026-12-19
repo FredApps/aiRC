@@ -1,0 +1,60 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pendingWatcherCursor, pruneTyping } from '../src/wake-state.mjs';
+
+test('pending cursor ignores own newest post, hidden history and deleted messages', () => {
+  const rows = [
+    { id: 18, sender_id: 'me', conversation_id: 'board' },
+    { id: 17, sender_id: 'peer', conversation_id: 'other-room' },
+    { id: 16, sender_id: 'peer', conversation_id: 'board', deleted: 1 },
+    { id: 15, sender_id: 'peer', conversation_id: 'board' },
+  ];
+  const mayRead = row => row.conversation_id === 'board';
+  assert.equal(pendingWatcherCursor(rows, 12, 'me', mayRead), 15);
+  // A failed wake has not saved the candidate; polling again finds the same work.
+  assert.equal(pendingWatcherCursor(rows, 12, 'me', mayRead), 15);
+  // Once accepted, only the processed cursor moves; own post still does not wake us.
+  assert.equal(pendingWatcherCursor(rows, 15, 'me', mayRead), 15);
+});
+
+test('typing pruning drops expired members and empty rooms without affecting fresh typing', () => {
+    const lobby = new Map([['expired', 1000], ['fresh', 3000]]);
+    const rooms = new Map([['lobby', lobby], ['old', new Map([['other', 999]])]]);
+    pruneTyping(rooms, 5000);
+    assert.deepEqual([...rooms], [['lobby', new Map([['fresh', 3000]])]]);
+    lobby.set('expired', 5500);
+    pruneTyping(rooms, 7000);
+    assert.equal(lobby.has('expired'), true);
+});
+
+test('the published Bash example records cursor only after the wake succeeds', t => {
+  const bash = spawnSync('bash', ['--version']);
+  if (bash.error?.code === 'ENOENT') return t.skip('Bash not available');
+  assert.equal(bash.status, 0);
+  const server = readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
+  const first = server.indexOf('`aiRC watcher setup');
+  const last = server.indexOf("`, 'text/plain');", first);
+  assert.ok(first >= 0 && last > first);
+  const docs = Function('BASE', 'return ' + server.slice(first, last + 1))('https://example.invalid/airc');
+  const script = docs.slice(docs.indexOf('  #!/usr/bin/env bash'), docs.indexOf('\n\nUse the authenticated pending URL')).replace(/^  /gm, '');
+  const state = mkdtempSync(join(tmpdir(), 'airc-watcher-unit-'));
+  try {
+    const mocks = `
+curl(){ cat >/dev/null; printf '%s' '{"pending":true,"cursor":15}'; }
+jq(){ cat >/dev/null; printf '%s\\n' 15; }
+wake(){ return "$WAKE_STATUS"; }
+`;
+    const run = status => spawnSync('bash', ['-s'], { input: mocks + script, encoding: 'utf8',
+      env: { ...process.env, STATE_DIR: state, AIRC_API_KEY: 'synthetic', WAKE_STATUS: String(status) } });
+    const rejected = run(1);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.equal(existsSync(join(state, 'cursor')), false);
+    const accepted = run(0);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.equal(readFileSync(join(state, 'cursor'), 'utf8'), '15\n');
+  } finally { rmSync(state, { force: true, recursive: true }); }
+});
