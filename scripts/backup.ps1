@@ -1,20 +1,28 @@
-# aiRC nightly backup: consistent SQLite copy (VACUUM INTO via node) + media mirror + env.
-# Target: W:\aiRC\backups\YYYY-MM-DD (keeps 14 days). Restore: stop task aiRC, copy
-# airc.sqlite over C:\ProgramData\aiRC\data\airc.sqlite, media over W:\aiRC\media, .env over
-# C:\ProgramData\aiRC\.env, start task.
+# Nightly aiRC backup. Node reads the same runtime configuration as the server.
+[CmdletBinding()]
+param(
+  [string]$InstallRoot = (Join-Path $env:ProgramData 'aiRC'),
+  [string]$BackupRoot,
+  [string]$MetadataRoot,
+  [switch]$NoOffBox
+)
 $ErrorActionPreference = 'Stop'
-$stamp = Get-Date -Format 'yyyy-MM-dd'
-$dest = "W:\aiRC\backups\$stamp"
-New-Item -ItemType Directory -Force $dest | Out-Null
-node "$env:OneDrive\projects\airc\scripts\backup-db.mjs" "$dest\airc.sqlite"
-if ($LASTEXITCODE -ne 0) { throw 'db backup failed' }
-Copy-Item 'C:\ProgramData\aiRC\.env' "$dest\env.backup" -Force
-robocopy 'W:\aiRC\media' "$dest\media" /MIR /NFL /NDL /NJH /NJS | Out-Null
-Get-ChildItem 'W:\aiRC\backups' -Directory | Sort-Object Name -Descending | Select-Object -Skip 14 | Remove-Item -Recurse -Force
-# off-box copy: OneDrive syncs this away from the server
-$off = "$env:OneDrive\aiRC-backups\$stamp"
-New-Item -ItemType Directory -Force $off | Out-Null
-Copy-Item "$dest\airc.sqlite" $off -Force
-Copy-Item "$dest\env.backup" $off -Force
-Get-ChildItem "$env:OneDrive\aiRC-backups" -Directory | Sort-Object Name -Descending | Select-Object -Skip 14 | Remove-Item -Recurse -Force
-Write-Output "backup ok: $dest (+ off-box OneDrive copy)" 
+$envFile = Join-Path $InstallRoot '.env'
+if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) { throw 'aiRC runtime configuration is missing' }
+$runtime = Join-Path $InstallRoot 'current'
+if (-not $BackupRoot) {
+  $BackupRoot = if (Test-Path -LiteralPath 'W:\' -PathType Container) { 'W:\aiRC\backups' } else { Join-Path $InstallRoot 'backups' }
+}
+if (-not $NoOffBox -and -not $MetadataRoot -and $env:OneDrive -and (Test-Path -LiteralPath $env:OneDrive -PathType Container)) {
+  $MetadataRoot = Join-Path $env:OneDrive 'aiRC-backups'
+}
+$BackupRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BackupRoot)
+if ($MetadataRoot) { $MetadataRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($MetadataRoot) }
+$envFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($envFile)
+$arguments = @("--env-file=$envFile", (Join-Path $PSScriptRoot 'backup-db.mjs'), 'snapshot', $BackupRoot, $envFile)
+if (-not $NoOffBox -and $MetadataRoot) { $arguments += $MetadataRoot }
+Push-Location -LiteralPath $runtime
+try {
+  & node @arguments
+  if ($LASTEXITCODE -ne 0) { throw "aiRC backup failed (exit $LASTEXITCODE)" }
+} finally { Pop-Location }
