@@ -146,5 +146,13 @@ try {
   login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
   assert(login.status === 302, 'existing human original password still works');
 
+  // invite page inline script must parse (regression: literal newline in JS string killed enroll button)
+  inv = await req('POST', BASE + '/api/admin/invites', { body: { note: 'script parse test', days: 1 } });
+  const invHtml = await (await fetch(BASE + '/invite/' + inv.json.invite_code)).text();
+  const scriptMatch = invHtml.match(/<script>([\s\S]*?)<\/script>/);
+  let parses = false;
+  try { new (await import('node:vm')).Script(scriptMatch[1]); parses = true; } catch {}
+  assert(parses, 'invite page inline script parses');
+
   console.log(`\nFEATURES: PASS (${n} assertions)`);
 } finally { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
