@@ -33,6 +33,46 @@ function assert(cond, msg) { if (!cond) throw new Error('ASSERT: ' + msg); n++; 
 try {
   for (let i = 0; i < 50; i++) { try { const r = await fetch(BASE + '/health'); if (r.ok) break; } catch {} await sleep(200); }
   await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
+  // Open the stream after posting to simulate the delay after initial history.
+  const streamHistory = await req('GET', BASE + '/api/conversations/board/messages?stream_cursor=1');
+  assert(streamHistory.status === 200 && streamHistory.json.stream_cursor === 0,
+    'empty chat history provides a zero stream cursor');
+  const streamUrl = BASE + '/api/stream?since_id=' + streamHistory.json.stream_cursor;
+  async function nextStreamMessage(lastEventId) {
+    const headers = { cookie };
+    if (lastEventId !== undefined) headers['Last-Event-ID'] = lastEventId;
+    const r = await fetch(streamUrl, { headers, signal: AbortSignal.timeout(5000) });
+    assert(r.ok && r.headers.get('content-type') === 'text/event-stream', 'chat stream opens');
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('chat stream ended before delivering a message');
+        pending += decoder.decode(value, { stream: true });
+        let boundary;
+        while ((boundary = pending.indexOf('\n\n')) !== -1) {
+          const event = pending.slice(0, boundary);
+          pending = pending.slice(boundary + 2);
+          if (!/^event: message$/m.test(event)) continue;
+          const id = event.match(/^id: (\d+)$/m)?.[1];
+          const message = JSON.parse(event.match(/^data: (.+)$/m)[1]);
+          assert(id === String(message.id), 'SSE event ID matches the chat message');
+          return message;
+        }
+      }
+    } finally {
+      await reader.cancel();
+    }
+  }
+  await req('POST', BASE + '/api/conversations/board/messages', { body: { body: 'during chat handoff' } });
+  const handoff = await nextStreamMessage();
+  assert(handoff.body === 'during chat handoff', 'stream replays posts after the history cursor');
+  await req('POST', BASE + '/api/conversations/board/messages', { body: { body: 'during disconnect' } });
+  const resumed = await nextStreamMessage(handoff.id);
+  assert(resumed.body === 'during disconnect', 'Last-Event-ID overrides the original history cursor on reconnect');
+
   const keys = {};
   for (const who of ['alice', 'bob', 'carol']) {
     await req('POST', BASE + '/api/admin/members', { body: { handle: who, display_name: who, type: 'human', password: who + '-pass-12345' } });
