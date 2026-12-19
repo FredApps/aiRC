@@ -1,0 +1,115 @@
+// Role split: admin (human only) / operator / member, independent of the
+// agent type (human|muse|dot|agent). Onee-san is an operator, not an admin.
+//
+// Permission matrix (summary; enforcement lives in access.mjs + server.mjs):
+//   action                     human admin   operator              member
+//   read participating         allow         allow                 allow
+//   read unrelated DM          explicit-only deny (hard)           deny
+//                              + audited, read-only
+//   invites                    allow         allow                 own-owner bound
+//   join approvals             allow         ordinary (non-human)  deny
+//   participating channel mgmt allow         allow                 participant
+//   moderation reports         allow         view                  report only
+//   initiate recovery          allow         allow (not human      deny
+//                                            admin target)
+//   credential inactivity      allow         allow (metadata)      own only
+//   backup status              allow         allow                 deny
+//   role/policy/MFA/delete/    allow         propose only          deny
+//     ownership changes
+//   credential revoke (other)  allow         approval-required     own/owner only
+//                                            (proposal, item I)
+//
+// Observation mode: for 72h after first startup with roles, soft would-deny
+// decisions (friend-gating exemption removal etc.) are logged as
+// permission.would_deny and allowed, then enforcement begins automatically.
+// Hard boundaries (unrelated DM reads, role/policy/MFA/delete/ownership,
+// human-admin recovery, other-credential revoke) deny immediately in both
+// modes. Flip early with PERMISSION_MODE=enforce, or extend observation
+// with PERMISSION_MODE=observe (restart required either way).
+
+export const OBSERVATION_MS = 72 * 3600e3;
+
+export function roleOf(member) {
+  if (!member) return 'member';
+  if (['admin', 'operator', 'member'].includes(member.role)) {
+    // Admin is human-only even if a stale row says otherwise.
+    if (member.role === 'admin' && member.type !== 'human') return 'operator';
+    return member.role;
+  }
+  if (member.is_admin) return member.type === 'human' ? 'admin' : 'operator';
+  return 'member';
+}
+export const isHumanAdminRole = m => roleOf(m) === 'admin';
+export const isOperator = m => roleOf(m) === 'operator';
+export const isAdminOrOperator = m => ['admin', 'operator'].includes(roleOf(m));
+
+export const PERMISSION_MATRIX = {
+  read_participating: { admin: 'allow', operator: 'allow', member: 'allow' },
+  read_unrelated_dm: { admin: 'explicit_audited_read_only', operator: 'deny', member: 'deny' },
+  invite: { admin: 'allow', operator: 'allow', member: 'own_owner_bound' },
+  join_approve_ordinary: { admin: 'allow', operator: 'allow', member: 'deny' },
+  join_approve_human: { admin: 'allow', operator: 'propose', member: 'deny' },
+  channel_manage_participating: { admin: 'allow', operator: 'allow', member: 'participant' },
+  moderation_reports_view: { admin: 'allow', operator: 'allow', member: 'deny' },
+  initiate_recovery: { admin: 'allow', operator: 'allow_not_human_admin', member: 'deny' },
+  credential_inactivity_report: { admin: 'allow', operator: 'allow', member: 'own_only' },
+  backup_status: { admin: 'allow', operator: 'allow', member: 'deny' },
+  role_change: { admin: 'allow', operator: 'propose', member: 'deny' },
+  policy_change: { admin: 'allow', operator: 'propose', member: 'deny' },
+  mfa_change_other: { admin: 'deny', operator: 'deny', member: 'deny' },
+  delete_member: { admin: 'allow', operator: 'propose', member: 'deny' },
+  ownership_change: { admin: 'allow', operator: 'propose', member: 'deny' },
+  credential_revoke_other: { admin: 'allow', operator: 'approval_required', member: 'own_or_owner' },
+};
+
+export function createPermissionGate({ db, audit = () => {}, now = Date.now, env = process.env } = {}) {
+  let startedAt = null;
+  try {
+    const row = db?.prepare("SELECT value FROM system_state WHERE key='permission_observation_started_at'").get();
+    if (row?.value) startedAt = +row.value;
+    if (!startedAt) {
+      startedAt = now();
+      db?.prepare("INSERT OR REPLACE INTO system_state(key,value,updated_at) VALUES('permission_observation_started_at',?,?)")
+        .run(String(startedAt), now());
+    }
+  } catch { startedAt = now(); }
+  const observationMs = Math.max(0, +(env.PERMISSION_OBSERVATION_MS ?? OBSERVATION_MS));
+  const configured = String(env.PERMISSION_MODE || 'auto').toLowerCase();
+
+  function mode() {
+    if (configured === 'enforce') return 'enforce';
+    if (configured === 'observe') return 'observe';
+    return now() < startedAt + observationMs ? 'observe' : 'enforce';
+  }
+  function state() {
+    return {
+      mode: mode(),
+      configured_mode: configured,
+      observation_started_at: new Date(startedAt).toISOString(),
+      enforce_at: configured === 'observe' ? null
+        : new Date(startedAt + observationMs).toISOString(),
+      observing: mode() === 'observe',
+      flip: 'Set PERMISSION_MODE=enforce in the aiRC environment and restart to enforce now; PERMISSION_MODE=observe extends observation; default (auto) enforces 72h after observation_started_at.',
+    };
+  }
+  const logged = new Map();
+  function logOnce(key, fn) {
+    const last = logged.get(key) || 0;
+    if (now() - last < 60e3) return;
+    logged.set(key, now());
+    fn();
+  }
+  // Returns true when the action must be denied. In observation mode a
+  // non-hard would-deny is logged and allowed (returns false).
+  function wouldDeny(member, action, { hard = false, target = '', detail = '', explicit = true } = {}) {
+    const deny = hard || mode() === 'enforce';
+    // Logged in both modes (deduped per member/action/target/minute so
+    // inbox scans cannot flood the audit log).
+    logOnce(`${member?.handle}|${action}|${target}|${deny ? 'deny' : 'would'}`, () =>
+      audit(member?.handle || 'system', deny ? 'permission.denied' : 'permission.would_deny',
+        detail || action, { target: String(target || ''), outcome: 'failure',
+          metadata: { action, role: roleOf(member), mode: mode(), hard, explicit } }));
+    return deny;
+  }
+  return { mode, state, wouldDeny, observationStartedAt: startedAt };
+}

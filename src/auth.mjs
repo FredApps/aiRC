@@ -1,5 +1,6 @@
 // aiRC authentication: session cookies, API keys, OAuth access tokens.
 import crypto from 'node:crypto';
+import { roleOf } from './roles.mjs';
 
 export function createAuth({ db, sha, now, sessionSecret }) {
   const digest = token => crypto.createHmac('sha256', sessionSecret).update(token).digest('hex');
@@ -54,7 +55,7 @@ export function createAuth({ db, sha, now, sessionSecret }) {
     const key = sessionKey(req);
     const sess = key && db.prepare('SELECT member_id, mfa_recovery FROM web_sessions WHERE digest=? AND expires_at>?').get(key, now());
     const m = memberById(sess?.member_id);
-    if (m?.status === 'active') return { member: m, scopes: ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', ...(m.is_admin ? ['admin'] : [])], via: 'session', connection: null, mfaRecovery: !!sess.mfa_recovery };
+    if (m?.status === 'active') return { member: m, scopes: ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', ...(roleOf(m) === 'admin' ? ['admin'] : roleOf(m) === 'operator' ? ['operator'] : [])], via: 'session', connection: null, mfaRecovery: !!sess.mfa_recovery };
     return null;
   }
   return { signSession, revokeSession, memberById, resolveAuth };
