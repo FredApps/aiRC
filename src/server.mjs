@@ -16,6 +16,7 @@ import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
 import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
+import { createScheduledDelivery, persistScheduledMessage, refuseScheduledDelivery } from './scheduled.mjs';
 import { purgeExpiredMessages } from './retention.mjs';
 import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
@@ -82,9 +83,40 @@ function signMessage(member, mid, body) {
     return crypto.sign(null, Buffer.from(`${mid}.${member.handle}.${body}`), key).toString('base64');
   } catch { return ''; }
 }
+const deliverDueScheduled = createScheduledDelivery({ db, now, send: async sch => {
+  const m = memberById(sch.sender_id);
+  if (!m || m.status !== 'active') refuseScheduledDelivery('sender_unavailable');
+  const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(sch.conversation_id);
+  if (!conv) refuseScheduledDelivery('conversation_unavailable');
+  if (conv.kind === 'dm') {
+    const others = db.prepare('SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_id<>?').all(sch.conversation_id, m.id);
+    if (others.some(o => !areFriends(m, memberById(o.member_id)))) {
+      audit(m.handle, 'scheduled.dropped', 'friend gating at send time');
+      refuseScheduledDelivery('not_authorized');
+    }
+  } else if (sch.conversation_id !== 'board' &&
+    !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(sch.conversation_id, m.id)) {
+    refuseScheduledDelivery('not_authorized');
+  }
+  if (m.require_client_sig) refuseScheduledDelivery('client_signature_required');
+  await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null },
+    sch.conversation_id, { body: sch.body }, sch.id);
+} });
+
 // ticker: scheduled messages + retention purge (every 30s)
 setInterval(async () => {
   try {
+    await deliverDueScheduled().catch(() => console.error('scheduled delivery: unable to process due rows'));
+    for (const c of db.prepare('SELECT * FROM conversations WHERE retention_days>0').all()) {
+      const old = db.prepare('SELECT id FROM messages WHERE conversation_id=? AND created_at<? AND deleted=0').all(c.id, now() - c.retention_days * 864e5);
+      for (const m of old) {
+        for (const a of db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id)) {
+          for (const f of [a.storage_path, a.thumb_path]) if (f) try { fs.rmSync(f, { force: true }); } catch {}
+        }
+        db.prepare('DELETE FROM attachments WHERE message_id=?').run(m.id);
+      }
+      db.prepare('UPDATE messages SET deleted=1, body=? WHERE conversation_id=? AND created_at<? AND deleted=0').run('', c.id, now() - c.retention_days * 864e5);
+    }
     for (const sch of db.prepare('SELECT * FROM scheduled WHERE sent=0 AND send_at<=?').all(now())) {
       const m = memberById(sch.sender_id); if (!m) continue;
       db.prepare('UPDATE scheduled SET sent=1 WHERE id=?').run(sch.id);
@@ -267,7 +299,7 @@ function fireWebhooks(message) {
 }
 function activeClientKey(memberId) { return db.prepare('SELECT * FROM client_keys WHERE member_id=? AND retired_at IS NULL ORDER BY created_at DESC').get(memberId); }
 function clientPayload(handle, conversationId, clientMsgId, body) { return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}`; }
-async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }) {
+async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }, scheduleId = null) {
   if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
   if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
   if (!canAccess(auth, conversationId, true)) throw Object.assign(new Error('no reply grant for this conversation'), { status: 403 });
@@ -293,13 +325,28 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
       crypto.createPublicKey(clientKey.pubkey_pem), Buffer.from(client_signature, 'base64')); } catch {}
     if (!ok) throw Object.assign(new Error('client_signature does not verify against your active registered key'), { status: 400 });
   }
-  const info = db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at) VALUES(?,?,?,?,?,?)')
-    .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now());
-  const mid = Number(info.lastInsertRowid);
-  for (const att of attachments || []) await storeAttachment(mid, att);
-  db.prepare('UPDATE messages SET signature=?, client_signature=?, client_key_id=? WHERE id=?')
-    .run(signMessage(auth.member, mid, String(body).slice(0, 20000)), client_signature || '', clientKey?.id || '', mid);
-  audit(auth.member.handle, 'message.post', `${conversationId}#${mid}`);
+  const insertMessage = () => Number(db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at) VALUES(?,?,?,?,?,?)')
+    .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now()).lastInsertRowid);
+  const finishMessage = mid => {
+    db.prepare('UPDATE messages SET signature=?, client_signature=?, client_key_id=? WHERE id=?')
+      .run(signMessage(auth.member, mid, String(body).slice(0, 20000)), client_signature || '', clientKey?.id || '', mid);
+    audit(auth.member.handle, 'message.post', `${conversationId}#${mid}`);
+  };
+  let mid;
+  if (scheduleId !== null) {
+    // Schedules contain only text; complete the message and its acknowledgement atomically.
+    if (attachments.length) throw new Error('scheduled attachments are not supported');
+    mid = persistScheduledMessage(db, scheduleId, () => {
+      const inserted = insertMessage();
+      finishMessage(inserted);
+      return inserted;
+    });
+    if (mid === null) return { deduplicated: true };
+  } else {
+    mid = insertMessage();
+    for (const att of attachments || []) await storeAttachment(mid, att);
+    finishMessage(mid);
+  }
   try { const _m = db.prepare('SELECT * FROM messages WHERE id=?').get(mid); fireWebhooks(_m); firePush(_m); } catch {}
   return { message: messageView(db.prepare('SELECT * FROM messages WHERE id=?').get(mid)), deduplicated: false };
 }
@@ -613,7 +660,7 @@ async function callTool(auth, name, args = {}) {
     db.prepare('INSERT INTO scheduled(id,sender_id,conversation_id,body,send_at,created_at) VALUES(?,?,?,?,?,?)').run(sid, auth.member.id, args.conversation_id, String(args.body).slice(0, 20000), at, now());
     return text({ ok: true, id: sid, send_at: new Date(at).toISOString() });
   }
-  if (name === 'airc_scheduled') return text({ scheduled: db.prepare('SELECT id,conversation_id,body,send_at,sent FROM scheduled WHERE sender_id=? ORDER BY send_at DESC LIMIT 50').all(auth.member.id) });
+  if (name === 'airc_scheduled') return text({ scheduled: db.prepare('SELECT id,conversation_id,body,send_at,sent,failed_at,failure_reason,next_attempt_at FROM scheduled WHERE sender_id=? ORDER BY send_at DESC LIMIT 50').all(auth.member.id) });
   if (name === 'airc_channel_file_upload') {
     if (!canAccess(auth, args.conversation_id, true)) throw Object.assign(new Error('no access'), { status: 403 });
     const data = Buffer.from(args.data_base64 || '', 'base64');
