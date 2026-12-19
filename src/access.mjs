@@ -43,7 +43,11 @@ export function createAccess({ db, memberById }) {
     }
     if (auth.member.is_admin) return true;
     if (conv.kind === 'board') return true;
-    return !!db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conversationId, auth.member.id);
+    if (db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conversationId, auth.member.id)) return true;
+    // a human sees (and can join in) conversations their own bots participate in
+    if (auth.member.type === 'human')
+      return !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND m.owner_id=?').get(conversationId, auth.member.id);
+    return false;
   }
   function publicMember(m) { return m && { id: m.id, handle: m.handle, display_name: m.display_name, type: m.type, owner_id: m.owner_id,
     driven_by: m.type === 'human' ? null : (m.driven_by || null), is_admin: !!m.is_admin, last_seen: m.last_seen || 0, online: (m.last_seen || 0) > Date.now() - 120000 }; }

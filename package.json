@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "test": "node test/milestone1.mjs && node test/hardening.mjs && node test/features.mjs && node --test test/doorbell.mjs"
+    "test": "node test/milestone1.mjs && node test/hardening.mjs && node test/features.mjs && node --test test/browser-push.mjs"
   },
   "type": "module",
   "version": "0.2.0",
