@@ -1,7 +1,118 @@
 // aiRC database: open + schema + migrations (node:sqlite, zero-dep).
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+
+// ---- integrity repair / foreign keys (Operator PR A) ----
+// SQLite historically allowed NULL in a TEXT PRIMARY KEY column, so a legacy
+// api_keys row can have no identifier at all: it still authenticates by
+// key_hash but cannot be listed/revoked by id. Repair assigns a fresh
+// key_<hex> identifier in place; key_hash, member, scopes and every other
+// value are preserved, so the credential itself keeps working unchanged.
+const FK_PLAN = {
+  api_keys: [['member_id', 'members', 'id']],
+  reset_tokens: [['member_id', 'members', 'id']],
+  client_keys: [['member_id', 'members', 'id']],
+  connections: [['member_id', 'members', 'id'], ['owner_id', 'members', 'id']],
+  oauth_codes: [['connection_id', 'connections', 'id']],
+  oauth_tokens: [['connection_id', 'connections', 'id']],
+  connection_grants: [['connection_id', 'connections', 'id'], ['conversation_id', 'conversations', 'id']],
+  conversation_members: [['conversation_id', 'conversations', 'id'], ['member_id', 'members', 'id']],
+  webhooks: [['member_id', 'members', 'id']],
+  push_subs: [['member_id', 'members', 'id']],
+  invites: [['used_by', 'members', 'id'], ['created_by', 'members', 'id'], ['owner_id', 'members', 'id']],
+  friendships: [['from_owner', 'members', 'id'], ['to_owner', 'members', 'id']],
+};
+const INDEX_PLAN = [
+  'CREATE INDEX IF NOT EXISTS idx_api_keys_member ON api_keys(member_id, revoked)',
+  'CREATE INDEX IF NOT EXISTS idx_reset_tokens_member ON reset_tokens(member_id, expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_invites_expiry ON invites(expires_at, used_by)',
+  'CREATE INDEX IF NOT EXISTS idx_connections_member ON connections(member_id, revoked)',
+  'CREATE INDEX IF NOT EXISTS idx_oauth_tokens_connection ON oauth_tokens(connection_id, revoked)',
+  'CREATE INDEX IF NOT EXISTS idx_conversation_members_member ON conversation_members(member_id)',
+  'CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id)',
+  'CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id)',
+  'CREATE INDEX IF NOT EXISTS idx_friendships_from ON friendships(from_owner, status)',
+  'CREATE INDEX IF NOT EXISTS idx_friendships_to ON friendships(to_owner, status)',
+  'CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled(sent, send_at)',
+  'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit(created_at, action)',
+];
+const qident = n => '"' + String(n).replaceAll('"', '""') + '"';
+
+export function checkDbIntegrity(db) {
+  const integrity = db.prepare('PRAGMA integrity_check').all().map(r => Object.values(r)[0]);
+  const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+  return { ok: integrity.length === 1 && integrity[0] === 'ok' && fkViolations.length === 0, integrity, fkViolations };
+}
+
+function repairApiKeyIdentifiers(db) {
+  const broken = db.prepare("SELECT rowid AS rid FROM api_keys WHERE id IS NULL OR TRIM(id)=''").all();
+  const taken = new Set(db.prepare('SELECT id FROM api_keys WHERE id IS NOT NULL').all().map(r => r.id));
+  for (const { rid } of broken) {
+    let candidate;
+    do { candidate = 'key_' + crypto.randomBytes(12).toString('hex'); } while (taken.has(candidate));
+    taken.add(candidate);
+    db.prepare('UPDATE api_keys SET id=? WHERE rowid=?').run(candidate, rid);
+  }
+  return broken.length;
+}
+
+// Rebuild one table with the same columns/defaults/uniques plus foreign keys
+// and NOT NULL primary keys. No-op when the FKs already match, so reopening
+// a migrated database changes nothing (idempotent).
+function rebuildWithForeignKeys(db, table, fks) {
+  const have = new Set(db.prepare(`PRAGMA foreign_key_list(${qident(table)})`).all()
+    .map(f => `${f.from}->${f.table}.${f.to}`));
+  if (fks.every(([from, ref, to]) => have.has(`${from}->${ref}.${to}`))) return false;
+  const cols = db.prepare(`PRAGMA table_info(${qident(table)})`).all();
+  if (!cols.length) return false;
+  const uniques = new Set();
+  for (const idx of db.prepare(`PRAGMA index_list(${qident(table)})`).all()) {
+    if (!idx.unique || idx.origin !== 'u') continue;
+    const parts = db.prepare(`PRAGMA index_info(${qident(idx.name)})`).all();
+    if (parts.length === 1) uniques.add(parts[0].name);
+  }
+  const pkCols = cols.filter(c => c.pk).sort((a, b) => a.pk - b.pk);
+  const defs = cols.map(c => {
+    let d = `${qident(c.name)} ${c.type || 'TEXT'}`;
+    if (pkCols.length === 1 && c.pk) d += ' NOT NULL PRIMARY KEY';
+    else if (c.notnull || c.pk) d += ' NOT NULL';
+    if (uniques.has(c.name)) d += ' UNIQUE';
+    if (c.dflt_value !== null && c.dflt_value !== undefined) d += ` DEFAULT ${c.dflt_value}`;
+    return d;
+  });
+  if (pkCols.length > 1) defs.push(`PRIMARY KEY(${pkCols.map(c => qident(c.name)).join(',')})`);
+  for (const [from, ref, to] of fks)
+    defs.push(`FOREIGN KEY(${qident(from)}) REFERENCES ${qident(ref)}(${qident(to)})`);
+  const extra = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name=? AND sql IS NOT NULL AND type IN ('index','trigger')").all(table).map(r => r.sql);
+  const names = cols.map(c => qident(c.name)).join(',');
+  const tmp = `__airc_new_${table}`;
+  db.exec(`DROP TABLE IF EXISTS ${qident(tmp)}`);
+  db.exec(`CREATE TABLE ${qident(tmp)}(${defs.join(',')})`);
+  db.exec(`INSERT INTO ${qident(tmp)}(${names}) SELECT ${names} FROM ${qident(table)}`);
+  db.exec(`DROP TABLE ${qident(table)}`);
+  db.exec(`ALTER TABLE ${qident(tmp)} RENAME TO ${qident(table)}`);
+  for (const sql of extra) db.exec(sql);
+  return true;
+}
+
+function migrateIntegrity(db) {
+  db.exec('PRAGMA foreign_keys=OFF');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      repairApiKeyIdentifiers(db);
+      for (const [table, fks] of Object.entries(FK_PLAN)) rebuildWithForeignKeys(db, table, fks);
+      for (const sql of INDEX_PLAN) db.exec(sql);
+      const check = checkDbIntegrity(db);
+      if (!check.ok)
+        throw new Error('aiRC database integrity check failed: ' + JSON.stringify(check).slice(0, 500));
+      db.exec('COMMIT');
+    } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+  } finally { db.exec('PRAGMA foreign_keys=ON'); }
+}
 
 export function openDb(dataDir, mediaDir) {
   fs.mkdirSync(dataDir, { recursive: true }); fs.mkdirSync(mediaDir, { recursive: true });
@@ -80,5 +191,6 @@ export function openDb(dataDir, mediaDir) {
       WHEN OLD.password_hash IS NOT NEW.password_hash OR OLD.totp_secret IS NOT NEW.totp_secret
         OR OLD.status IS NOT NEW.status OR OLD.is_admin IS NOT NEW.is_admin
       BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
+  migrateIntegrity(db);
   return db;
 }
