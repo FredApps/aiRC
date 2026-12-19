@@ -163,6 +163,35 @@ try {
   assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === afterBoard.json.message.id,
     'inbox finds the reply beyond a candidate page of unrelated board messages');
 
+  // ---- unread status and digest agree for ordinary room activity ----
+  const unreadIds = [];
+  for (let i = 0; i < 12; i++) {
+    const note = await mcp(keys.bob, 'airc_dm', {
+      handle: 'alice-bot', body: 'Unread note ' + i, client_msg_id: 'feat-digest-note-' + i
+    });
+    unreadIds.push(note.json.message.id);
+  }
+  const digestDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    digestDb.prepare(`WITH RECURSIVE batch(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<205)
+      INSERT INTO messages(conversation_id,sender_id,body,created_at)
+      SELECT m.conversation_id,m.sender_id,'Recent unrelated room activity',m.created_at
+      FROM messages m CROSS JOIN batch WHERE m.id=?`).run(secretId);
+  } finally { digestDb.close(); }
+  const unreadStatus = await mcp(keys.alice, 'airc_status');
+  assert(unreadStatus.json.unread === 12, 'status counts only unread inbox messages');
+  const digest = await mcp(keys.alice, 'airc_digest');
+  assert(digest.json.unread === 12 && digest.json.latest.length === 10
+    && digest.json.latest.map(m => m.id).join() === unreadIds.slice(-10).reverse().join()
+    && digest.json.latest[0].preview === 'Unread note 11', 'digest finds newest ten eligible previews behind unrelated activity');
+  inbox = await mcp(keys.alice, 'airc_inbox');
+  assert(inbox.json.messages.length === 12, 'status and digest do not consume inbox messages');
+  const caughtUp = await mcp(keys.alice, 'airc_status');
+  const emptyDigest = await mcp(keys.alice, 'airc_digest');
+  assert(caughtUp.json.unread === 0 && emptyDigest.json.unread === 0 && !emptyDigest.json.latest.length,
+    'status and digest report zero unread after inbox advances');
+
   // ---- forgot password: generic response, no enumeration ----
   cookie = '';
   let fg = await req('GET', BASE + '/forgot');
