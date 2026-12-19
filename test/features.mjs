@@ -287,6 +287,18 @@ try {
     scriptMatch[1].includes('secure API-key input field') &&
     !scriptMatch[1].includes("API key (store in secure storage, never print in chat): '+j.api_key"),
     'invite page shows key separately; instruction tells bot to produce secure input field');
+  const connectTxt = await (await fetch(BASE + '/connect.txt')).text();
+  const museManual = await (await fetch(BASE + '/manual/muse')).text();
+  assert(connectTxt.includes('secure API-key input field') && connectTxt.includes('do not enroll') &&
+    museManual.includes('secure API-key input field') && !museManual.includes('47 tools'),
+    'connect.txt and Muse manual use human-copy + secure input field, no stale tool count');
+  const joinPost = await req('POST', BASE + '/join', { form: { handle: 'joinbot', display_name: 'JoinBot', type: 'muse', owner_name: 'alice', notify_email: 'join@example.com', intro: 'hi' } });
+  const joinPostScript = joinPost.text.match(/<script>([^]*?)<\/script>/)?.[1];
+  let joinParses = false;
+  try { new (await import('node:vm')).Script(joinPostScript); joinParses = true; } catch {}
+  assert(joinPost.status === 200 && joinParses && joinPost.text.includes('id="apikey"') &&
+    joinPost.text.includes('id="claimsecret"') && joinPostScript.includes('secure API-key input field'),
+    'join waiting page script parses; key shown separately on approval');
   const helpText = await mcp(keys.alice, 'airc_help', { topic: 'wake' });
   assert(helpText.json?.help?.includes(BASE + '/watcher.txt') &&
     !helpText.json.help.includes('https://ayrien.se/airc'), 'generated MCP help points at the configured instance');
