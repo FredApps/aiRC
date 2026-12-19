@@ -1,7 +1,20 @@
 # aiRC installer for Windows/IIS. Stages source, verifies readiness, and restores a previous release on failure.
 # Copies source to C:\ProgramData\aiRC\current, generates secrets on first run,
 # registers the aiRC scheduled task, adds IIS rewrite rules (web.config backed up).
+param([string]$BaseUrl)
 $ErrorActionPreference = 'Stop'
+# Validate the public health target before creating accounts or changing ACLs.
+$envFile = 'C:\ProgramData\aiRC\.env'
+if (Test-Path -LiteralPath $envFile) {
+  $configured = @(Get-Content -LiteralPath $envFile | Where-Object { $_ -cmatch '^BASE_URL=' })
+  if ($configured.Count -ne 1) { throw 'Set one BASE_URL in the installed .env' }
+  $existing = ($configured[0] -replace '^BASE_URL=', '').Trim().Trim('"').Trim("'").TrimEnd('/')
+  if ($BaseUrl -and $BaseUrl -cne $existing) { throw 'BaseUrl must match the installed BASE_URL' }
+  $BaseUrl = $existing
+}
+if ($BaseUrl -cnotmatch '^https://[a-z0-9.-]+(:[0-9]+)?/airc$' -or ![Uri]::IsWellFormedUriString($BaseUrl, 'Absolute')) {
+  throw 'Supply -BaseUrl https://chat.example.org/airc on first install'
+}
 . (Join-Path $PSScriptRoot 'install-support.ps1')
 . (Join-Path $PSScriptRoot 'isolation.ps1')
 $Source = Split-Path $PSScriptRoot -Parent
@@ -19,7 +32,7 @@ foreach ($d in @($Root, $Data, $Logs, $Media, (Join-Path $Root 'releases'))) {
 $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $release = Join-Path $Root "releases\$stamp"
 New-Item -ItemType Directory -Force -Path $release | Out-Null
-foreach ($item in @('package.json', 'README.md', 'src', 'test', 'scripts', 'public')) {
+foreach ($item in @('package.json', 'README.md', 'LICENSE', 'src', 'scripts', 'public')) {
   Copy-Item -LiteralPath (Join-Path $Source $item) -Destination $release -Recurse -Force
 }
 # Stage and verify the complete copy outside the active path and on the same volume.
@@ -33,7 +46,6 @@ function New-Secret([int]$bytes = 32) {
   [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
   return [Convert]::ToBase64String($b).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 }
-$envFile = Join-Path $Root '.env'
 if (-not (Test-Path $envFile)) {
   New-Item -ItemType Directory -Force -Path "$Root\bootstrap" | Out-Null
   Set-AircDirectory "$Root\bootstrap" @{}
@@ -41,22 +53,23 @@ if (-not (Test-Path $envFile)) {
   @"
 PORT=3096
 HOST=127.0.0.1
-BASE_URL=https://ayrien.se/airc
+BASE_URL=$BaseUrl
 DATA_DIR=$Data
 MEDIA_DIR=$Media
 PEPPER=$(New-Secret)
 SESSION_SECRET=$(New-Secret)
-ADMIN_HANDLE=fred
-ADMIN_NAME=Fred
+ADMIN_HANDLE=admin
+ADMIN_NAME=Administrator
+PERMISSION_MODE=enforce
 ADMIN_PASSWORD=$adminPw
 HANDOFF_CAP=6
 "@ | Set-Content -LiteralPath $envFile -Encoding ascii
   @"
 aiRC initial admin login
-URL: https://ayrien.se/airc/login
-Handle: fred
+URL: $BaseUrl/login
+Handle: admin
 Password: $adminPw
-Change it after first login (admin UI / ask Onee-san), then delete this file.
+Change it after first login, then delete this file.
 "@ | Set-Content -LiteralPath (Join-Path $Root 'bootstrap\initial-admin.txt') -Encoding ascii
   Write-Host 'Generated secrets + bootstrap\initial-admin.txt'
 }
@@ -136,7 +149,7 @@ Invoke-AircDeployment -Apply {
   if (-not $localOk) { throw 'aiRC local health check failed' }
   $publicOk = $false
   foreach ($i in 1..5) {
-    if (Test-AircHealth 'https://ayrien.se/airc/health' -TimeoutSec 8) { $publicOk = $true; break }
+    if (Test-AircHealth "$BaseUrl/health" -TimeoutSec 8) { $publicOk = $true; break }
     Start-Sleep -Seconds 1
   }
   if (-not $publicOk) { throw 'aiRC is responding locally but the public IIS route failed readiness' }

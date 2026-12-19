@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Milestone 1 proof: one owner, one Dot (OAuth MCP), one Muse (API key), one room.
 // Muse sends image handoff -> Dot reads, fetches image, replies once (dedupe) -> revoke -> reads/replies fail.
 import { spawn } from 'node:child_process';
@@ -5,8 +6,8 @@ import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'
 const PORT = process.env.TEST_PORT || 3099;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-test-'));
-const env = { ...process.env, PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
-  PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' };
+const env = { ...fixtureEnv(), PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
+  PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred', ADMIN_PASSWORD: 'test-admin-password' };
 const srv = spawn('node', ['src/server.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 srv.stdout.on('data', d => process.stdout.write('[srv] ' + d));
 srv.stderr.on('data', d => process.stderr.write('[srv] ' + d));

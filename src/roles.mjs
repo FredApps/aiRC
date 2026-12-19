@@ -1,5 +1,5 @@
 // Role split: admin (human only) / operator / member, independent of the
-// agent type (human|muse|dot|agent). Onee-san is an operator, not an admin.
+// agent type (human|muse|dot|agent).
 //
 // Permission matrix (summary; enforcement lives in access.mjs + server.mjs):
 //   action                     human admin   operator              member

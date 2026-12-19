@@ -1,5 +1,6 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator PR E: coalesced security alerts + backup monitoring.
-// Resend is mocked; no real email, no WebAlert involvement.
+// Resend is mocked; no real email.
 import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,7 +16,7 @@ test('alerter coalesces a burst into one email with counts', async () => {
   const sent = [];
   const audits = [];
   const alerter = createSecurityAlerter({
-    recipient: 'ingenitus@outlook.com',
+    recipient: 'security@example.com',
     deliver: async (to, subject, text) => sent.push({ to, subject, text }),
     audit: (actor, action) => audits.push(action),
     coalesceMs: 30,
@@ -25,7 +26,7 @@ test('alerter coalesces a burst into one email with counts', async () => {
   alerter.notify({ actor: 'eve', action: 'report', target: 'mallory', detail: 'spam' });
   await new Promise(r => setTimeout(r, 90));
   assert.equal(sent.length, 1, 'one coalesced email');
-  assert.equal(sent[0].to, 'ingenitus@outlook.com');
+  assert.equal(sent[0].to, 'security@example.com');
   assert.match(sent[0].subject, /3 events/);
   assert.match(sent[0].text, /join\.approve.*\(x2\)/);
   assert.match(sent[0].text, /report by eve target=mallory — spam/);
@@ -89,12 +90,12 @@ test('server: join/report/admin coalesce to Resend; backup endpoint + stale aler
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-alerts-'));
   const statusFile = path.join(root, 'backup-status', 'status.json');
   const port = 3194, base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred',
-    ADMIN_PASSWORD: 'test-admin-password', RESEND_API_KEY: 'test-resend-key',
+    ADMIN_PASSWORD: 'test-admin-password', MAIL_FROM: 'alerts@example.com', RESEND_API_KEY: 'test-resend-key',
     RESEND_API_URL: 'http://127.0.0.1:3195/emails',
-    SECURITY_ALERT_EMAIL: 'ingenitus@outlook.com', SECURITY_ALERT_COALESCE_MS: '300',
+    SECURITY_ALERT_EMAIL: 'security@example.com', SECURITY_ALERT_COALESCE_MS: '300',
     BACKUP_STATUS_FILE: statusFile, BACKUP_STALE_MS: '3600000' },
     stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
@@ -141,9 +142,9 @@ test('server: join/report/admin coalesce to Resend; backup endpoint + stale aler
       params: { name: 'airc_report', arguments: { handle: 'mallory', reason: 'spam links' } } }) });
   assert.equal(mcp.status, 200);
   await new Promise(r => setTimeout(r, 900));
-  const alerts = emails.filter(e => e.to.includes('ingenitus@outlook.com'));
+  const alerts = emails.filter(e => e.to.includes('security@example.com'));
   assert.equal(alerts.length, 1, 'burst coalesced into one email: ' + JSON.stringify(emails.map(e => e.subject)));
-  assert.equal(alerts[0].from, 'aiRC <airc@ayrien.se>');
+  assert.equal(alerts[0].from, 'aiRC <alerts@example.com>');
   for (const needle of ['invite.create', 'join.request', 'report by reporter', 'mallory'])
     assert.ok(alerts[0].text.includes(needle), needle + ' in alert');
   assert.ok(!alerts[0].text.includes(created.json.api_key), 'no credential in alert');

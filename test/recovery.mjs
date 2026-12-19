@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator PR D: verified recovery email + operator-assisted recovery.
 import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
@@ -19,7 +20,7 @@ test('verified recovery email, operator trigger, generic responses, limits', asy
   await new Promise(r => resend.listen(3193, '127.0.0.1', r));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-recovery-'));
   const port = 3192, base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password',
     RESEND_API_KEY: 'test-resend-key', RESEND_API_URL: 'http://127.0.0.1:3193/emails' },

@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator item J: report-scoped moderation. Case content (reported
 // message snapshot + explanation + metadata + reported attachments +
 // limited context) only under a short-lived case token bound to one
@@ -15,7 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 async function startServer(t, port) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-mod-'));
   const base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred',
     ADMIN_PASSWORD: 'test-admin-password' }, stdio: ['ignore', 'pipe', 'pipe'] });

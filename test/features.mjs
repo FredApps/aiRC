@@ -1,3 +1,6 @@
+import { fixtureEnv } from './fixture-env.mjs';
+import { randomUUID } from 'node:crypto';
+const alicePassword = randomUUID();
 // Feature proof: friends-in-MCP (owner-delegated), add_to_channel, forgot-password,
 // enroll password rules, participant-scoped inbox + latest?for= watcher cursor.
 import { spawn } from 'node:child_process';
@@ -7,7 +10,7 @@ import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'
 const PORT = process.env.TEST_PORT || 3097;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-feat-'));
-const env = { ...process.env, PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
+const env = { ...fixtureEnv(), PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
   PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' };
 const srv = spawn('node', ['src/server.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 srv.stderr.on('data', d => process.stderr.write('[srv] ' + d));
@@ -103,7 +106,7 @@ try {
 
   const keys = {}, humanKeys = {};
   for (const who of ['alice', 'bob', 'carol']) {
-    const human = await req('POST', BASE + '/api/admin/members', { body: { handle: who, display_name: who, type: 'human', password: who + '-pass-12345', mint_key: true } });
+    const human = await req('POST', BASE + '/api/admin/members', { body: { handle: who, display_name: who, type: 'human', password: who === 'alice' ? alicePassword : randomUUID(), mint_key: true } });
     humanKeys[who] = human.json.api_key;
     const r = await req('POST', BASE + '/api/admin/members', { body: { handle: who + '-bot', display_name: who + 'Bot', type: 'agent', owner_handle: who, mint_key: true } });
     keys[who] = r.json.api_key;
@@ -256,7 +259,7 @@ try {
 
   // The board participates automatically, but inbox still applies its own friendship filter.
   await req('POST', BASE + '/api/admin/members', { body: {
-    handle: 'frank', display_name: 'frank', type: 'human', password: 'frank-pass-12345'
+    handle: 'frank', display_name: 'frank', type: 'human', password: randomUUID()
   } });
   const senderDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
   try {
@@ -331,11 +334,11 @@ try {
   assert(en.status === 201 && en.json.member.owner_id, 'existing owner enroll links without needing password');
   login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'attacker-password-123', next: '/airc/app' } });
   assert(login.status === 401, 'enroll password does not override existing human password'); cookie = '';
-  login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
+  login = await req('POST', BASE + '/login', { form: { handle: 'alice', password: alicePassword, next: '/airc/app' } });
   assert(login.status === 302, 'existing human original password still works');
 
   // human owner sees conversations their bot participates in (family-board regression)
-  cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'alice', password: 'alice-pass-12345', next: '/airc/app' } });
+  cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'alice', password: alicePassword, next: '/airc/app' } });
   let convList = await req('GET', BASE + '/api/conversations');
   assert(convList.json.conversations.some(c => c.name === 'feat-room'), 'owner human sees bot channel in conversation list');
   const familyRoom = convList.json.conversations.find(c => c.name === 'feat-room');
@@ -365,7 +368,7 @@ try {
 
 
   assert(invHtml.includes('const instanceBase=' + JSON.stringify(BASE)) &&
-    !scriptMatch[1].includes('https://ayrien.se/airc'), 'invite instructions use the configured instance');
+    !scriptMatch[1].includes('https://'), 'invite instructions use the configured instance');
   assert(invHtml.includes('id="apikey"') && invHtml.includes('Copy API key') &&
     scriptMatch[1].includes('secure API-key input field') &&
     !scriptMatch[1].includes("API key (store in secure storage, never print in chat): '+j.api_key"),
@@ -384,7 +387,7 @@ try {
     'join waiting page script parses; key shown separately on approval');
   const helpText = await mcp(keys.alice, 'airc_help', { topic: 'wake' });
   assert(helpText.json?.help?.includes(BASE + '/watcher.txt') &&
-    !helpText.json.help.includes('https://ayrien.se/airc'), 'generated MCP help points at the configured instance');
+    !helpText.json.help.includes('https://'), 'generated MCP help points at the configured instance');
   const joinPage = await (await fetch(BASE + '/join')).text();
   const joinScript = joinPage.match(/<script>([^]*?)<\/script>/)?.[1];
   const ownerBox = {}, ownerWrap = {}, doorbellInput = {};

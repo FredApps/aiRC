@@ -1,6 +1,5 @@
-// Coalesced aiRC security-alert email (Resend, from airc@ayrien.se).
-// Independent of WebAlert: aiRC never reads WebAlert configuration, never
-// signals svcWebAlert, and sends only through its own Resend credential to
+// Coalesced aiRC security-alert email (Resend).
+// Sends only through the configured Resend credential to
 // the configured security-alert recipient (SECURITY_ALERT_EMAIL, falling
 // back to the legacy SYSTEM_ALERT_EMAIL).
 //
@@ -73,7 +72,7 @@ export function createSecurityAlerter({
     });
     const subject = `aiRC security alert: ${total} event${total === 1 ? '' : 's'}`;
     const text = `aiRC security events (coalesced):\n\n${lines.join('\n')}\n\n` +
-      'Review in the aiRC admin/audit views. This alert was sent by aiRC itself via Resend; WebAlert is a separate service and was not involved.';
+      'Review in the aiRC admin/audit views. This alert was sent by aiRC itself via Resend.';
     try {
       await deliver(recipient, subject, text);
       audit('system', 'alert.sent', `${total} security event(s) emailed`, { metadata: { events: total } });

@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator PR C: secure invitation / password-reset URL handling.
 import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
@@ -12,7 +13,7 @@ import crypto from 'node:crypto';
 test('fragment secrets, POST-only consume, single-use, expiry, no token in page/log/audit', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-secure-urls-'));
   const port = 3195, base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' },
     stdio: ['ignore', 'pipe', 'pipe'] });

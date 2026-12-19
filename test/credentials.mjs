@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator PR G: credential last-used tracking, 30d/90d inactivity report,
 // overlapping API-key and OAuth rotation.
 import { closeFixture } from './close-fixture.mjs';
@@ -28,7 +29,7 @@ test('inactivity classification boundaries', () => {
 test('last-used, report metadata-only, overlapping rotation (keys + OAuth)', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-cred-'));
   const port = 3197, base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred',
     ADMIN_PASSWORD: 'test-admin-password' },

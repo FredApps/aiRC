@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator item I: recorded human delegation. An authenticated human (web
 // session only) records a scoped, short-lived, revocable delegation; the
 // server validates it at the sensitive action. Agents cannot manufacture
@@ -22,7 +23,7 @@ test('canonical params are order-insensitive', () => {
 async function startServer(t, port) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-deleg-'));
   const base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred',
     ADMIN_PASSWORD: 'test-admin-password' }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -165,7 +166,7 @@ test('delegation lifecycle gates every sensitive operator action', async t => {
   assert.equal(res.parsed.revoked, false, 'target mismatch / exhausted delegation authorizes nothing');
 
   // --- ownership change ---
-  const bot = await mk('alicebot', 'muse', { owner_handle: 'alice' });
+  await mk('alicebot', 'muse', { owner_handle: 'alice' });
   r = await req('POST', base + '/api/admin/members/alicebot/owner',
     { bearer: opKey, body: { owner_handle: 'bob' } });
   assert.equal(r.status, 202); assert.equal(r.json.delegation_required, true);

@@ -2,9 +2,11 @@ name: backup snapshots
 on:
   push:
     branches: [main]
-    paths: ['scripts/backup*', 'test/backup.mjs', '.github/workflows/backup.yml']
+    paths: ['scripts/backup*', 'test/backup.mjs', 'scripts/install*.ps1', 'scripts/isolation.ps1', 'test/windows-install.test.ps1', '.github/workflows/backup.yml']
   pull_request:
-    paths: ['scripts/backup*', 'test/backup.mjs', '.github/workflows/backup.yml']
+    paths: ['scripts/backup*', 'test/backup.mjs', 'scripts/install*.ps1', 'scripts/isolation.ps1', 'test/windows-install.test.ps1', '.github/workflows/backup.yml']
+permissions:
+  contents: read
 jobs:
   backup:
     strategy:
@@ -13,15 +15,20 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - run: node --test test/backup.mjs
-      - name: Parse the Windows backup wrapper
+      - name: Validate Windows scripts
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/backup.ps1).Path, [ref]$null, [ref]$errors) | Out-Null
-          if ($errors) { throw ($errors -join "`n") }
+          foreach ($script in Get-ChildItem scripts/*.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { throw ($errors -join "`n") }
+          }
+          ./test/windows-install.test.ps1

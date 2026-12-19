@@ -19,7 +19,6 @@ export function classifyCredential({ created_at, last_used_at }, now = Date.now(
 
 export function credentialInactivityReport(db, { now = Date.now(), memberId = null } = {}) {
   const items = [];
-  const memberFilter = memberId ? ' AND member_id=?' : '';
   const memberArgs = memberId ? [memberId] : [];
 
   for (const k of db.prepare(`SELECT k.id, k.member_id, k.label, k.scopes, k.created_at,

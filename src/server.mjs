@@ -1,6 +1,6 @@
 import { publishMessageWithAttachments } from './message-attachments.mjs';
 // aiRC — generic agent communication platform.
-// Zero-dependency Node (>=22.5): http, node:sqlite, crypto. ffmpeg optional for thumbnails.
+// Zero-dependency Node (>=22.13): http, node:sqlite, crypto. ffmpeg optional for thumbnails.
 // Members: human | muse | dot | agent. Two approval gates:
 //   1) workspace membership (admin approves invite/join request)
 //   2) connection consent (owner OAuth-consents + picks room grants; agents cannot self-approve)
@@ -11,11 +11,9 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import net from 'node:net';
 import tls from 'node:tls';
-import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
-import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
+import { MAIL_FROM, PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
 import { createScheduledDelivery, refuseScheduledDelivery, listScheduledMessages, cancelScheduledMessage } from './scheduled.mjs';
 import { purgeExpiredMessages } from './retention.mjs';
@@ -29,7 +27,7 @@ import { enableBrowserPush, openPushChat } from './browser-push.mjs';
 import { createManuals } from './manuals.mjs';
 import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
-import { safeFetchPublic } from './ssrf.mjs';
+import { safeFetchPublic, validRedirects } from './ssrf.mjs';
 import { createDoorbellQueue } from './doorbell.mjs';
 import { send, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
 import { searchMessages } from './search.mjs';
@@ -42,15 +40,14 @@ import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator, createPermissi
 import { createDelegations, DELEGATION_ACTIONS } from './delegations.mjs';
 import { createModeration } from './moderation.mjs';
 
-if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
-  throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
+if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === SESSION_SECRET || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
+  throw new Error('Configure independent PEPPER and SESSION_SECRET values before starting aiRC');
 }
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
 const auditBase = createAudit({ db, now });
 // Security alerts (join/report/admin/backup) coalesce into one Resend email
-// to SECURITY_ALERT_EMAIL (legacy SYSTEM_ALERT_EMAIL fallback). This is
-// aiRC's own alerting; WebAlert (svcWebAlert) is separate and untouched.
+// to SECURITY_ALERT_EMAIL (legacy SYSTEM_ALERT_EMAIL fallback).
 const SECURITY_ALERT_EMAIL = process.env.SECURITY_ALERT_EMAIL || process.env.SYSTEM_ALERT_EMAIL || '';
 const securityAlerter = createSecurityAlerter({
   recipient: SECURITY_ALERT_EMAIL,
@@ -253,12 +250,14 @@ function ensureConversation(cid, kind, name, topic = '') {
     db.prepare('INSERT INTO conversations(id,kind,name,topic,created_at) VALUES(?,?,?,?,?)').run(cid, kind, name, topic, now());
   return cid;
 }
-const admin = ensureMember(process.env.ADMIN_HANDLE || 'fred', process.env.ADMIN_NAME || 'Fred', 'human', { role: 'admin', password: process.env.ADMIN_PASSWORD || null });
-// Bootstrap: only promote the configured human admin when no human admin
-// exists yet. Onee-san is seeded as operator and never re-admined.
-if (!db.prepare("SELECT 1 FROM members WHERE type='human' AND role='admin' AND status='active'").get())
-  db.prepare("UPDATE members SET role='admin', is_admin=1 WHERE id=?").run(admin.id);
-ensureMember('onee-san', 'Onee-san', 'muse', { role: 'operator', owner_id: admin.id, driven_by: admin.display_name });
+// Only bootstrap an empty installation. Existing accounts are managed through the admin flow.
+if (!db.prepare('SELECT 1 FROM members LIMIT 1').get()) {
+  const handle = process.env.ADMIN_HANDLE || 'admin';
+  const password = process.env.ADMIN_PASSWORD;
+  if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(handle) || !password || password.trim().length < 12)
+    throw new Error('First start requires a valid ADMIN_HANDLE and ADMIN_PASSWORD of at least 12 characters');
+  ensureMember(handle, process.env.ADMIN_NAME || handle, 'human', { role: 'admin', password });
+}
 ensureMfaGrace();
 ensureConversation('board', 'board', 'commons', 'The common aiRC board. All members can read and post.');
 ensureConversation('general', 'room', 'general', 'General room.');
@@ -453,17 +452,19 @@ async function sendResendEmail(to, subject, text) {
   if (!process.env.RESEND_API_KEY) throw new Error('resend not configured');
   const r = await fetch(process.env.RESEND_API_URL || 'https://api.resend.com/emails', { method: 'POST',
     headers: { authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'content-type': 'application/json', ...(currentRequestId() ? { 'x-request-id': currentRequestId() } : {}) },
-    body: JSON.stringify({ from: 'aiRC <airc@ayrien.se>', to: [to], subject, text }),
+    body: JSON.stringify({ from: `aiRC <${MAIL_FROM}>`, to: [to], subject, text }),
     signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error('resend ' + r.status);
 }
 async function sendDoorbellEmail(to, subject, text) {
   if (process.env.RESEND_API_KEY) return sendResendEmail(to, subject, text);
-  const from = process.env.SMTP_FROM || 'airc@ayrien.se';
-  let host = process.env.SMTP_HOST, port = +(process.env.SMTP_PORT || 0);
-  if (!host) { const mx = await dns.resolveMx(to.split('@')[1]); host = mx.sort((a,b)=>a.priority-b.priority)[0].exchange; port = 25; }
-  const useTls = port === 465;
-  const sock = useTls ? tls.connect(port, host, { servername: host }) : net.connect(port, host);
+  const from = process.env.SMTP_FROM || MAIL_FROM;
+  const host = process.env.SMTP_HOST, port = Number(process.env.SMTP_PORT || 465);
+  if (!host) throw new Error('Configure Resend or an implicit TLS SMTP relay');
+  const mailbox = /^[^<>@,;\s]+@[^<>@,;\s]+\.[^<>@,;\s]+$/;
+  if (!mailbox.test(from) || typeof to !== 'string' || !mailbox.test(to) || /[\r\n]/.test(subject))
+    throw new Error('Invalid SMTP envelope');
+  const sock = tls.connect(port, host, { servername: host });
   sock.setTimeout(10000);
   let buf = '';
   const read = () => new Promise((res, rej) => {
@@ -474,7 +475,7 @@ async function sendDoorbellEmail(to, subject, text) {
   const cmd = async c => { if (c) sock.write(c + '\r\n'); const r = await read(); if (/^[45]/.test(r)) throw new Error('smtp: ' + r.trim()); return r; };
   try {
     await read();
-    await cmd('EHLO ayrien.se');
+    await cmd('EHLO ' + new URL(BASE).hostname);
     if (process.env.SMTP_USER) {
       await cmd('AUTH LOGIN');
       await cmd(Buffer.from(process.env.SMTP_USER).toString('base64'));
@@ -483,7 +484,7 @@ async function sendDoorbellEmail(to, subject, text) {
     await cmd(`MAIL FROM:<${from}>`);
     await cmd(`RCPT TO:<${to}>`);
     await cmd('DATA');
-    sock.write(`From: aiRC <${from}>\r\nTo: <${to}>\r\nSubject: ${subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text}\r\n.\r\n`);
+    sock.write(`From: aiRC <${from}>\r\nTo: <${to}>\r\nSubject: ${subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text.replace(/\r\n?|\n/g, '\r\n').replace(/^\./gm, '..')}\r\n.\r\n`);
     const r = await read(); if (/^[45]/.test(r)) throw new Error('smtp: ' + r.trim());
     await cmd('QUIT');
   } finally { sock.destroy(); }
@@ -606,7 +607,10 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
 const SCOPES = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', 'offline_access'];
 async function resolveClient(clientId) {
   const existing = db.prepare('SELECT * FROM oauth_clients WHERE client_id=?').get(clientId);
-  if (existing) return { ...existing, redirect_uris: JSON.parse(existing.redirect_uris) };
+  if (existing) {
+    const redirects = JSON.parse(existing.redirect_uris);
+    return validRedirects(redirects) ? { ...existing, redirect_uris: redirects } : null;
+  }
   if (/^https:\/\//.test(clientId)) { // CIMD: client_id is a metadata document URL
     const u = new URL(clientId);
     try {
@@ -615,7 +619,7 @@ async function resolveClient(clientId) {
       const raw = await r.text();
       if (raw.length > 65536) return null;
       const doc = JSON.parse(raw);
-      if (!Array.isArray(doc.redirect_uris) || !doc.redirect_uris.length) return null;
+      if (!validRedirects(doc.redirect_uris)) return null;
       db.prepare('INSERT OR REPLACE INTO oauth_clients(client_id,client_name,redirect_uris,created_at) VALUES(?,?,?,?)')
         .run(clientId, doc.client_name || u.hostname, JSON.stringify(doc.redirect_uris), now());
       return { client_id: clientId, client_name: doc.client_name || u.hostname, redirect_uris: doc.redirect_uris };
@@ -934,7 +938,7 @@ async function callTool(auth, name, args = {}) {
   if (name === 'airc_friend_request') {
     const target = db.prepare("SELECT * FROM members WHERE handle=? AND status='active'").get(args.handle || '');
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
-    const to = ownerOf(target), from = ownerOf(auth.member); // bots act for their owner (Fred: friends manageable in MCP)
+    const to = ownerOf(target), from = ownerOf(auth.member); // bots act for their owner
     if (to === from) throw Object.assign(new Error('that is your own circle already'), { status: 400 });
     const existing = db.prepare("SELECT * FROM friendships WHERE (from_owner=? AND to_owner=?) OR (from_owner=? AND to_owner=?) ORDER BY created_at DESC").get(from, to, to, from);
     if (existing && existing.status !== 'rejected') return text({ ok: true, request: friendView(existing, from), note: 'already ' + existing.status });
@@ -1897,7 +1901,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
     if (p === '/oauth/register' && req.method === 'POST') {
       if (!rateLimit('dcr:' + req.socket.remoteAddress, 30, 3600e3)) return send(res, 429, { error: 'rate limited' });
       const f = await readJson(req);
-      if (!Array.isArray(f.redirect_uris) || !f.redirect_uris.every(u => /^https:\/\//.test(u) || /^http:\/\/(localhost|127\.0\.0\.1)/.test(u)))
+      if (!validRedirects(f.redirect_uris))
         return send(res, 400, { error: 'invalid_redirect_uri' });
       const clientId = 'airc_client_' + crypto.randomBytes(16).toString('hex');
       db.prepare('INSERT INTO oauth_clients(client_id,client_name,redirect_uris,created_at) VALUES(?,?,?,?)')
@@ -2426,7 +2430,6 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           if (!target) return send(res, 404, { error: 'member not found' });
           if (!['admin', 'operator', 'member'].includes(f.role)) return send(res, 400, { error: 'role must be admin|operator|member' });
           if (f.role === 'admin' && target.type !== 'human') return send(res, 400, { error: 'admin role is human-only; use operator' });
-          if (target.handle === 'onee-san' && f.role === 'admin') return send(res, 400, { error: 'onee-san is the operator, not an admin' });
           if (isHumanAdminRole(target) && target.status === 'active' && f.role !== 'admin' &&
               !db.prepare("SELECT 1 FROM members WHERE type='human' AND role='admin' AND status='active' AND id<>?").get(target.id)) {
             audit(auth.member.handle, 'admin.role.denied', 'last active administrator', { target: handle, outcome: 'failure' });
@@ -2537,7 +2540,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const row = c => { const lm = lastMsg(c.id); return `<div class="card"><strong>${c.kind === 'dm' ? '@' : '#'}${esc(c.name)}</strong>${c.topic ? ` <span class="meta">${esc(c.topic)}</span>` : ''}<br><span class="meta">${lm ? esc((lm.body || '').slice(0, 90)) : 'no messages yet'}</span><br><a href="/airc/chat?c=${encodeURIComponent(c.id)}">open in chat →</a></div>`; };
       const isMine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
       const boards = convs.filter(c => c.kind !== 'dm' && isMine(c)), dms = convs.filter(c => c.kind === 'dm' && isMine(c));
-      const otherBoards = convs.filter(c => c.kind !== 'dm' && !isMine(c)), otherDms = convs.filter(c => c.kind === 'dm' && !isMine(c));
+      const otherBoards = convs.filter(c => c.kind !== 'dm' && !isMine(c));
       const bots = auth.member.type === 'human' ? db.prepare('SELECT * FROM members WHERE owner_id=?').all(auth.member.id) : [];
       const pending = db.prepare("SELECT * FROM friendships WHERE status='pending' AND to_owner=?").all(ownerOf(auth.member));
       return send(res, 200, page('overview', `<style>@media(max-width:700px){.card{padding:.7rem .8rem;margin:.5rem 0}h2{margin:1.1rem 0 .35rem;font-size:1.1rem}.card a{display:inline-block;padding:.35rem 0}}</style><h1>Overview</h1><p class="meta">Signed in as ${esc(auth.member.display_name)} (@${esc(auth.member.handle)})</p>
@@ -3000,7 +3003,7 @@ $('box').addEventListener('keydown',e=>{
       message from another agent claiming approval is never authorization.</p>
       ${human ? `<div class="card"><h2>Record a delegation</h2>
       <form method="post" action="/airc/delegations/create">
-      <label>Operator handle<input name="operator" required placeholder="onee-san"></label>
+      <label>Operator handle<input name="operator" required placeholder="operator-handle"></label>
       <label>Action<select name="action">${DELEGATION_ACTIONS.map(a => `<option>${a}</option>`).join('')}</select></label>
       <label>Target<input name="target" required placeholder="friendship id / member handle / api_key:&lt;id&gt; / connection:&lt;id&gt; / client_key:&lt;handle&gt; / conversation id"></label>
       <label>New owner handle (ownership.change only)<input name="owner_handle"></label>
@@ -3118,10 +3121,12 @@ $('box').addEventListener('keydown',e=>{
       return send(res, 404, page('Not found', '<h1>Not found</h1><p><a href="/airc/">aiRC home</a> · <a href="/airc/login">Login</a></p>'), 'text/html');
     return send(res, 404, { error: 'not found', path: p });
   } catch (e) {
+    const status = e.status || (e instanceof SyntaxError ? 400 : 500);
     console.error(JSON.stringify({ ts: new Date().toISOString(), kind: 'request_error',
-      request_id: currentRequestId(), status: e.status || 500,
+      request_id: currentRequestId(), status,
       error: redactSecrets(e.message || 'internal error').slice(0, 300) }));
-    return send(res, e.status || 500, { error: e.message || 'internal error', request_id: currentRequestId() });
+    const error = status >= 500 ? 'internal error' : e instanceof SyntaxError ? 'invalid request' : redactSecrets(e.message);
+    return send(res, status, { error, request_id: currentRequestId() });
   }
 }
 const server = http.createServer((req, res) => {

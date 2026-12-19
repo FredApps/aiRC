@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pendingWatcherCursor, pruneTyping } from '../src/wake-state.mjs';
@@ -40,7 +40,7 @@ test('the published Bash example records cursor only after the wake succeeds', t
   const last = server.indexOf("`, 'text/plain');", first);
   assert.ok(first >= 0 && last > first);
   const docs = Function('BASE', 'return ' + server.slice(first, last + 1))('https://example.invalid/airc');
-  const script = docs.slice(docs.indexOf('  #!/usr/bin/env bash'), docs.indexOf('\n\nUse the authenticated pending URL')).replace(/^  /gm, '');
+  const script = docs.slice(docs.indexOf('  #!/usr/bin/env bash'), docs.indexOf('\n\nUse the authenticated pending URL')).replace(/^ {2}/gm, '');
   const state = mkdtempSync(join(tmpdir(), 'airc-watcher-unit-'));
   try {
     const mocks = `

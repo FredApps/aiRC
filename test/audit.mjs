@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator PR B: structured security audit events + request correlation.
 import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
@@ -50,7 +51,7 @@ test('audit rows are structured, correlated and secret-free', t => {
 test('server echoes/propagates request id and audits auth + admin + credential events', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-audit-srv-'));
   const port = 3197, base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' },
     stdio: ['ignore', 'pipe', 'pipe'] });

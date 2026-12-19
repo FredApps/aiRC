@@ -1,5 +1,7 @@
 import { pushChatPath } from './browser-push.mjs';
 // aiRC web push: VAPID + RFC 8291 aes128gcm, zero-dependency.
+import { VAPID_SUBJECT } from './config.mjs';
+import { safeFetchPublic } from './ssrf.mjs';
 import crypto from 'node:crypto';
 
 export function createPush({ db, now, memberById, canAccess, areFriends }) {
@@ -24,7 +26,7 @@ export function createPush({ db, now, memberById, canAccess, areFriends }) {
     const vapid = getVapid();
     const endpoint = new URL(sub.endpoint);
     const header = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' })).toString('base64url');
-    const claims = Buffer.from(JSON.stringify({ aud: endpoint.origin, exp: Math.floor(now() / 1000) + 3600, sub: 'mailto:airc@ayrien.se' })).toString('base64url');
+    const claims = Buffer.from(JSON.stringify({ aud: endpoint.origin, exp: Math.floor(now() / 1000) + 3600, sub: VAPID_SUBJECT })).toString('base64url');
     const signing = `${header}.${claims}`;
     const priv = crypto.createPrivateKey({ key: Buffer.from(vapid.priv, 'base64'), type: 'pkcs8', format: 'der' });
     const sig = crypto.sign('sha256', Buffer.from(signing), { key: priv, dsaEncoding: 'ieee-p1363' }).toString('base64url');
@@ -42,7 +44,7 @@ export function createPush({ db, now, memberById, canAccess, areFriends }) {
     const enc = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
     const rs = Buffer.alloc(4); rs.writeUInt32BE(4096);
     const body = Buffer.concat([salt, rs, Buffer.from([asPub.length]), asPub, enc]);
-    const r = await fetch(sub.endpoint, { method: 'POST', headers: {
+    const r = await safeFetchPublic(sub.endpoint, { method: 'POST', headers: {
       authorization: `vapid t=${signing}.${sig}, k=${vapid.pub}`,
       'content-encoding': 'aes128gcm', 'content-type': 'application/octet-stream', ttl: '3600' }, body, signal: AbortSignal.timeout(10000) });
     if (r.status === 404 || r.status === 410) db.prepare('DELETE FROM push_subs WHERE id=?').run(sub.id);

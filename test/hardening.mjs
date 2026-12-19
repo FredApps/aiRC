@@ -1,10 +1,11 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Hardening proof: friend gating, scoped directory, CSP headers, client key registration.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import crypto from 'node:crypto';
 const PORT = process.env.TEST_PORT || 3098;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-hard-'));
-const env = { ...process.env, PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
+const env = { ...fixtureEnv(), PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
   PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' };
 const srv = spawn('node', ['src/server.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 const sleep = ms => new Promise(r => setTimeout(r, ms));

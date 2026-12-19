@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator PR H: admin(human)/operator/member role split, permission
 // matrix, 72h observation mode, proposals for operator-prohibited changes.
 import { closeFixture } from './close-fixture.mjs';
@@ -36,7 +37,7 @@ test('permission gate: observe logs would-deny, hard denies, enforce denies', ()
   const audit = (actor, action, detail, opts) => audits.push({ actor, action, ...opts });
   let now = 1_000_000;
   const gate = createPermissionGate({ db, audit, now: () => now, env: {} });
-  const op = { handle: 'onee-san', type: 'muse', role: 'operator' };
+  const op = { handle: 'sample-operator', type: 'muse', role: 'operator' };
   assert.equal(gate.state().mode, 'observe');
   assert.equal(gate.wouldDeny(op, 'friend_gate', { target: 'alice' }), false, 'observe allows soft');
   assert.equal(gate.wouldDeny(op, 'read_unrelated_dm', { hard: true, target: 'dm_x' }), true, 'hard denies in observe');
@@ -64,14 +65,14 @@ test('unavailable rollout state does not restart observation', () => {
   assert.deepEqual(events, ['permission.clock_failed']);
 });
 
-test('migration: legacy admins split, onee-san operator, reopening stable', t => {
+test('migration: legacy admins split, sample-operator operator, reopening stable', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-roles-mig-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   let db = openDb(root, path.join(root, 'media'));
   const ins = db.prepare(`INSERT INTO members(id,handle,display_name,type,status,is_admin,created_at)
     VALUES(?,?,?,?,?,?,?)`);
   ins.run('m1', 'fred', 'Fred', 'human', 'active', 1, 1);
-  ins.run('m2', 'onee-san', 'Onee-san', 'muse', 'active', 1, 1);
+  ins.run('m2', 'sample-operator', 'Sample Operator', 'muse', 'active', 1, 1);
   ins.run('m3', 'otherbot', 'Other', 'agent', 'active', 1, 1);
   ins.run('m4', 'plain', 'Plain', 'human', 'active', 0, 1);
   db.close();
@@ -81,7 +82,7 @@ test('migration: legacy admins split, onee-san operator, reopening stable', t =>
       .map(r => [r.handle, r]));
     db.close();
     assert.deepEqual([rows.fred.role, rows.fred.is_admin], ['admin', 1]);
-    assert.deepEqual([rows['onee-san'].role, rows['onee-san'].is_admin], ['operator', 0]);
+    assert.deepEqual([rows['sample-operator'].role, rows['sample-operator'].is_admin], ['operator', 0]);
     assert.deepEqual([rows.otherbot.role, rows.otherbot.is_admin], ['operator', 0]);
     assert.deepEqual([rows.plain.role, rows.plain.is_admin], ['member', 0]);
   }
@@ -97,7 +98,7 @@ async function startServer(t, port, extraEnv = {}) {
   await new Promise(r => resend.listen(port + 1, '127.0.0.1', r));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-roles-'));
   const base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred',
     ADMIN_PASSWORD: 'test-admin-password', RESEND_API_KEY: 'test-key',
@@ -143,12 +144,12 @@ test('observation mode matrix: operator powers, hard denies, proposals, human-ad
   const fredCookie = await login('fred', 'test-admin-password');
   assert.ok(fredCookie, S.out());
 
-  // seed roles: onee-san operator, fred admin
+  // Fresh installations contain only the configured admin.
   {
     const db = new DatabaseSync(path.join(S.root, 'airc.sqlite'), { readOnly: true });
     const rows = Object.fromEntries(db.prepare('SELECT handle,role,is_admin FROM members').all().map(r => [r.handle, r]));
     db.close();
-    assert.equal(rows['onee-san'].role, 'operator');
+    assert.deepEqual(Object.keys(rows), ['fred']);
     assert.equal(rows.fred.role, 'admin');
   }
   const lastAdmin = await req('POST', base + '/api/admin/members/fred/role',
@@ -353,7 +354,7 @@ test('operator demotion persists across database reopen and ends the session', t
   let db = openDb(root, root);
   t.after(() => { db.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
   db.exec(`INSERT INTO members(id,handle,display_name,type,role,created_at)
-    VALUES('op','onee-san','Operator','muse','operator',1);
+    VALUES('op','sample-operator','Operator','muse','operator',1);
     INSERT INTO web_sessions(digest,member_id,expires_at) VALUES('fixture','op',1000);
     UPDATE members SET role='member' WHERE id='op';`);
   assert.equal(db.prepare('SELECT count(*) AS n FROM web_sessions').get().n, 0);

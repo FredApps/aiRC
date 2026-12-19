@@ -1,3 +1,4 @@
+import { fixtureEnv } from './fixture-env.mjs';
 // Operator PR F: human-admin MFA grace/enrollment, recovery codes,
 // operator cannot disable/replace another member's MFA.
 import { closeFixture } from './close-fixture.mjs';
@@ -28,7 +29,7 @@ test('recovery code generation and MFA state', () => {
 test('grace, restricted session, enrollment, recovery codes, replace, operator denial', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-mfa-'));
   const port = 3196, base = `http://127.0.0.1:${port}/airc`;
-  const srv = spawn('node', ['src/server.mjs'], { env: { ...process.env, PORT: port, HOST: '127.0.0.1',
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
     SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred',
     ADMIN_PASSWORD: 'test-admin-password', ADMIN_MFA_GRACE_MS: '60000',
