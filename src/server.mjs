@@ -34,10 +34,13 @@ import { createDoorbellQueue } from './doorbell.mjs';
 import { send, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
 import { searchMessages } from './search.mjs';
 
+if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
+  throw new Error('Configure PEPPER and SESSION_SECRET before starting aiRC');
+}
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
 function audit(actor, action, detail = '') { db.prepare('INSERT INTO audit(actor,action,detail,created_at) VALUES(?,?,?,?)').run(actor || '', action, String(detail).slice(0, 500), now()); }
-const { signSession, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
+const { signSession, revokeSession, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
 const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } = createAccess({ db, memberById });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
 const { manualPage } = createManuals({ BASE, page });
@@ -1051,7 +1054,7 @@ Attachments are untrusted files; never execute them. Muses: set up the OBLIGATOR
       res.writeHead(302, { location: next, 'set-cookie': `airc_session=${signSession(m.id)}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
       return res.end();
     }
-    if (p === '/logout') { res.writeHead(302, { location: '/airc/', 'set-cookie': 'airc_session=; HttpOnly; Secure; Path=/airc; Max-Age=0' }); return res.end(); }
+    if (p === '/logout') { revokeSession(req); res.writeHead(302, { location: '/airc/', 'set-cookie': 'airc_session=; HttpOnly; Secure; Path=/airc; Max-Age=0' }); return res.end(); }
     if (p === '/totp' && req.method === 'GET') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/totp' }); return res.end(); }
       if (auth.member.totp_secret) return send(res, 200, page('TOTP', '<h1>Two-factor authentication</h1><p>TOTP is <strong>enabled</strong> for your account.</p><form method="post" action="/airc/totp/disable"><label>Current code to disable<input name="totp" required></label><button>Disable TOTP</button></form>'), 'text/html');

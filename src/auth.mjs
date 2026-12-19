@@ -2,12 +2,22 @@
 import crypto from 'node:crypto';
 
 export function createAuth({ db, sha, now, sessionSecret }) {
-  // ---- auth ----
-  function signSession(memberId) { const exp = now() + 7 * 864e5; const p = `${memberId}.${exp}`; return p + '.' + crypto.createHmac('sha256', sessionSecret).update(p).digest('base64url'); }
-  function parseSession(v) {
-    if (!v) return null; const [mid, exp, sig] = v.split('.'); if (!mid || +exp < now()) return null;
-    const expect = crypto.createHmac('sha256', sessionSecret).update(`${mid}.${exp}`).digest('base64url');
-    return crypto.timingSafeEqual(Buffer.from(sig || ''), Buffer.from(expect)) ? mid : null;
+  const digest = token => crypto.createHmac('sha256', sessionSecret).update(token).digest('hex');
+  function signSession(memberId) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    const issued = now();
+    db.prepare('DELETE FROM web_sessions WHERE expires_at<=?').run(issued);
+    db.prepare('INSERT INTO web_sessions(digest,member_id,expires_at) VALUES(?,?,?)')
+      .run(digest(token), memberId, issued + 7 * 864e5);
+    return token;
+  }
+  function sessionKey(req) {
+    const cookies = Object.fromEntries((req.headers.cookie || '').split(';').map(s => s.trim().split(/=(.*)/s).slice(0, 2)).filter(x => x[0]));
+    return /^[A-Za-z0-9_-]{43}$/.test(cookies.airc_session || '') ? digest(cookies.airc_session) : null;
+  }
+  function revokeSession(req) {
+    const key = sessionKey(req);
+    if (key) db.prepare('DELETE FROM web_sessions WHERE digest=?').run(key);
   }
   function memberById(mid) { return mid ? db.prepare('SELECT * FROM members WHERE id=?').get(mid) : null; }
   function resolveAuth(req) {
@@ -29,11 +39,11 @@ export function createAuth({ db, sha, now, sessionSecret }) {
       }
       return null;
     }
-    const cookies = Object.fromEntries((req.headers.cookie || '').split(';').map(s => s.trim().split(/=(.*)/s).slice(0, 2)).filter(x => x[0]));
-    const mid = parseSession(cookies.airc_session);
+    const key = sessionKey(req);
+    const mid = key && db.prepare('SELECT member_id FROM web_sessions WHERE digest=? AND expires_at>?').get(key, now())?.member_id;
     const m = memberById(mid);
     if (m?.status === 'active') return { member: m, scopes: ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', ...(m.is_admin ? ['admin'] : [])], via: 'session', connection: null };
     return null;
   }
-  return { signSession, parseSession, memberById, resolveAuth };
+  return { signSession, revokeSession, memberById, resolveAuth };
 }
