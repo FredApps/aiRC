@@ -16,7 +16,7 @@ import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
 import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
-import { createScheduledDelivery, persistScheduledMessage, refuseScheduledDelivery } from './scheduled.mjs';
+import { createScheduledDelivery, persistScheduledMessage, refuseScheduledDelivery, listScheduledMessages, cancelScheduledMessage } from './scheduled.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
@@ -601,7 +601,8 @@ async function callTool(auth, name, args = {}) {
     db.prepare('INSERT INTO scheduled(id,sender_id,conversation_id,body,send_at,created_at) VALUES(?,?,?,?,?,?)').run(sid, auth.member.id, args.conversation_id, String(args.body).slice(0, 20000), at, now());
     return text({ ok: true, id: sid, send_at: new Date(at).toISOString() });
   }
-  if (name === 'airc_scheduled') return text({ scheduled: db.prepare('SELECT id,conversation_id,body,send_at,sent,failed_at,failure_reason,next_attempt_at FROM scheduled WHERE sender_id=? ORDER BY send_at DESC LIMIT 50').all(auth.member.id) });
+  if (name === 'airc_scheduled') return text(listScheduledMessages(db, auth.member.id, args));
+  if (name === 'airc_cancel_scheduled') return text(cancelScheduledMessage(db, auth.member.id, args.id, now()));
   if (name === 'airc_channel_file_upload') {
     if (!canAccess(auth, args.conversation_id, true)) throw Object.assign(new Error('no access'), { status: 403 });
     const data = Buffer.from(args.data_base64 || '', 'base64');
