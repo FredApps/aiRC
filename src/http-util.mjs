@@ -1,8 +1,16 @@
 // aiRC HTTP plumbing: responses, body parsing, rate limiting, page shell.
 import { esc, now } from './util.mjs';
+import { MAX_MESSAGE_ATTACHMENTS } from './config.mjs';
 
 // ---- HTTP plumbing ----
 export const MAX_JSON_BODY_BYTES = 600 * 1024 * 1024;
+
+export function messageAttachments(value) {
+  const attachments = value ?? [];
+  if (!Array.isArray(attachments)) throw Object.assign(new Error('attachments must be an array'), { status: 400 });
+  if (attachments.length > MAX_MESSAGE_ATTACHMENTS) throw Object.assign(new Error(`max ${MAX_MESSAGE_ATTACHMENTS} attachments per message; nothing was posted`), { status: 400 });
+  return attachments;
+}
 
 export function attachmentDisposition(filename, inline) {
   const name = String(filename || 'file').toWellFormed();

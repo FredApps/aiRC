@@ -14,7 +14,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import dns from 'node:dns/promises';
 import { spawn } from 'node:child_process';
-import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO, MAX_MESSAGE_ATTACHMENTS } from './config.mjs';
+import { PORT, HOST, BASE, ORIGIN, DATA_DIR, MEDIA_DIR, PEPPER, SESSION_SECRET, HANDOFF_CAP, BOARD_HANDOFF_CAP, MAX_IMAGE, MAX_FILE, MAX_VIDEO } from './config.mjs';
 import { openDb } from './db.mjs';
 import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
@@ -24,7 +24,7 @@ import { createManuals } from './manuals.mjs';
 import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
-import { attachmentDisposition, send, readJson, readForm, rateLimit, page } from './http-util.mjs';
+import { attachmentDisposition, messageAttachments, send, readJson, readForm, rateLimit, page } from './http-util.mjs';
 
 const db = openDb(DATA_DIR, MEDIA_DIR);
 const sha = makeSha(PEPPER);
@@ -252,10 +252,8 @@ function activeClientKey(memberId) { return db.prepare('SELECT * FROM client_key
 function clientPayload(handle, conversationId, clientMsgId, body) { return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}`; }
 async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null }) {
   if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
-  if (!canAccess(auth, conversationId, true)) throw Object.assign(new Error('no reply grant for this conversation'), { status: 403 });
-  if (!Array.isArray(attachments)) throw Object.assign(new Error('attachments must be an array'), { status: 400 });
-  if (attachments.length > MAX_MESSAGE_ATTACHMENTS) throw Object.assign(new Error(`max ${MAX_MESSAGE_ATTACHMENTS} attachments per message; nothing was posted`), { status: 400 });
   if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
+  if (!canAccess(auth, conversationId, true)) throw Object.assign(new Error('no reply grant for this conversation'), { status: 403 });
   if (client_msg_id) {
     const dup = db.prepare('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?').get(auth.member.id, client_msg_id);
     if (dup) return { message: messageView(dup), deduplicated: true };
@@ -744,7 +742,7 @@ async function callTool(auth, name, args = {}) {
   }
   if (name === 'airc_reply') {
     if (!auth.scopes.includes('airc:reply') && !auth.scopes.includes('airc:post')) throw Object.assign(new Error('missing airc:reply scope'), { status: 403 });
-    const r = await postMessage(auth, args.conversation_id, { body: args.body, reply_to: args.reply_to || null, client_msg_id: args.client_msg_id, attachments: args.attachments ?? [], client_signature: args.client_signature || null });
+    const r = await postMessage(auth, args.conversation_id, { body: args.body, reply_to: args.reply_to || null, client_msg_id: args.client_msg_id, attachments: messageAttachments(args.attachments), client_signature: args.client_signature || null });
     return text(r);
   }
   throw Object.assign(new Error('unknown tool ' + name), { status: 404 });
@@ -1427,7 +1425,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (msgMatch && req.method === 'POST') {
         const f = await readJson(req);
-        return send(res, 201, await postMessage(auth, msgMatch[1], f));
+        return send(res, 201, await postMessage(auth, msgMatch[1], { ...f, attachments: messageAttachments(f.attachments) }));
       }
       if (p === '/api/inbox') {
         const r = await callTool(auth, 'airc_inbox', { since_id: +(url.searchParams.get('since_id') || 0) });
