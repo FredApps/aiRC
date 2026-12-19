@@ -7,7 +7,7 @@
   "private": true,
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node test/milestone1.mjs && node test/hardening.mjs && node test/features.mjs && node --test test/message-attachments.mjs && node test/scheduled.mjs && node test/retention.mjs && node --test test/doorbell.mjs && node --test test/browser-push.mjs"
+    "test": "node test/milestone1.mjs && node test/hardening.mjs && node test/features.mjs && node --test test/message-attachments.mjs && node test/scheduled.mjs && node test/retention.mjs && node --test test/doorbell.mjs && node --test test/browser-push.mjs && node --test test/live-proof-guard.test.mjs"
   },
   "type": "module",
   "version": "0.2.0",
