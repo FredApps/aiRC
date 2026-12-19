@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 
 test('fragment secrets, POST-only consume, single-use, expiry, no token in page/log/audit', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-secure-urls-'));
@@ -76,9 +77,16 @@ test('fragment secrets, POST-only consume, single-use, expiry, no token in page/
 
   // --- reset ---
   r = await postJson(base + '/api/admin/members/fred/reset-link', {}, cookie);
-  assert.equal(r.status, 201);
-  assert.match(r.json.reset_url, /\/reset#token=airc_reset_[A-Za-z0-9_-]+$/);
-  const token = decodeURIComponent(r.json.reset_url.split('#token=')[1]);
+  assert.equal(r.status, 410, 'operators no longer receive reset links');
+  const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
+  {
+    const dbw2 = new DatabaseSync(path.join(root, 'airc.sqlite'));
+    const fredId = dbw2.prepare("SELECT id FROM members WHERE handle='fred'").get().id;
+    const hash = crypto.createHash('sha256').update('test-pepper:' + token).digest('hex');
+    dbw2.prepare("INSERT INTO reset_tokens(token_hash,member_id,expires_at,used,purpose,created_by,created_at) VALUES(?,?,?,?,?,?,?)")
+      .run(hash, fredId, Date.now() + 1800e3, 0, 'recovery', 'test', Date.now());
+    dbw2.close();
+  }
   page = await fetch(base + '/reset');
   html = await page.text();
   assert.equal(page.headers.get('cache-control'), 'no-store');
