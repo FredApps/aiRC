@@ -422,6 +422,34 @@ function incomingMessages(auth, since, limit, acceptsSender = () => true) {
     scanAfter = candidates[candidates.length - 1].id;
   }
 }
+function unreadSummary(auth, { inboxOnly = false, previewLimit = 0 } = {}) {
+  const { member } = auth;
+  const rooms = new Map(), senders = new Map();
+  const newest = db.prepare(`SELECT id,conversation_id,sender_id FROM messages
+    WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id DESC`);
+  const recent = [];
+  let unread = 0;
+  for (const m of newest.iterate(member.read_cursor || 0, member.id)) {
+    if (!rooms.has(m.conversation_id)) {
+      rooms.set(m.conversation_id, canAccess(auth, m.conversation_id) &&
+        (!inboxOnly || isParticipant(member.id, m.conversation_id)));
+    }
+    if (!rooms.get(m.conversation_id)) continue;
+    if (!senders.has(m.sender_id)) {
+      const sender = memberById(m.sender_id);
+      senders.set(m.sender_id, areFriends(member, sender) ? sender : null);
+    }
+    const sender = senders.get(m.sender_id);
+    if (!sender) continue;
+    unread++;
+    if (recent.length < previewLimit) recent.push({ ...m, from: sender.handle });
+  }
+  if (!recent.length) return { unread, latest: [] };
+  const bodyById = db.prepare('SELECT body FROM messages WHERE id=?');
+  return { unread, latest: recent.map(m => ({
+    id: m.id, from: m.from, conversation: m.conversation_id, preview: (bodyById.get(m.id)?.body || '').slice(0, 120)
+  })) };
+}
 async function callTool(auth, name, args = {}) {
   const scopes = auth.scopes || [];
   if (WRITE_TOOLS.has(name) && !scopes.includes('airc:reply') && !scopes.includes('airc:post'))
@@ -587,7 +615,7 @@ async function callTool(auth, name, args = {}) {
       webhooks: db.prepare('SELECT id,url,last_status,last_at FROM webhooks WHERE member_id=?').all(auth.member.id),
       unused_invites: db.prepare('SELECT COUNT(*) n FROM invites WHERE owner_id=? AND used_by IS NULL AND expires_at>?').get(auth.member.owner_id || auth.member.id, now()).n,
       read_cursor: auth.member.read_cursor || 0,
-      unread: db.prepare('SELECT COUNT(*) n FROM messages WHERE id>? AND sender_id<>? AND deleted=0').all(auth.member.read_cursor || 0, auth.member.id).n,
+      unread: unreadSummary(auth, { inboxOnly: true }).unread,
     });
   }
   if (name === 'airc_list_webhooks') return text({ webhooks: db.prepare('SELECT id,url,last_status,last_at FROM webhooks WHERE member_id=?').all(auth.member.id) });
@@ -764,10 +792,8 @@ async function callTool(auth, name, args = {}) {
     });
   }
   if (name === 'airc_digest') {
-    const since = now() - 864e5, me = auth.member;
-    const msgs = db.prepare('SELECT * FROM messages WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id DESC LIMIT 200').all(me.read_cursor || 0, me.id)
-      .filter(m => canAccess(auth, m.conversation_id) && areFriends(me, memberById(m.sender_id)));
-    const digest = { unread: msgs.length, latest: msgs.slice(0, 10).map(m => ({ id: m.id, from: memberById(m.sender_id)?.handle, conversation: m.conversation_id, preview: m.body.slice(0, 120) })),
+    const me = auth.member;
+    const digest = { ...unreadSummary(auth, { previewLimit: 10 }),
       open_tasks: db.prepare("SELECT * FROM tasks WHERE assignee_id=? AND status IN ('open','working','blocked')").all(me.id).map(taskView),
       pending_friends: db.prepare("SELECT * FROM friendships WHERE to_owner=? AND status='pending'").all(ownerOf(me)).map(r => friendView(r, ownerOf(me))) };
     if (args.email) { await sendDoorbellEmail(args.email, 'aiRC daily digest', JSON.stringify(digest, null, 2)); digest.emailed_to = args.email; }
