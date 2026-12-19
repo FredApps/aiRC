@@ -1,5 +1,6 @@
 // Operator PR H: admin(human)/operator/member role split, permission
 // matrix, 72h observation mode, proposals for operator-prohibited changes.
+import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -40,6 +41,10 @@ test('permission gate: observe logs would-deny, hard denies, enforce denies', ()
   assert.equal(gate.wouldDeny(op, 'friend_gate', { target: 'alice' }), false, 'observe allows soft');
   assert.equal(gate.wouldDeny(op, 'read_unrelated_dm', { hard: true, target: 'dm_x' }), true, 'hard denies in observe');
   assert.deepEqual(audits.map(a => a.action), ['permission.would_deny', 'permission.denied']);
+  gate.wouldDeny(op, 'friend_gate', { target: 'bob', explicit: false });
+  gate.wouldDeny(op, 'friend_gate', { target: 'bob', explicit: true });
+  gate.wouldDeny(op, 'friend_gate', { target: 'bob', explicit: true });
+  assert.deepEqual(audits.slice(2).map(a => a.metadata.explicit), [false, true]);
   now += 73 * 3600e3;
   assert.equal(gate.state().mode, 'enforce', 'auto-enforce after 72h');
   assert.equal(gate.wouldDeny(op, 'friend_gate', { target: 'bob' }), true);
@@ -48,6 +53,15 @@ test('permission gate: observe logs would-deny, hard denies, enforce denies', ()
   const extended = createPermissionGate({ db, audit, now: () => now, env: { PERMISSION_MODE: 'observe' } });
   assert.equal(extended.state().mode, 'observe', 'env can extend observation');
   assert.match(gate.state().flip, /PERMISSION_MODE=enforce/);
+});
+
+test('unavailable rollout state does not restart observation', () => {
+  const events = [];
+  const gate = createPermissionGate({ db: { prepare() { throw new Error('fixture'); } },
+    audit: (_, action) => events.push(action), env: {} });
+  assert.equal(gate.state().mode, 'enforce');
+  assert.equal(gate.state().observation_started_at, null);
+  assert.deepEqual(events, ['permission.clock_failed']);
 });
 
 test('migration: legacy admins split, onee-san operator, reopening stable', t => {
@@ -91,7 +105,7 @@ async function startServer(t, port, extraEnv = {}) {
     ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => { srv.kill(); resend.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => closeFixture(srv, root, resend));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));
@@ -137,6 +151,9 @@ test('observation mode matrix: operator powers, hard denies, proposals, human-ad
     assert.equal(rows['onee-san'].role, 'operator');
     assert.equal(rows.fred.role, 'admin');
   }
+  const lastAdmin = await req('POST', base + '/api/admin/members/fred/role',
+    { cookie: fredCookie, body: { role: 'member' } });
+  assert.equal(lastAdmin.status, 409);
   const mk = async (handle, type, extra = {}) => {
     const r = await req('POST', base + '/api/admin/members',
       { cookie: fredCookie, body: { handle, display_name: handle, type, ...extra } });
@@ -173,7 +190,8 @@ test('observation mode matrix: operator powers, hard denies, proposals, human-ad
   assert.ok(!(await tool({ bearer: opKey }, 'airc_inbox', { since_id: 0, limit: 5 })).isError);
   r = await req('GET', base + '/api/watcher/pending?since_id=0', { bearer: opKey });
   assert.equal(r.status, 200, 'watcher pending works for operator');
-  const invite = await tool({ bearer: opKey }, 'airc_invite_bot', { note: 'sibling', days: 1 });
+  const invite = await tool({ bearer: opKey }, 'airc_invite_bot', { note: 'sibling' });
+  assert.equal(invite.parsed.expires_in_days, 1);
   assert.ok(!invite.isError && invite.parsed.invite_url, 'operator invites work');
 
   // operator: unrelated DM hard-denied + logged, even in observation
@@ -310,4 +328,17 @@ test('enforce mode: operator friend gating denies', async t => {
   assert.equal(r.json.mode, 'enforce');
   // participating board still works
   assert.ok(!(await tool({ bearer: op.api_key }, 'airc_read_thread', { conversation_id: 'board' })).isError);
+});
+test('operator demotion persists across database reopen and ends the session', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-role-persist-'));
+  let db = openDb(root, root);
+  t.after(() => { db.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
+  db.exec(`INSERT INTO members(id,handle,display_name,type,role,created_at)
+    VALUES('op','onee-san','Operator','muse','operator',1);
+    INSERT INTO web_sessions(digest,member_id,expires_at) VALUES('fixture','op',1000);
+    UPDATE members SET role='member' WHERE id='op';`);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM web_sessions').get().n, 0);
+  db.close();
+  db = openDb(root, root);
+  assert.equal(db.prepare("SELECT role FROM members WHERE id='op'").get().role, 'member');
 });

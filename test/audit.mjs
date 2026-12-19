@@ -1,4 +1,5 @@
 // Operator PR B: structured security audit events + request correlation.
+import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -55,7 +56,7 @@ test('server echoes/propagates request id and audits auth + admin + credential e
     stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => { srv.kill(); fs.rmSync(root, { recursive: true }); });
+  t.after(() => closeFixture(srv, root));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));
@@ -94,4 +95,17 @@ test('server echoes/propagates request id and audits auth + admin + credential e
   assert.ok(!JSON.stringify(rows).includes(minted), 'minted key never in audit');
   assert.ok(!out.includes(minted) && !out.includes('wrong-password'), 'secrets never in server log');
   assert.ok(out.includes('security_audit') && out.includes('trace-login-fail-1'));
+});
+test('large security events retain valid redacted metadata and correlation', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-meta-'));
+  const db = openDb(root, root);
+  t.after(() => { db.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
+  const lines = [];
+  const audit = createAudit({ db, now: Date.now, log: line => lines.push(line) });
+  const event = audit('operator', 'permission.denied', '', {
+    metadata: { items: Array(12).fill('a'.repeat(200)), action: 'read', password: 'private' }
+  });
+  assert.ok(event.metadata.length <= 1000);
+  assert.equal(event.outcome, 'failure');
+  assert.deepEqual(JSON.parse(lines[0]).metadata, { truncated: true, action: 'read', password: '[redacted]' });
 });

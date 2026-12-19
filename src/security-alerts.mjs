@@ -18,12 +18,20 @@ const ALERTABLE = [
   /^recovery\.operator\./,
   /^backup\.(failed|stale)$/,
   /^mfa\.(recovery_code\.used|disabled|replaced|.*\.denied)$/,
-  /^permission\.(denied|would_deny)$/,
+  // The observation period is advisory. Retain the audit trail without paging on every scan.
+  /^permission\.(denied|clock_failed)$/,
   /^credential\.inactivity\.dormant$/,
 ];
 
 export function isSecurityAlertEvent(event, actorMember = null) {
   if (!event?.action) return false;
+  if (event.action === 'permission.denied') {
+    // Filtering routine inbox listings is expected. Explicit denials still alert.
+    try {
+      const m = typeof event.metadata === 'string' ? JSON.parse(event.metadata) : event.metadata;
+      if (m?.action === 'friend_gate' && m.explicit === false && m.hard === false) return false;
+    } catch { /* Missing or malformed context must still alert. */ }
+  }
   if (ALERTABLE.some(re => re.test(event.action))) return true;
   // Credential changes by an admin/operator on any account are admin actions;
   // a member rotating their own key is routine and does not alert.

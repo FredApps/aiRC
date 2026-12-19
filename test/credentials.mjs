@@ -1,5 +1,6 @@
 // Operator PR G: credential last-used tracking, 30d/90d inactivity report,
 // overlapping API-key and OAuth rotation.
+import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -34,7 +35,7 @@ test('last-used, report metadata-only, overlapping rotation (keys + OAuth)', asy
     stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => { srv.kill(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => closeFixture(srv, root));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));

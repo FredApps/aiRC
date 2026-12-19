@@ -1,5 +1,6 @@
 // Operator PR E: coalesced security alerts + backup monitoring.
 // Resend is mocked; no real email, no WebAlert involvement.
+import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -33,12 +34,17 @@ test('alerter coalesces a burst into one email with counts', async () => {
 });
 
 test('alertable event selection', () => {
+  const denial = metadata => isSecurityAlertEvent({ action: 'permission.denied', metadata });
+  assert.equal(denial(JSON.stringify({ action: 'friend_gate', explicit: false, hard: false })), false);
+  assert.equal(denial(JSON.stringify({ action: 'friend_gate', explicit: true, hard: false })), true);
+  assert.equal(denial('{'), true);
+  assert.equal(isSecurityAlertEvent({ action: 'permission.clock_failed' }), true);
   for (const action of ['join.request', 'join.approve', 'join.reject', 'report',
     'admin.member.create', 'invite.create', 'connection.revoke',
-    'recovery.operator.ineligible', 'backup.failed', 'backup.stale'])
+    'recovery.operator.ineligible', 'permission.denied', 'backup.failed', 'backup.stale'])
     assert.ok(isSecurityAlertEvent({ action }), action);
   for (const action of ['message.post', 'invite.create.bound', 'doorbell.sent',
-    'alert.sent', 'auth.login', 'friend.request'])
+    'alert.sent', 'auth.login', 'friend.request', 'permission.would_deny'])
     assert.ok(!isSecurityAlertEvent({ action }), action);
   assert.ok(!isSecurityAlertEvent({ action: 'api_key.mint' }, { is_admin: 0 }), 'own key routine');
   assert.ok(isSecurityAlertEvent({ action: 'api_key.revoke' }, { is_admin: 1 }), 'admin key action alerts');
@@ -93,7 +99,7 @@ test('server: join/report/admin coalesce to Resend; backup endpoint + stale aler
     stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => { srv.kill(); resend.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => closeFixture(srv, root, resend));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));

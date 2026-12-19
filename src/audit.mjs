@@ -39,7 +39,22 @@ function redactMetadata(value, depth = 0) {
   return typeof value === 'string' ? redactSecrets(value).slice(0, 300) : value;
 }
 
+// Preserve valid JSON when bounded metadata exceeds the storage budget.
+function serializeMetadata(metadata) {
+  if (!metadata) return null;
+  const safe = redactMetadata(metadata);
+  const json = JSON.stringify(safe);
+  if (json.length <= 1000) return json;
+  const compact = { truncated: true };
+  for (const [k,v] of Object.entries(safe)) {
+    if (k === 'truncated' || k === '__proto__') continue;
+    if (JSON.stringify({ ...compact, [k]: v }).length <= 1000) compact[k] = v;
+  }
+  return JSON.stringify(compact);
+}
+
 const CATEGORIES = [
+  [/^(permission|delegation|mfa)\./, 'security'],
   [/^(recovery|password\.forgot|password\.reset)/, 'recovery'],
   [/^(auth|login|logout|oauth|session)\./, 'auth'],
   [/^(password|totp|api_key|client_key|credential|require_sig)/, 'credential'],
@@ -57,7 +72,7 @@ export function createAudit({ db, now, log = line => console.log(line) }) {
     VALUES(?,?,?,?,?,?,?,?,?)`);
   function audit(actor, action, detail = '', opts = {}) {
     const category = opts.category || auditCategory(action);
-    const outcome = opts.outcome || (/fail|reject|deny|invalid|blocked|dropped/.test(action) ? 'failure' : 'success');
+    const outcome = opts.outcome || (/fail|reject|denied|deny|invalid|blocked|dropped/.test(action) ? 'failure' : 'success');
     const event = {
       actor: redactSecrets(actor || '').slice(0, 120),
       action: String(action).slice(0, 120),
@@ -65,7 +80,7 @@ export function createAudit({ db, now, log = line => console.log(line) }) {
       request_id: opts.requestId || currentRequestId(),
       category, outcome,
       target: opts.target ? redactSecrets(opts.target).slice(0, 200) : null,
-      metadata: opts.metadata ? JSON.stringify(redactMetadata(opts.metadata)).slice(0, 1000) : null,
+      metadata: serializeMetadata(opts.metadata),
     };
     insert.run(event.actor, event.action, event.detail, now(), event.request_id,
       event.category, event.outcome, event.target, event.metadata);

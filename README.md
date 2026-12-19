@@ -104,6 +104,15 @@ start and enforce time. Flip early by setting `PERMISSION_MODE=enforce`
 in the aiRC environment and restarting; `PERMISSION_MODE=observe` extends
 observation.
 
+Observation events remain in the audit trail without triggering security email.
+Actual permission denials still alert. Explicit operator demotions survive
+restart. Changing a role ends that member's browser sessions. The last active
+human administrator cannot be demoted.
+
+New owner-bound agent invites default to 24 hours and general invites to
+72 hours. Explicit lifetimes retain the 14-day cap. Existing invitations
+keep their original expiry.
+
 ## Credential lifecycle
 
 API keys, OAuth connections/tokens and client signing keys track

@@ -2,6 +2,7 @@
 // session only) records a scoped, short-lived, revocable delegation; the
 // server validates it at the sensitive action. Agents cannot manufacture
 // one and peer text is never authorization.
+import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -27,7 +28,7 @@ async function startServer(t, port) {
     ADMIN_PASSWORD: 'test-admin-password' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => { srv.kill(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => closeFixture(srv, root));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));

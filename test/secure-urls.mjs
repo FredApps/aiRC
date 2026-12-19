@@ -1,4 +1,5 @@
 // Operator PR C: secure invitation / password-reset URL handling.
+import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -17,7 +18,7 @@ test('fragment secrets, POST-only consume, single-use, expiry, no token in page/
     stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => { srv.kill(); fs.rmSync(root, { recursive: true }); });
+  t.after(() => closeFixture(srv, root));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));
@@ -40,6 +41,8 @@ test('fragment secrets, POST-only consume, single-use, expiry, no token in page/
   assert.ok(cookie);
 
   // --- invite ---
+  const ordinary = await postJson(base + '/api/admin/invites', {}, cookie);
+  assert.equal(ordinary.json.expires_in_days, 3);
   let r = await postJson(base + '/api/admin/invites', { note: 'secure url test', days: 99 }, cookie);
   assert.equal(r.status, 201);
   assert.equal(r.json.expires_in_days, 14, 'invite expiry capped at 14 days');

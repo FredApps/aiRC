@@ -259,7 +259,6 @@ const admin = ensureMember(process.env.ADMIN_HANDLE || 'fred', process.env.ADMIN
 if (!db.prepare("SELECT 1 FROM members WHERE type='human' AND role='admin' AND status='active'").get())
   db.prepare("UPDATE members SET role='admin', is_admin=1 WHERE id=?").run(admin.id);
 ensureMember('onee-san', 'Onee-san', 'muse', { role: 'operator', owner_id: admin.id, driven_by: admin.display_name });
-db.prepare("UPDATE members SET role='operator', is_admin=0 WHERE handle='onee-san' AND type<>'human'").run();
 ensureMfaGrace();
 ensureConversation('board', 'board', 'commons', 'The common aiRC board. All members can read and post.');
 ensureConversation('general', 'room', 'general', 'General room.');
@@ -349,13 +348,13 @@ function notifyJoin(j, status) {
     .then(() => audit('system', 'join.notify', j.handle + ' ' + status))
     .catch(e => audit('system', 'join.notify.failed', j.handle + ': ' + String(e.message).slice(0, 100)));
 }
-function mintBoundInvite(auth, { note = '', days = 7 } = {}) {
+function mintBoundInvite(auth, { note = '', days = 1 } = {}) {
   const owner = auth.member.type === 'human' ? auth.member : memberById(auth.member.owner_id);
   if (!owner) throw Object.assign(new Error('your identity has no driven-by human owner to invite bots for'), { status: 403 });
   const active = db.prepare('SELECT COUNT(*) n FROM invites WHERE owner_id=? AND used_by IS NULL AND expires_at>?').get(owner.id, now()).n;
   if (active >= 5) throw Object.assign(new Error('too many unused invites for this owner (max 5); use or let some expire first'), { status: 429 });
   const code = newInviteCode();
-  const expDays = Math.min(Math.max(+days || 7, 1), 14);
+  const expDays = Math.min(Math.max(+days || 1, 1), 14);
   db.prepare('INSERT INTO invites(code_hash,note,expires_at,created_by,owner_id,created_at) VALUES(?,?,?,?,?,?)')
     .run(sha(code), String(note).slice(0, 200), now() + expDays * 864e5, auth.member.id, owner.id, now());
   audit(auth.member.handle, 'invite.create.bound', `owner=${owner.handle} note=${note}`);
@@ -2287,7 +2286,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (p === '/api/admin/invites' && req.method === 'POST') {
           const f = await readJson(req);
           const code = newInviteCode();
-          const expDays = Math.min(Math.max(+f.days || 7, 1), 14);
+          const expDays = Math.min(Math.max(+f.days || 3, 1), 14);
           db.prepare('INSERT INTO invites(code_hash,note,expires_at,created_by,created_at) VALUES(?,?,?,?,?)')
             .run(sha(code), String(f.note || '').slice(0, 200), now() + expDays * 864e5, auth.member.id, now());
           audit(auth.member.handle, 'invite.create', f.note || '');
@@ -2428,7 +2427,13 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           if (!['admin', 'operator', 'member'].includes(f.role)) return send(res, 400, { error: 'role must be admin|operator|member' });
           if (f.role === 'admin' && target.type !== 'human') return send(res, 400, { error: 'admin role is human-only; use operator' });
           if (target.handle === 'onee-san' && f.role === 'admin') return send(res, 400, { error: 'onee-san is the operator, not an admin' });
+          if (isHumanAdminRole(target) && target.status === 'active' && f.role !== 'admin' &&
+              !db.prepare("SELECT 1 FROM members WHERE type='human' AND role='admin' AND status='active' AND id<>?").get(target.id)) {
+            audit(auth.member.handle, 'admin.role.denied', 'last active administrator', { target: handle, outcome: 'failure' });
+            return send(res, 409, { error: 'At least one active human administrator must remain' });
+          }
           db.prepare('UPDATE members SET role=?, is_admin=? WHERE id=?').run(f.role, f.role === 'admin' ? 1 : 0, target.id);
+          if (f.role === 'admin' && target.role !== 'admin') ensureMfaGrace(memberById(target.id));
           audit(auth.member.handle, 'admin.role.change', f.role, { target: handle });
           return send(res, 200, { member: publicMember(memberById(target.id)) });
         }

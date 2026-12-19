@@ -1,4 +1,5 @@
 // Operator PR D: verified recovery email + operator-assisted recovery.
+import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -25,7 +26,7 @@ test('verified recovery email, operator trigger, generic responses, limits', asy
     stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => { srv.kill(); resend.close(); fs.rmSync(root, { recursive: true }); });
+  t.after(() => closeFixture(srv, root, resend));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));

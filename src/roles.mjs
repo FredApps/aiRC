@@ -72,18 +72,25 @@ export function createPermissionGate({ db, audit = () => {}, now = Date.now, env
   let startedAt = null;
   try {
     const row = db?.prepare("SELECT value FROM system_state WHERE key='permission_observation_started_at'").get();
-    if (row?.value) startedAt = +row.value;
-    if (!startedAt) {
+    if (row) {
+      startedAt = Number(row.value);
+      if (!Number.isSafeInteger(startedAt) || startedAt <= 0 || !Number.isFinite(new Date(startedAt).getTime()))
+        throw new Error('Invalid permission observation timestamp');
+    } else {
       startedAt = now();
       db?.prepare("INSERT OR REPLACE INTO system_state(key,value,updated_at) VALUES('permission_observation_started_at',?,?)")
         .run(String(startedAt), now());
     }
-  } catch { startedAt = now(); }
+  } catch {
+    // An unreadable observation clock must never silently start a new grace period.
+    startedAt = null;
+    audit('system', 'permission.clock_failed', 'Unable to load permission rollout state', { outcome: 'failure' });
+  }
   const observationMs = Math.max(0, +(env.PERMISSION_OBSERVATION_MS ?? OBSERVATION_MS));
   const configured = String(env.PERMISSION_MODE || 'auto').toLowerCase();
 
   function mode() {
-    if (configured === 'enforce') return 'enforce';
+    if (startedAt === null || configured === 'enforce') return 'enforce';
     if (configured === 'observe') return 'observe';
     return now() < startedAt + observationMs ? 'observe' : 'enforce';
   }
@@ -91,18 +98,23 @@ export function createPermissionGate({ db, audit = () => {}, now = Date.now, env
     return {
       mode: mode(),
       configured_mode: configured,
-      observation_started_at: new Date(startedAt).toISOString(),
-      enforce_at: configured === 'observe' ? null
+      observation_started_at: startedAt === null ? null : new Date(startedAt).toISOString(),
+      enforce_at: startedAt === null || configured !== 'auto' ? null
         : new Date(startedAt + observationMs).toISOString(),
       observing: mode() === 'observe',
       flip: 'Set PERMISSION_MODE=enforce in the aiRC environment and restart to enforce now; PERMISSION_MODE=observe extends observation; default (auto) enforces 72h after observation_started_at.',
     };
   }
   const logged = new Map();
+  let sweepAt = 0;
   function logOnce(key, fn) {
-    const last = logged.get(key) || 0;
-    if (now() - last < 60e3) return;
-    logged.set(key, now());
+    const ts = now();
+    if (ts >= sweepAt) {
+      for (const [k, last] of logged) if (ts - last >= 60e3) logged.delete(k);
+      sweepAt = ts + 60e3;
+    }
+    if (logged.has(key) && ts - logged.get(key) < 60e3) return;
+    logged.set(key, ts);
     fn();
   }
   // Returns true when the action must be denied. In observation mode a
@@ -111,7 +123,7 @@ export function createPermissionGate({ db, audit = () => {}, now = Date.now, env
     const deny = hard || mode() === 'enforce';
     // Logged in both modes (deduped per member/action/target/minute so
     // inbox scans cannot flood the audit log).
-    logOnce(`${member?.handle}|${action}|${target}|${deny ? 'deny' : 'would'}`, () =>
+    logOnce(`${member?.handle}|${action}|${target}|${explicit}|${deny ? 'deny' : 'would'}`, () =>
       audit(member?.handle || 'system', deny ? 'permission.denied' : 'permission.would_deny',
         detail || action, { target: String(target || ''), outcome: 'failure',
           metadata: { action, role: roleOf(member), mode: mode(), hard, explicit } }));

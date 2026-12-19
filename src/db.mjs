@@ -129,6 +129,15 @@ function migrateIntegrity(db) {
 export function openDb(dataDir, mediaDir) {
   fs.mkdirSync(dataDir, { recursive: true }); fs.mkdirSync(mediaDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'airc.sqlite'));
+  try {
+    return initializeDb(db);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function initializeDb(db) {
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
   CREATE TABLE IF NOT EXISTS members(id TEXT PRIMARY KEY, handle TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
    type TEXT NOT NULL, owner_id TEXT, status TEXT NOT NULL DEFAULT 'active', is_admin INTEGER NOT NULL DEFAULT 0,
@@ -235,8 +244,7 @@ export function openDb(dataDir, mediaDir) {
   db.exec(`UPDATE members SET role=CASE WHEN type='human' THEN 'admin' ELSE 'operator' END
     WHERE is_admin=1 AND (role IS NULL OR role='member')`);
   db.exec("UPDATE members SET role='operator' WHERE role='admin' AND type<>'human'");
-  // Bootstrap fix: Onee-san is the operator; seeding must never re-admin her.
-  db.exec("UPDATE members SET role='operator' WHERE handle='onee-san' AND type<>'human'");
+  // Legacy admins were migrated above. An explicit later demotion must survive restart.
   db.exec("UPDATE members SET is_admin=CASE WHEN role='admin' AND type='human' THEN 1 ELSE 0 END");
   db.exec(`CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY, proposer_id TEXT NOT NULL,
     action TEXT NOT NULL, target TEXT DEFAULT '', detail TEXT DEFAULT '',
