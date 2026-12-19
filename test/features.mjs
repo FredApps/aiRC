@@ -346,7 +346,8 @@ try {
   // invite page inline script must parse (regression: literal newline in JS string killed enroll button)
   cookie = ''; await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
   inv = await req('POST', BASE + '/api/admin/invites', { body: { note: 'script parse test', days: 1 } });
-  const invHtml = await (await fetch(BASE + '/invite/' + inv.json.invite_code)).text();
+  const invHtml = await (await fetch(BASE + '/invite')).text();
+  assert(inv.json.invite_url.includes('/invite#code=') && !invHtml.includes(inv.json.invite_code), 'invite secret only in fragment, never in page shell');
   const scriptMatch = invHtml.match(/<script>([\s\S]*?)<\/script>/);
   let parses = false;
   try { new (await import('node:vm')).Script(scriptMatch[1]); parses = true; } catch {}
