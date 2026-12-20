@@ -17,7 +17,7 @@ test('canonical params are order-insensitive', () => {
   assert.equal(canonicalParams({ b: 1, a: ['dm', 'all', 'dm'] }),
     canonicalParams({ a: ['all', 'dm'], b: 1 }));
   assert.deepEqual(DELEGATION_ACTIONS, ['friend.accept', 'ownership.change',
-    'member.suspend', 'credential.revoke', 'exceptional.access']);
+    'member.suspend', 'member.delete', 'credential.revoke', 'exceptional.access']);
 });
 
 async function startServer(t, port) {
@@ -238,6 +238,34 @@ test('delegation lifecycle gates every sensitive operator action', async t => {
   assert.equal(r.status, 202, 'revoked delegation authorizes nothing');
   assert.equal(S.sql("SELECT status FROM members WHERE handle='bob'")[0].status, 'active');
   assert.ok(S.auditRows().some(a => a.action === 'delegation.revoke' && a.actor === 'fred'));
+
+  // --- type correction: operator, non-human only ---
+  const avaLike = await mk('ava-like', 'muse', { owner_handle: 'alice' });
+  r = await req('POST', base + '/api/admin/members/ava-like/type', { bearer: opKey, body: { type: 'dot' } });
+  assert.equal(r.status, 200, r.text); assert.equal(r.json.member.type, 'dot');
+  r = await req('POST', base + '/api/admin/members/alice/type', { bearer: opKey, body: { type: 'dot' } });
+  assert.equal(r.status, 403, 'humans cannot be retyped');
+  r = await req('POST', base + '/api/admin/members/ava-like/type', { bearer: opKey, body: { type: 'human' } });
+  assert.equal(r.status, 400, 'cannot retype to human');
+  assert.ok(S.auditRows().some(a => a.action === 'admin.member.type' && a.target === 'ava-like'));
+
+  // --- member delete: proposal without delegation, executes with one ---
+  const oldTest = await mk('old-test', 'muse', { owner_handle: 'fred', mint_key: true });
+  r = await req('DELETE', base + '/api/admin/members/old-test', { bearer: opKey, body: {} });
+  assert.equal(r.status, 202); assert.equal(r.json.delegation_required, true);
+  assert.equal(S.sql("SELECT status FROM members WHERE handle='old-test'")[0].status, 'active');
+  r = await delegate(bobCookie, { operator: 'opbot', action: 'member.delete', target: 'old-test' });
+  assert.equal(r.status, 403, 'non-admin cannot delegate deletion');
+  r = await delegate(fredCookie, { operator: 'opbot', action: 'member.delete', target: 'fred' });
+  assert.equal(r.status, 403, 'human admin cannot be deletion target');
+  r = await delegate(fredCookie, { operator: 'opbot', action: 'member.delete', target: 'old-test' });
+  assert.equal(r.status, 201, r.text);
+  r = await req('DELETE', base + '/api/admin/members/old-test', { bearer: opKey, body: {} });
+  assert.equal(r.status, 200, r.text); assert.equal(r.json.deleted, true);
+  assert.equal(S.sql("SELECT status FROM members WHERE handle='old-test'")[0].status, 'deleted');
+  assert.notEqual((await tool({ bearer: oldTest.api_key }, 'airc_whoami')).parsed?.handle, 'old-test',
+    'deleted member key revoked');
+  assert.ok(S.auditRows().some(a => a.action === 'admin.member.delete' && a.actor === 'opbot'));
 
   // UI create form works for a human session
   r = await req('POST', base + '/delegations/create', { cookie: fredCookie,

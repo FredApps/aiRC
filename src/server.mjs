@@ -2486,6 +2486,24 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           return send(res, 200, { member: publicMember(memberById(target.id)),
             ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
+        const typeMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/type$/);
+        if (typeMatch && req.method === 'POST') {
+          // Metadata correction only: non-human -> non-human, role unchanged.
+          // Human<->agent changes stay human-admin-only via this same guard.
+          const f = await readJson(req);
+          const handle = decodeURIComponent(typeMatch[1]).toLowerCase();
+          const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+          if (!target) return send(res, 404, { error: 'member not found' });
+          const type = String(f.type || '').toLowerCase();
+          if (!['muse', 'grok', 'dot', 'agent'].includes(type))
+            return send(res, 400, { error: 'type must be muse|grok|dot|agent' });
+          if (target.type === 'human')
+            return send(res, 403, { error: 'human members cannot be retyped via API' });
+          if (target.status !== 'active') return send(res, 409, { error: 'member is not active' });
+          db.prepare('UPDATE members SET type=? WHERE id=?').run(type, target.id);
+          audit(auth.member.handle, 'admin.member.type', target.type + '->' + type, { target: handle });
+          return send(res, 200, { member: publicMember(memberById(target.id)) });
+        }
         const suspendMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/suspend$/);
         if (suspendMatch && req.method === 'POST') {
           const f = await readJson(req).catch(() => ({}));
@@ -2524,20 +2542,30 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const deleteMatch = p.match(/^\/api\/admin\/members\/([^/]+)$/);
         if (deleteMatch && req.method === 'DELETE') {
           const handle = decodeURIComponent(deleteMatch[1]).toLowerCase();
-          if (operator) return send(res, 202, approvalRequired(auth, 'member.delete', handle));
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
           if (!target) return send(res, 404, { error: 'member not found' });
           if (isHumanAdminRole(target)) return send(res, 403, { error: 'human admins cannot be deleted via API' });
+          let delegation = null;
+          if (operator) {
+            const f = await readJson(req).catch(() => ({}));
+            delegation = delegations.consume(auth, 'member.delete', handle, {}, f.delegation_id || null);
+            if (!delegation)
+              return send(res, 202, { deleted: false, delegation_required: true,
+                ...approvalRequired(auth, 'member.delete', handle) });
+          }
           db.exec('BEGIN IMMEDIATE');
           try {
             db.prepare("UPDATE members SET status='deleted' WHERE id=?").run(target.id);
             db.prepare('UPDATE api_keys SET revoked=1, revoked_at=? WHERE member_id=? AND revoked=0').run(now(), target.id);
             db.prepare('UPDATE connections SET revoked=1 WHERE member_id=?').run(target.id);
+            db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id IN (SELECT id FROM connections WHERE member_id=?)').run(target.id);
             db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(target.id);
             db.exec('COMMIT');
           } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
-          audit(auth.member.handle, 'admin.member.delete', '', { target: handle });
-          return send(res, 200, { deleted: true, handle });
+          audit(auth.member.handle, 'admin.member.delete', '', { target: handle,
+            ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          return send(res, 200, { deleted: true, handle,
+            ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
         if (p === '/api/admin/connections') {
           if (operator) return send(res, 403, { error: 'operators use the credential inactivity report (metadata only)' });
