@@ -14,6 +14,7 @@ export const DELEGATION_ACTIONS = [
   'friend.accept',        // target: friendship id; params: {scopes:[...]}
   'ownership.change',     // target: member handle; params: {owner_handle}
   'member.suspend',       // target: member handle; params: {suspended:bool}
+  'member.delete',        // target: member handle
   'credential.revoke',    // target: api_key:<id>|connection:<id>|client_key:<handle>
   'exceptional.access',   // target: conversation id (one explicit read)
 ];
@@ -91,6 +92,15 @@ export function createDelegations({ db, audit = () => {}, now, idGen, memberById
         if (isHumanAdminRole(member)) throw err('human admins cannot be suspended', 403);
         if (member.id === authorizer.id) throw err('cannot delegate your own suspension', 403);
         return { target: member.handle, params: { suspended: params.suspended !== false } };
+      }
+      case 'member.delete': {
+        if (!admin) throw err('only a human admin can delegate a member deletion', 403);
+        const member = byHandle(target);
+        if (!member) throw err('member not found', 404);
+        if (isHumanAdminRole(member)) throw err('human admins cannot be deleted', 403);
+        if (member.id === authorizer.id) throw err('cannot delegate your own deletion', 403);
+        if (member.status !== 'active') throw err('member is not active', 409);
+        return { target: member.handle, params: {} };
       }
       case 'credential.revoke': {
         const m = target.match(/^(api_key|connection|client_key):(.+)$/);

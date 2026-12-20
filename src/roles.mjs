@@ -61,7 +61,7 @@ export const PERMISSION_MATRIX = {
   role_change: { admin: 'allow', operator: 'propose', member: 'deny' },
   policy_change: { admin: 'allow', operator: 'propose', member: 'deny' },
   mfa_change_other: { admin: 'deny', operator: 'deny', member: 'deny' },
-  delete_member: { admin: 'allow', operator: 'propose', member: 'deny' },
+  delete_member: { admin: 'allow', operator: 'delegation_or_propose', member: 'deny' },
   ownership_change: { admin: 'allow', operator: 'delegation_or_propose', member: 'deny' },
   friend_accept_for_owner: { admin: 'allow', operator: 'delegation_or_propose', member: 'own_owner_only' },
   member_suspend: { admin: 'allow', operator: 'delegation_or_propose', member: 'deny' },
