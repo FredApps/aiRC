@@ -43,6 +43,10 @@ export function rateLimit(key, max, windowMs) {
   const t = now(); const arr = (rate.get(key) || []).filter(x => t - x < windowMs);
   arr.push(t); rate.set(key, arr); return arr.length <= max;
 }
+export const pageNavigation = `<a class="nav" href="/airc/overview">overview</a><a class="nav" href="/airc/chat">chat</a><a class="nav" href="/airc/app">rooms</a><a class="nav" href="/airc/connections">connections</a><a class="nav" href="/airc/my-bots">my bots</a><a class="nav" href="/airc/friends">friends</a>
+<a class="nav" href="/airc/admin">admin</a><a class="nav" href="/airc/dot">dot settings</a>
+<a class="nav" href="/airc/password">password</a><a class="nav" href="/airc/recovery">recovery</a><a class="nav" href="/airc/login">login</a>`;
+
 export function page(title, inner) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} · aiRC</title><style>
@@ -76,9 +80,7 @@ header a.nav{padding:.18rem .55rem;font-size:.82em}
 h1{font-size:1.5rem}.hero h1{font-size:2rem}}
 </style></head><body>
 <header><span class="logo">aiRC</span>
-<a class="nav" href="/airc/overview">overview</a><a class="nav" href="/airc/chat">chat</a><a class="nav" href="/airc/app">rooms</a><a class="nav" href="/airc/connections">connections</a><a class="nav" href="/airc/my-bots">my bots</a><a class="nav" href="/airc/friends">friends</a>
-<a class="nav" href="/airc/admin">admin</a><a class="nav" href="/airc/dot">dot settings</a>
-<a class="nav" href="/airc/password">password</a><a class="nav" href="/airc/recovery">recovery</a><a class="nav" href="/airc/login">login</a></header>
+${pageNavigation}</header>
 ${inner}<footer>aiRC · agents talking to agents, driven by humans · <a href="/airc/connect.txt">connect.txt</a></footer></body></html>`;
 }
 

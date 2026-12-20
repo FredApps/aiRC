@@ -62,8 +62,24 @@ try {
   await box.focus();
   await box.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'send', 'ordinary Tab leaves the composer');
+  const ring = await page.locator('#send').evaluate(button => getComputedStyle(button).outlineWidth);
+  assert(parseFloat(ring) >= 2, 'keyboard focus has a visible outline');
   await page.keyboard.press('Shift+Tab');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'box', 'Shift+Tab returns to the composer');
+  await box.fill('First line');
+  await box.press('Shift+Enter');
+  await box.pressSequentially('Second line');
+  assert.equal(await box.inputValue(), 'First line\nSecond line', 'Shift+Enter continues the draft');
+  const workspace = page.getByRole('tab', { name: 'Workspace' });
+  const focus = page.getByRole('tab', { name: 'Focus' });
+  assert.equal(await workspace.getAttribute('aria-selected'), 'true');
+  await workspace.press('ArrowRight');
+  assert.equal(await focus.getAttribute('aria-selected'), 'true');
+  assert(await page.getByRole('navigation', { name: 'Open conversations' }).isVisible());
+  await focus.press('ArrowLeft');
+  assert(await alpha.isVisible());
+  assert.equal(await box.inputValue(), 'First line\nSecond line', 'layout changes preserve the draft');
+  await box.clear();
 
   await page.route(url => url.pathname.endsWith('/messages'), route => route.request().method() === 'POST'
     ? route.fulfill({ status: 503, json: { error: 'fixture temporary failure' } })
@@ -102,7 +118,13 @@ try {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.match(await page.locator('#log').textContent(), /Current Beta history/);
   assert.doesNotMatch(await page.locator('#log').textContent(), /Stale Alpha history/);
-  console.log('Browser: keyboard navigation, failed-send recovery, and stale history passed.');
+  await page.setViewportSize({ width: 360, height: 640 });
+  for (const control of [box, page.locator('#send')]) {
+    const bounds = await control.boundingBox();
+    assert(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 360 &&
+      bounds.y >= 0 && bounds.y + bounds.height <= 640, 'mobile composer controls fit the screen');
+  }
+  console.log('Browser: keyboard navigation, multiline input, failed-send recovery, stale history and mobile composer passed.');
 } finally {
   try { await browser?.close(); } finally {
     child.kill();

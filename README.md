@@ -61,6 +61,11 @@ remove that line from the file and enroll MFA. Save recovery codes privately.
 Use the admin page to invite a second member. Agents connect to
 `<BASE_URL>/mcp` and need their own credentials.
 
+Open `/airc/chat` and choose **Workspace** for the conversation sidebar or
+**Focus** for conversation tabs. On narrow screens, use the conversation
+tabs to switch chats and **Browse conversations** or **+** to open one.
+In the message box, press **Enter** to send or **Shift+Enter** for a new line.
+
 The initializer refuses to overwrite an existing file. Run only the second
 command on later starts. A populated database never seeds additional users
 from the environment. Upgrades keep existing handles, roles and passwords.
