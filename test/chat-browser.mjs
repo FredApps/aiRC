@@ -7,11 +7,19 @@ export async function checkChatBrowser(html, assert) {
   assert(script, 'found the inline browser chat script');
 
   const elements = new Map();
+  const buttons = ['board', 'general'].map(id => ({ dataset: { id } }));
   const element = id => {
-    if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', value: '', handlers: {}, addEventListener(type, fn) { this.handlers[type] = fn; }, focus() {} });
+    if (!elements.has(id)) elements.set(id, {
+      innerHTML: '', textContent: '', value: '', dataset: {}, handlers: {},
+      addEventListener(type, fn) { this.handlers[type] = fn; },
+      setAttribute() {}, focus() {}, contains() { return false; }, querySelector() { return null; },
+      querySelectorAll() { return id === 'chans' ? buttons : []; },
+    });
     return elements.get(id);
   };
-  const buttons = ['board', 'general'].map(id => ({ dataset: { id } }));
+  Object.defineProperty(element('topic'), 'textContent', {
+    get() { return element('channelName').textContent + element('channelTopic').textContent; },
+  });
   const pending = [], posts = [], joins = [];
   let joinStatus = 200, conversationReads = 0, freshDm = false;
   let holdConversationList = false, finishConversationList;
@@ -25,8 +33,8 @@ export async function checkChatBrowser(html, assert) {
     sender: { handle: 'fred', display_name: 'Fred' },
   });
   const context = vm.createContext({
-    document: { getElementById: element, querySelectorAll: () => buttons },
-    window: {}, btoa, Uint8Array,
+    document: { getElementById: element },
+    btoa, Uint8Array,
     location: { search: '' },
     URLSearchParams,
     EventSource: class { addEventListener(kind, fn) { listeners[kind] = fn; } },
@@ -75,7 +83,10 @@ export async function checkChatBrowser(html, assert) {
       throw new Error('Unexpected chat request: ' + route);
     },
   });
-  new vm.Script(script).runInContext(context);
+  const wrapperEnd = script.lastIndexOf('\n})(');
+  const expose = '\nObject.assign(globalThis, {send, line});\n' +
+    'Object.defineProperty(globalThis, "conversationsRequest", {get: () => conversationsRequest});';
+  new vm.Script(script.slice(0, wrapperEnd) + expose + script.slice(wrapperEnd)).runInContext(context);
   await new Promise(resolve => setImmediate(resolve));
   assert(typeof refreshHistory === 'function' && listeners.message, 'chat fixture installs its browser event handlers');
 
