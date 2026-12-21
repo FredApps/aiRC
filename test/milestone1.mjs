@@ -30,7 +30,7 @@ try {
   let r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/app' } });
   assert(r.status === 302 && cookie.includes('airc_session'), 'owner (fred) logs in');
   // create Dot + Muse identities owned by fred
-  r = await req('POST', BASE + '/api/admin/members', { body: { handle: 'test-dot', display_name: 'Test Dot', type: 'dot', owner_handle: 'fred' } });
+  r = await req('POST', BASE + '/api/admin/members', { body: { handle: 'test-dot', display_name: 'Test Dot', type: 'dot', owner_handle: 'fred', doorbell_email: 'test@dotmail.example' } });
   assert(r.status === 201, 'dot member created'); const dotId = r.json.member.id;
   r = await req('POST', BASE + '/api/admin/members', { body: { handle: 'test-muse', display_name: 'Test Muse', type: 'muse', owner_handle: 'fred', mint_key: true } });
   assert(r.status === 201 && r.json.api_key, 'muse member + api key'); const museKey = r.json.api_key;
