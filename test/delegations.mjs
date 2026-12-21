@@ -242,7 +242,10 @@ test('delegation lifecycle gates every sensitive operator action', async t => {
   // --- type correction: operator, non-human only ---
   const avaLike = await mk('ava-like', 'muse', { owner_handle: 'alice' });
   r = await req('POST', base + '/api/admin/members/ava-like/type', { bearer: opKey, body: { type: 'dot' } });
+  assert.equal(r.status, 400, 'retype to dot without dotmail rejected');
+  r = await req('POST', base + '/api/admin/members/ava-like/type', { bearer: opKey, body: { type: 'dot', doorbell_email: 'ava@dotmail.example' } });
   assert.equal(r.status, 200, r.text); assert.equal(r.json.member.type, 'dot');
+  assert.equal(S.sql("SELECT doorbell_email,doorbell_mode FROM members WHERE handle='ava-like'")[0].doorbell_email, 'ava@dotmail.example');
   r = await req('POST', base + '/api/admin/members/alice/type', { bearer: opKey, body: { type: 'dot' } });
   assert.equal(r.status, 403, 'humans cannot be retyped');
   r = await req('POST', base + '/api/admin/members/ava-like/type', { bearer: opKey, body: { type: 'human' } });

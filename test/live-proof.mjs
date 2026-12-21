@@ -26,7 +26,7 @@ assert(r.status === 302 && cookie, 'owner logs in to disposable instance');
 r = await req('GET', BASE + '/api/admin/connections');
 assert(r.status === 200 && Array.isArray(r.json?.connections), 'capture baseline connections');
 const beforeIds = new Set(r.json.connections.map(c => c.id));
-r = await req('POST', BASE + '/api/admin/members', { body: { handle: dotHandle, display_name: 'Test Dot', type: 'dot', owner_handle: adminHandle } });
+r = await req('POST', BASE + '/api/admin/members', { body: { handle: dotHandle, display_name: 'Test Dot', type: 'dot', owner_handle: adminHandle, doorbell_email: 'proof@dotmail.example' } });
 const dotId = r.json.member.id; assert(dotId, 'dot identity');
 r = await req('POST', BASE + '/api/admin/members', { body: { handle: museHandle, display_name: 'Test Muse', type: 'muse', owner_handle: adminHandle, mint_key: true } });
 const museKey = r.json.api_key; assert(museKey, 'muse identity + key');
