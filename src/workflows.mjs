@@ -60,6 +60,27 @@ export function createWorkflows({ db, areFriends, memberById }) {
     return tasks;
   }
 
+  function planningGrant({ scope, root, create }, contributor, tasks) {
+    if (!scope || typeof create !== 'boolean') fail(400, 'Invalid planning grant');
+    const requested = grant({ role: 'collaborator', scope, root, permissions: { create } }, tasks);
+    if (scope !== 'workflow' && !contributor.sees(root)) fail(403, 'Agent unavailable');
+    // A visible branch root and all its descendants remain inside the
+    // contributor's branch. A single-task contributor can never extend it.
+    const access = scope === 'workflow' || contributor.details.scope === 'task' ? contributor : requested;
+    return {
+      scope: access.details.scope, root: access.details.root,
+      create: requested.details.permissions.create && contributor.details.permissions.create,
+      sees: access.sees, includesNew: access.includesNew,
+    };
+  }
+
+  function savePlanningGrant(wid, bot, { scope, root, create }) {
+    sql(`INSERT INTO workflow_mcp_grants(workflow_id,agent_id,owner_id,scope,root_task,can_create)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(workflow_id,agent_id) DO UPDATE SET
+      owner_id=excluded.owner_id,scope=excluded.scope,root_task=excluded.root_task,can_create=excluded.can_create`)
+      .run(wid, bot.id, bot.owner_id, scope, root, Number(create));
+  }
+
   function sync(w) {
     const owner = memberById(w.owner_id);
     const grants = new Map(), agents = new Map(), tasks = loadTasks(w), offers = [];
@@ -82,6 +103,17 @@ export function createWorkflows({ db, areFriends, memberById }) {
       const bot = authorized(row.agent_id, row.owner_id);
       if (bot) agents.set(bot.handle, bot);
       else sql('DELETE FROM workflow_agents WHERE workflow_id=? AND agent_id=?').run(w.id, row.agent_id);
+    }
+    const mcpGrants = new Map();
+    for (const row of sql('SELECT * FROM workflow_mcp_grants WHERE workflow_id=?').all(w.id)) {
+      const bot = authorized(row.agent_id, row.owner_id, row.root_task);
+      if (!bot || !agents.has(bot.handle) || (row.root_task !== null && !tasks.has(row.root_task))) {
+        sql('DELETE FROM workflow_mcp_grants WHERE workflow_id=? AND agent_id=?').run(w.id, row.agent_id);
+        continue;
+      }
+      const access = planningGrant({ scope: row.scope, root: row.root_task, create: !!row.can_create },
+        grants.get(row.owner_id), tasks);
+      mcpGrants.set(bot.id, { agent: bot.handle, ...access });
     }
 
     // Walk in insertion order so reopening a prerequisite also gates descendants.
@@ -112,7 +144,7 @@ export function createWorkflows({ db, areFriends, memberById }) {
         offers.push({ task: row.task_id, agent: bot.handle, owner: memberById(bot.owner_id).handle });
       else sql('DELETE FROM workflow_offers WHERE task_id=? AND agent_id=?').run(row.task_id, row.agent_id);
     }
-    return { owner, grants, agents, tasks, offers };
+    return { owner, grants, agents, tasks, offers, mcpGrants };
   }
 
   function reconcileTask(taskId) {
@@ -133,7 +165,7 @@ export function createWorkflows({ db, areFriends, memberById }) {
     return atomic(() => {
       const workflows = [];
       for (const w of visible(me.id)) {
-        const { owner, grants, agents, tasks, offers } = sync(w);
+        const { owner, grants, agents, tasks, offers, mcpGrants } = sync(w);
         const mine = grants.get(me.id);
         if (!mine) continue;
         const limited = mine.details.scope !== 'workflow';
@@ -148,6 +180,9 @@ export function createWorkflows({ db, areFriends, memberById }) {
         }
         workflows.push({
           id: w.id, title: w.title, owner: owner.handle, ...mine.details, members,
+          ...(me.id === owner.id && {
+            mcpGrants: [...mcpGrants.values()].map(({ agent, scope, root, create }) => ({ agent, scope, root, create })),
+          }),
           agents: roster.map(bot => ({
             handle: bot.handle, type: bot.type, owner: memberById(bot.owner_id).handle,
           })),
@@ -160,6 +195,26 @@ export function createWorkflows({ db, areFriends, memberById }) {
       }
       return { me: me.handle, agents: owned(me.id).map(({ handle, type }) => ({ handle, type })), workflows };
     });
+  }
+
+  function createWorkflow(ownerId, title) {
+    const wid = id('wf_');
+    sql('INSERT INTO workflows(id,owner_id,title) VALUES(?,?,?)').run(wid, ownerId, field(title, 'title'));
+    return { id: wid };
+  }
+
+  function addTask(w, tasks, mine, { title, deps = [] }, assign) {
+    title = field(title, 'title');
+    if (!Array.isArray(deps) || new Set(deps).size !== deps.length || !deps.every(d => tasks.has(d) && mine.sees(d)))
+      fail(400, 'Invalid dependencies');
+    if (!mine.includesNew(deps)) fail(403, 'Branch dependency required');
+    const bot = assign?.(deps);
+    const tid = id('task_'), time = now();
+    // MCP also grants update access to creator_id, even after removal.
+    sql('INSERT INTO tasks(id,title,creator_id,created_at,updated_at) VALUES(?,?,?,?,?)').run(tid, title, w.owner_id, time, time);
+    sql('INSERT INTO workflow_tasks(task_id,workflow_id,deps,agent_id,agent_owner_id) VALUES(?,?,?,?,?)')
+      .run(tid, w.id, JSON.stringify(deps), bot?.id ?? null, bot?.owner_id ?? null);
+    return { id: tid };
   }
 
   function change(me, w, body) {
@@ -187,6 +242,17 @@ export function createWorkflows({ db, areFriends, memberById }) {
           ON CONFLICT(workflow_id,member_id) DO UPDATE SET role=excluded.role,scope=excluded.scope,
           root_task=excluded.root_task,permissions=excluded.permissions`)
           .run(w.id, m.id, body.role, scope, root, JSON.stringify(permissions));
+      }
+      return;
+    }
+
+    if (action === 'mcpGrant') {
+      const bot = agents.get(field(body.agent, 'agent'));
+      if (!bot) fail(403, 'Agent unavailable');
+      if (body.scope === 'remove') {
+        sql('DELETE FROM workflow_mcp_grants WHERE workflow_id=? AND agent_id=?').run(w.id, bot.id);
+      } else {
+        savePlanningGrant(w.id, bot, planningGrant(body, grants.get(bot.owner_id), tasks));
       }
       return;
     }
@@ -219,18 +285,7 @@ export function createWorkflows({ db, areFriends, memberById }) {
       return;
     }
     if (action === 'task') {
-      const title = field(body.title, 'title');
-      const deps = body.deps === undefined ? [] : body.deps;
-      if (!Array.isArray(deps) || new Set(deps).size !== deps.length || !deps.every(d => tasks.has(d) && mine.sees(d)))
-        fail(400, 'Invalid dependencies');
-      if (!mine.includesNew(deps)) fail(403, 'Branch dependency required');
-      const bot = body.agent == null ? null : availableBot(null, deps);
-      const tid = id('task_'), time = now();
-      // MCP also grants update access to creator_id, even after removal.
-      sql('INSERT INTO tasks(id,title,creator_id,created_at,updated_at) VALUES(?,?,?,?,?)').run(tid, title, w.owner_id, time, time);
-      sql('INSERT INTO workflow_tasks(task_id,workflow_id,deps,agent_id,agent_owner_id) VALUES(?,?,?,?,?)')
-        .run(tid, w.id, JSON.stringify(deps), bot?.id ?? null, bot?.owner_id ?? null);
-      return { id: tid };
+      return addTask(w, tasks, mine, body, body.agent == null ? null : deps => availableBot(null, deps));
     }
 
     const t = tasks.get(field(body.task, 'task'));
@@ -276,11 +331,7 @@ export function createWorkflows({ db, areFriends, memberById }) {
     const me = actor(member);
     if (typeof body?.action !== 'string') fail(400, 'Invalid action');
     return atomic(() => {
-      if (body.action === 'create') {
-        const wid = id('wf_');
-        sql('INSERT INTO workflows(id,owner_id,title) VALUES(?,?,?)').run(wid, me.id, field(body.title, 'title'));
-        return { id: wid };
-      }
+      if (body.action === 'create') return createWorkflow(me.id, body.title);
       const w = workflow(field(body.workflow, 'workflow'));
       if (!w) fail(404, 'Workflow not found');
       const result = change(me, w, body);
@@ -289,5 +340,43 @@ export function createWorkflows({ db, areFriends, memberById }) {
     });
   }
 
-  return { snapshot, act, reconcileTask, reconcileMember, checkStatus };
+  function agentAct(member, action, args = {}) {
+    const result = atomic(() => {
+      const bot = member?.id && memberById(member.id);
+      if (bot?.status !== 'active' || bot.type === 'human' || !bot.owner_id || !human(memberById(bot.owner_id)))
+        fail(403, 'Active agent with active human owner required');
+      if (action === 'create') {
+        const created = createWorkflow(bot.owner_id, args.title);
+        savePlanningGrant(created.id, bot, { scope: 'workflow', root: null, create: true });
+        return created;
+      }
+      if (!['list', 'get', 'task'].includes(action)) fail(400, 'Invalid action');
+      const wid = action === 'list' ? null : field(args.workflow, 'workflow');
+      const rows = sql(`SELECT w.* FROM workflows w JOIN workflow_mcp_grants g ON w.id=g.workflow_id
+        WHERE g.agent_id=? AND (? IS NULL OR w.id=?) ORDER BY w.rowid`).all(bot.id, wid, wid);
+      const workflows = [];
+      for (const w of rows) {
+        const { mcpGrants, tasks } = sync(w);
+        const mine = mcpGrants.get(bot.id);
+        if (!mine) continue;
+        const { scope, root, create } = mine;
+        const summary = { id: w.id, title: w.title, scope, root, create };
+        if (action === 'list') workflows.push(summary);
+        if (action === 'get') {
+          return { ...summary, tasks: [...tasks.values()].filter(t => mine.sees(t.id))
+            .map(({ id, title, status, deps }) => ({ id, title, status, deps: deps.filter(mine.sees) })) };
+        }
+        if (action === 'task') {
+          if (!create) fail(403, 'Insufficient workflow permissions');
+          return addTask(w, tasks, mine, args);
+        }
+      }
+      if (action === 'list') return { workflows };
+    });
+    // Keep revocations found by sync even when they deny this request.
+    if (!result) fail(404, 'Workflow not found');
+    return result;
+  }
+
+  return { snapshot, act, agentAct, reconcileTask, reconcileMember, checkStatus };
 }

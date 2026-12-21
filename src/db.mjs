@@ -212,7 +212,14 @@ function initializeDb(db) {
   CREATE INDEX IF NOT EXISTS idx_workflow_tasks_agent ON workflow_tasks(agent_id);
   CREATE TABLE IF NOT EXISTS workflow_offers(
     task_id TEXT NOT NULL REFERENCES workflow_tasks(task_id), agent_id TEXT NOT NULL REFERENCES members(id),
-    owner_id TEXT NOT NULL REFERENCES members(id), PRIMARY KEY(task_id,agent_id));`);
+    owner_id TEXT NOT NULL REFERENCES members(id), PRIMARY KEY(task_id,agent_id));
+  CREATE TABLE IF NOT EXISTS workflow_mcp_grants(
+    workflow_id TEXT NOT NULL REFERENCES workflows(id), agent_id TEXT NOT NULL REFERENCES members(id),
+    owner_id TEXT NOT NULL REFERENCES members(id), scope TEXT NOT NULL CHECK(scope IN ('workflow','branch','task')),
+    root_task TEXT REFERENCES workflow_tasks(task_id), can_create INTEGER NOT NULL CHECK(can_create IN (0,1)),
+    CHECK((scope='workflow') = (root_task IS NULL)), CHECK(scope<>'task' OR can_create=0),
+    PRIMARY KEY(workflow_id,agent_id));
+  CREATE INDEX IF NOT EXISTS idx_workflow_mcp_agent ON workflow_mcp_grants(agent_id);`);
   for (const [tbl, col, def] of [
     ['workflow_members','scope',"TEXT NOT NULL DEFAULT 'workflow'"],
     ['workflow_members','root_task','TEXT'], ['workflow_members','permissions','TEXT'],
@@ -294,5 +301,30 @@ function initializeDb(db) {
       AFTER UPDATE OF role ON members WHEN OLD.role IS NOT NEW.role
       BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
   migrateIntegrity(db);
+  // A temporary loss of authority must revoke planning access even if no
+  // workflow was read before the account, relationship or scope was restored.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS revoke_workflow_mcp_identity
+    AFTER UPDATE OF owner_id,status,type ON members
+    WHEN OLD.owner_id IS NOT NEW.owner_id OR OLD.status<>NEW.status OR OLD.type<>NEW.type
+    BEGIN DELETE FROM workflow_mcp_grants WHERE agent_id=OLD.id OR owner_id=OLD.id
+      OR workflow_id IN (SELECT id FROM workflows WHERE owner_id=OLD.id); END;
+  CREATE TRIGGER IF NOT EXISTS revoke_workflow_mcp_block
+    AFTER INSERT ON blocks
+    BEGIN DELETE FROM workflow_mcp_grants WHERE
+      (owner_id=NEW.blocker_owner AND workflow_id IN (SELECT id FROM workflows WHERE owner_id=NEW.blocked_owner))
+      OR (owner_id=NEW.blocked_owner AND workflow_id IN (SELECT id FROM workflows WHERE owner_id=NEW.blocker_owner)); END;
+  CREATE TRIGGER IF NOT EXISTS revoke_workflow_mcp_owner
+    AFTER UPDATE OF owner_id ON workflows WHEN OLD.owner_id<>NEW.owner_id
+    BEGIN DELETE FROM workflow_mcp_grants WHERE workflow_id=OLD.id; END;
+  CREATE TRIGGER IF NOT EXISTS revoke_workflow_mcp_withdraw
+    AFTER DELETE ON workflow_agents
+    BEGIN DELETE FROM workflow_mcp_grants WHERE workflow_id=OLD.workflow_id AND agent_id=OLD.agent_id; END;
+  CREATE TRIGGER IF NOT EXISTS revoke_workflow_mcp_member
+    AFTER DELETE ON workflow_members
+    BEGIN DELETE FROM workflow_mcp_grants WHERE workflow_id=OLD.workflow_id AND owner_id=OLD.member_id; END;
+  CREATE TRIGGER IF NOT EXISTS revoke_workflow_mcp_permissions
+    AFTER UPDATE ON workflow_members WHEN OLD.role<>NEW.role OR OLD.scope<>NEW.scope
+      OR OLD.root_task IS NOT NEW.root_task OR OLD.permissions IS NOT NEW.permissions
+    BEGIN DELETE FROM workflow_mcp_grants WHERE workflow_id=OLD.workflow_id AND owner_id=OLD.member_id; END;`);
   return db;
 }

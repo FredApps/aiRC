@@ -22,6 +22,8 @@ function fixture(t) {
   let api = createWorkflows(options());
   const { id } = api.act(memberById('alice'), { action: 'create', title: ' Project ' });
   const act = (name, action, fields) => api.act(memberById(name), { workflow: id, action, ...fields });
+  const agent = (name, action, args = {}) => api.agentAct(memberById(name), action, args);
+  const allow = (agent, options) => act('alice', 'mcpGrant', { agent, scope: 'workflow', root: null, create: true, ...options });
   const snapshot = (name = 'alice') => api.snapshot(memberById(name));
   const board = name => snapshot(name).workflows.find(w => w.id === id);
   const member = (role, options) => act('alice', 'member', { handle: 'bob', role, ...options });
@@ -38,7 +40,7 @@ function fixture(t) {
     assert.equal(checkDbIntegrity(db).ok, true);
     api = createWorkflows(options());
   }
-  return { id, act, snapshot, board, member, task, inbox, update, reopen,
+  return { id, act, agent, allow, snapshot, board, member, task, inbox, update, reopen,
     exec: query => db.exec(query), read: mid => api.reconcileMember(mid) };
 }
 
@@ -278,4 +280,166 @@ test('reopening an older canvas preserves scoped permissions and ignores obsolet
   reopen();
   assert.deepEqual(board('bob').tasks.map(t => t.id), [root]);
   assert.deepEqual(board('bob').permissions, { create: false, contribute: false });
+});
+
+test('planning is explicit, owner-controlled and independent of assignments and offers', t => {
+  const { id, act, agent, allow, member, board, task, inbox } = fixture(t);
+  const first = task('Assigned', 'a'), offered = task('Offered');
+  member('collaborator');
+  act('bob', 'contribute', { agent: 'b' });
+  const offer = { task: offered, agent: 'c' };
+  act('bob', 'offer', offer);
+  act('alice', 'accept', offer);
+  for (const name of ['a', 'b', 'c', 'e']) {
+    assert.deepEqual(agent(name, 'list'), { workflows: [] });
+    for (const workflow of [id, 'missing']) {
+      assert.throws(() => agent(name, 'get', { workflow }), { status: 404 });
+      assert.throws(() => agent(name, 'task', { workflow, title: 'Hidden' }), { status: 404 });
+    }
+  }
+  for (const name of ['alice', 'bob', 'c', 'e', 'missing'])
+    assert.throws(() => allow(name), { status: 403 });
+  for (const name of ['a', 'bob'])
+    assert.throws(() => act(name, 'mcpGrant', { agent: 'b', scope: 'workflow', create: true }), { status: 403 });
+  allow('a', { create: false });
+  assert.equal(Object.hasOwn(board('bob'), 'mcpGrants'), false);
+  assert.deepEqual(board().mcpGrants, [{ agent: 'a', scope: 'workflow', root: null, create: false }]);
+  assert.throws(() => agent('a', 'task', { workflow: id, title: 'Denied' }), { status: 403 });
+  for (const action of ['assign', 'member', 'mcpGrant', 'offer', 'accept', 'decline', 'status'])
+    assert.throws(() => agent('a', action, { workflow: id, task: first, agent: 'b' }), { status: 400 });
+  act('alice', 'mcpGrant', { agent: 'a', scope: 'remove' });
+  assert.deepEqual(agent('a', 'list'), { workflows: [] });
+  assert.deepEqual(inbox('a'), [first]);
+});
+
+test('only active agents with active human owners can create private plans for their owners', t => {
+  const { agent, snapshot, act, inbox, exec, reopen } = fixture(t);
+  for (const name of ['alice', 'missing'])
+    assert.throws(() => agent(name, 'list'), { status: 403 });
+  for (const owner of ['NULL', "'missing'", "'a'"]) {
+    exec(`UPDATE members SET owner_id=${owner} WHERE id='e'`);
+    assert.throws(() => agent('e', 'create', { title: 'Denied' }), { status: 403 });
+  }
+  assert.throws(() => agent('b', 'create', { title: ' ' }), { status: 400 });
+  const { id } = agent('b', 'create', { title: ' Private ' });
+  const summary = { id, title: 'Private', scope: 'workflow', root: null, create: true };
+  reopen();
+  assert.deepEqual(agent('b', 'list'), { workflows: [summary] });
+  assert.deepEqual(agent('c', 'list'), { workflows: [] });
+  assert.deepEqual(agent('b', 'get', { workflow: id }), { ...summary, tasks: [] });
+  assert.equal(snapshot('alice').workflows.some(w => w.id === id), false);
+  const [w] = snapshot('bob').workflows;
+  assert.equal(w.owner, 'bob');
+  assert.deepEqual(w.members.map(m => m.handle), ['bob']);
+  assert.deepEqual(w.mcpGrants, [{ agent: 'b', scope: 'workflow', root: null, create: true }]);
+  const task = agent('b', 'task', { workflow: id, title: ' Plan ' }).id;
+  assert.deepEqual(inbox('bob'), [task]);
+  assert.deepEqual(inbox('b'), []);
+  assert.deepEqual(snapshot('bob').workflows[0].tasks, [{ id: task, title: 'Plan', status: 'open', assignee: null, deps: [] }]);
+  act('bob', 'mcpGrant', { workflow: id, agent: 'b', scope: 'remove' });
+  assert.throws(() => agent('b', 'get', { workflow: id }), { status: 404 });
+});
+
+test('planning grants intersect contributor scope on reads, joins and unassigned task creation', t => {
+  const { id: workflow, agent, act, task, allow, member, board, exec, inbox, reopen } = fixture(t);
+  const hidden = task('Hidden', 'a'), root = task('Root', null, [hidden]), join = task('Join', null, [hidden, root]);
+  const other = act('alice', 'create', { title: 'Other' }).id;
+  const foreign = act('alice', 'task', { workflow: other, title: 'Foreign' }).id;
+  exec("UPDATE tasks SET result='secret', detail='private'");
+  member('collaborator', { scope: 'branch', root });
+  act('bob', 'contribute', { agent: 'b' });
+  for (const options of [{ scope: 'none' }, { scope: 'task' }, { root }, { scope: 'branch', root: foreign },
+    { create: 1 }, { create: null }, { create: undefined }])
+    assert.throws(() => allow('b', options), { status: 400 });
+  assert.throws(() => allow('b', { scope: 'branch', root: hidden }), { status: 403 });
+  allow('b');
+  reopen();
+  const summary = { id: workflow, title: 'Project', scope: 'branch', root, create: true };
+  assert.deepEqual(agent('b', 'list'), { workflows: [summary] });
+  assert.deepEqual(agent('b', 'get', { workflow }), { ...summary, tasks: [
+    { id: root, title: 'Root', status: 'open', deps: [] },
+    { id: join, title: 'Join', status: 'open', deps: [root] },
+  ] });
+  const add = deps => agent('b', 'task', { workflow, title: 'Leaf', deps });
+  assert.throws(() => add([]), { status: 403 });
+  for (const deps of [null, {}, [root, hidden], [foreign], [join, join], ['missing'], [1]])
+    assert.throws(() => add(deps), { status: 400 });
+  const leaf = add([join]).id;
+  assert.deepEqual(inbox('b'), []);
+  assert.deepEqual(inbox('bob'), []);
+  assert.ok(inbox('alice').includes(leaf));
+  assert.equal(board().tasks.at(-1).assignee, null);
+  allow('b', { scope: 'branch', root: join });
+  assert.throws(() => add([root]), { status: 400 });
+  assert.deepEqual(agent('b', 'get', { workflow }).tasks.map(t => t.id), [join, leaf]);
+  allow('b', { scope: 'task', root: join });
+  assert.deepEqual(board().mcpGrants, [{ agent: 'b', scope: 'task', root: join, create: false }]);
+  assert.deepEqual(agent('b', 'get', { workflow }).tasks, [{ id: join, title: 'Join', status: 'open', deps: [] }]);
+  assert.throws(() => add([join]), { status: 403 });
+});
+
+test('changes in contribution or membership permanently revoke planning grants', t => {
+  const { id: workflow, act, agent, allow, member, task, board } = fixture(t);
+  const root = task('Root');
+  member('collaborator');
+  const contribute = () => act('bob', 'contribute', { agent: 'b' });
+  contribute();
+  allow('a');
+  for (const change of [
+    () => act('bob', 'withdraw', { agent: 'b' }),
+    () => member('remove'),
+    () => member('viewer'),
+    () => member('collaborator', { scope: 'branch', root }),
+    () => member('collaborator', { permissions: { contribute: false } }),
+    () => member('collaborator', { permissions: { create: false } }),
+  ]) {
+    allow('b');
+    change();
+    member('collaborator');
+    contribute();
+    assert.throws(() => agent('b', 'get', { workflow }), { status: 404 });
+    assert.deepEqual(board().mcpGrants.map(g => g.agent), ['a']);
+  }
+  member('collaborator', { permissions: { create: false } });
+  allow('b');
+  assert.equal(agent('b', 'get', { workflow }).create, false);
+  assert.throws(() => agent('b', 'task', { workflow, title: 'Denied' }), { status: 403 });
+  member('collaborator', { scope: 'task', root });
+  allow('b');
+  assert.deepEqual(agent('b', 'list').workflows, [{ id: workflow, title: 'Project', scope: 'task', root, create: false }]);
+});
+
+test('planning grants cannot revive after blocks, transfers or account deactivation between reads', t => {
+  const { act, agent, allow, member, exec, reopen } = fixture(t);
+  member('collaborator');
+  act('bob', 'contribute', { agent: 'b' });
+  allow('b');
+  exec(`INSERT INTO blocks(blocker_owner,blocked_owner,created_at) VALUES('bob','alice',1);
+    DELETE FROM blocks;`);
+  assert.deepEqual(agent('b', 'list'), { workflows: [] });
+  allow('b');
+  exec("UPDATE members SET owner_id='alice' WHERE id='b'");
+  assert.deepEqual(agent('b', 'list'), { workflows: [] });
+  exec("UPDATE members SET owner_id='bob' WHERE id='b'");
+  assert.deepEqual(agent('b', 'list'), { workflows: [] });
+  for (const name of ['b', 'bob', 'alice']) {
+    allow('b');
+    exec(`UPDATE members SET status='disabled' WHERE id='${name}'`);
+    if (name !== 'alice') assert.throws(() => agent('b', 'list'), { status: 403 });
+    exec(`UPDATE members SET status='active' WHERE id='${name}'`);
+    reopen();
+    assert.deepEqual(agent('b', 'list'), { workflows: [] });
+  }
+});
+
+test('a denied agent read commits revocation when a contributor loses friendship access', t => {
+  const { id: workflow, act, agent, allow, member, exec } = fixture(t);
+  member('collaborator');
+  act('bob', 'contribute', { agent: 'b' });
+  allow('b');
+  exec("UPDATE friendships SET scopes='messages' WHERE id='ab'");
+  assert.throws(() => agent('b', 'get', { workflow }), { status: 404 });
+  exec("UPDATE friendships SET scopes='all' WHERE id='ab'");
+  act('bob', 'contribute', { agent: 'b' });
+  assert.deepEqual(agent('b', 'list'), { workflows: [] });
 });

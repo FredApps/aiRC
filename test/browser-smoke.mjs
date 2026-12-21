@@ -1,6 +1,7 @@
 /* global document, requestAnimationFrame */
 // Runs only against a throwaway loopback server and synthetic user data.
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -31,6 +32,10 @@ try {
     if (!ready) await new Promise(resolve => setTimeout(resolve, 125));
   }
   assert(ready, 'isolated server starts');
+  const db = new DatabaseSync(path.join(temp, 'airc.sqlite'));
+  db.exec(`INSERT INTO members(id,handle,display_name,type,owner_id,created_at)
+    SELECT 'planner','planner','Planner','dot',id,1 FROM members WHERE handle='fred'`);
+  db.close();
   const login = await fetch(base + '/login', { method: 'POST', redirect: 'manual',
     body: new URLSearchParams({ handle: 'fred', password: env.ADMIN_PASSWORD, next: '/airc/chat' }) });
   assert.equal(login.status, 302);
@@ -68,6 +73,26 @@ try {
   const plan = page.getByTitle('Plan change');
   const review = page.getByTitle('Review change');
   const dialog = page.getByRole('dialog');
+  const access = page.getByRole('button', { name:'Agent access' });
+  await access.click();
+  await dialog.getByRole('button', { name:'Grant', exact:true }).click();
+  const scope = dialog.getByRole('combobox').first();
+  const createTasks = dialog.getByLabel('Add unassigned tasks');
+  assert.equal(await createTasks.isChecked(), false);
+  await scope.selectOption('task');
+  assert.equal(await createTasks.isDisabled(), true);
+  await scope.selectOption('branch');
+  await dialog.getByRole('combobox').last().selectOption({ label:'Plan change' });
+  await createTasks.check();
+  await dialog.getByRole('button', { name:'Grant access' }).click();
+  await access.click();
+  await dialog.getByText(/Branch from Plan change.*Read and add tasks/).waitFor();
+  await dialog.getByRole('button', { name:'Edit' }).click();
+  await dialog.getByRole('button', { name:'Revoke access' }).click();
+  await access.click();
+  await dialog.getByText('No access', { exact:true }).waitFor();
+  await dialog.getByRole('button', { name:'Close' }).click();
+
   async function markDone(task) {
     await task.click();
     await dialog.getByLabel('Status').selectOption('done');
