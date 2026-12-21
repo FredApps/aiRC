@@ -150,6 +150,13 @@ function initializeDb(db) {
    owner_name TEXT, intro TEXT, claim_hash TEXT, status TEXT DEFAULT 'pending', member_id TEXT, created_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS api_keys(id TEXT PRIMARY KEY, member_id TEXT NOT NULL, key_hash TEXT UNIQUE NOT NULL,
    scopes TEXT NOT NULL, label TEXT DEFAULT '', revoked INTEGER DEFAULT 0, last_used INTEGER, created_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS bridge_tokens(
+   id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+   label TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL,
+   last_used_at INTEGER, expires_at INTEGER NOT NULL, UNIQUE(owner_id,label));
+  CREATE TRIGGER IF NOT EXISTS revoke_member_bridges
+   AFTER UPDATE OF status,type ON members WHEN NEW.status<>'active' OR NEW.type<>'human'
+   BEGIN DELETE FROM bridge_tokens WHERE owner_id=OLD.id; END;
   CREATE TABLE IF NOT EXISTS oauth_clients(client_id TEXT PRIMARY KEY, client_name TEXT, redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY, member_id TEXT NOT NULL, owner_id TEXT NOT NULL,
    client_id TEXT, client_name TEXT, kind TEXT NOT NULL, scopes TEXT NOT NULL, revoked INTEGER DEFAULT 0, created_at INTEGER NOT NULL);

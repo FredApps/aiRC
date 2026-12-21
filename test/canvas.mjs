@@ -11,6 +11,7 @@ import { fixtureEnv } from './fixture-env.mjs';
 import { openDb } from '../src/db.mjs';
 import { createAuth } from '../src/auth.mjs';
 import { makeSha } from '../src/util.mjs';
+import { credentialInactivityReport } from '../src/credentials.mjs';
 
 const sha = makeSha('fixture');
 const sessionSecret = 'fixture-session';
@@ -206,4 +207,63 @@ test('workflow tools enforce read and write scopes independently for API keys an
   assert.equal((await mcp('airc_workflow_get', { workflow }, oauth)).id, workflow);
   await assert.rejects(mcp('airc_workflow_task', { workflow, title:'Denied' }, oauth), /missing airc:reply/);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM tasks').get().n, 0);
+});
+
+test('machine reporting cannot access MCP or Canvas and remains private to the owner', async t => {
+  const { db, base, anna, bob, agent, bearer, session, request, canvas } = await fixture(t);
+  const api = '/api/bridge';
+  const pair = { action:'pair', label:'Private laptop' };
+  for (const auth of [agent, bearer('a'), session('c')]) {
+    await request(api, auth, null, 403);
+    await request(api, auth, pair, 403);
+  }
+  await request(api, { ...anna, origin:'https://other.invalid' }, pair, 403);
+  const response = await fetch(base + api, {
+    method:'POST', headers:{ ...anna, 'content-type':'application/json' }, body:JSON.stringify(pair),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const { token, host } = await response.json();
+  const reporter = { authorization:'Bearer ' + token };
+  await request(api, reporter, null, 401);
+  await request(api, reporter, { action:'rotate', host }, 401);
+  await canvas(reporter, { action:'create', title:'Denied' }, 401);
+  await request('/mcp', reporter, { jsonrpc:'2.0', id:1, method:'tools/list' }, 401);
+
+  const report = {
+    sessions:[{ id:'x'.repeat(43), provider:'claude', model:'claude-sonnet-5-5', state:'working' }],
+    windows:[{ provider:'codex', minutes:10080, remaining:56, resetAt:Date.now()+3600000 }],
+  };
+  const post = (auth, status) => request(api + '/report', auth, report, status);
+  await post(anna, 401);
+  await post(agent, 401);
+  await request(api + '/report', reporter, null, 405);
+  assert.deepEqual(await post(reporter), { ok:true });
+  const [machine] = (await request(api, anna)).hosts;
+  assert.equal(machine.online, true);
+  assert.deepEqual(machine.sessions, report.sessions);
+  assert.deepEqual(machine.windows, report.windows);
+  assert(!JSON.stringify(machine).includes(token));
+  assert.deepEqual((await request(api, bob)).hosts, []);
+  const { id:workflow } = await canvas(anna, { action:'create', title:'Shared' });
+  await canvas(anna, { action:'member', workflow, handle:'bob', role:'collaborator' });
+  for (const user of [anna, bob]) assert.doesNotMatch(JSON.stringify(await canvas(user)), /Private laptop|claude-sonnet|remaining/);
+  const metadata = () => credentialInactivityReport(db).items.find(row => row.kind === 'bridge_token');
+  assert.equal(metadata().scopes, 'bridge:report');
+  assert.equal(metadata().never_used, false);
+  assert.doesNotMatch(JSON.stringify(metadata()), /Private laptop|claude-sonnet|remaining|airc_bridge_/);
+  const page = await fetch(base + '/connections', { headers:anna });
+  assert.match(await page.text(), /canvas#bridges/);
+
+  for (const action of ['rotate','revoke']) await request(api, bob, { action, host }, 404);
+  const rotated = await request(api, anna, { action:'rotate', host });
+  await post(reporter, 401);
+  const replacement = { authorization:'Bearer ' + rotated.token };
+  await post(replacement);
+  await request(api, anna, { action:'revoke', host });
+  await post(replacement, 401);
+  assert.equal(metadata(), undefined);
+  const events = db.prepare("SELECT * FROM audit WHERE action LIKE 'bridge.%' ORDER BY id").all();
+  assert.deepEqual(events.map(e => e.action), ['bridge.pair','bridge.rotate','bridge.revoke']);
+  assert.doesNotMatch(JSON.stringify(events), /airc_bridge_|Private laptop|claude-sonnet/);
 });

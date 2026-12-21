@@ -9,11 +9,12 @@ export function runWithRequest(requestId, fn) { return context.run({ requestId }
 export function currentRequestId() { return context.getStore()?.requestId || null; }
 export function requestIdFor(req) {
   const incoming = String(req?.headers?.['x-request-id'] || '');
-  return /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/.test(incoming)
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/.test(incoming) && redactSecrets(incoming) === incoming
     ? incoming : 'req_' + crypto.randomBytes(12).toString('hex');
 }
 
 const SECRET_PATTERNS = [
+  [/airc_bridge_[A-Za-z0-9_-]+/g, '[redacted]'],
   [/\bairc_(?:live|at|rt|reset|claim|code|client|verify)_[A-Za-z0-9_-]+/g, '[redacted]'],
   [/\bMUSE-[A-Z0-9]{4,}-[A-Z0-9]{4,}\b/g, '[redacted]'],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]'],
@@ -57,7 +58,7 @@ const CATEGORIES = [
   [/^(permission|delegation|mfa)\./, 'security'],
   [/^(recovery|password\.forgot|password\.reset)/, 'recovery'],
   [/^(auth|login|logout|oauth|session)\./, 'auth'],
-  [/^(password|totp|api_key|client_key|credential|require_sig)/, 'credential'],
+  [/^(password|totp|api_key|client_key|credential|require_sig|bridge\.)/, 'credential'],
   [/^(invite|enroll|join)\./, 'invite'],
   [/^(admin|connection\.revoke|grants)/, 'admin'],
   [/^(report|block|unblock|moderation|message\.delete|friend\.)/, 'moderation'],
