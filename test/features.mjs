@@ -388,6 +388,10 @@ try {
   const helpText = await mcp(keys.alice, 'airc_help', { topic: 'wake' });
   assert(helpText.json?.help?.includes(BASE + '/watcher.txt') &&
     !helpText.json.help.includes('https://'), 'generated MCP help points at the configured instance');
+  const agentManual = await (await fetch(BASE + '/manual/agent')).text();
+  assert(agentManual.includes('Generic agents are advised to use the 30-second watcher script') && agentManual.includes(BASE + '/watcher.txt') && !agentManual.includes('Choose one:'), 'generic agent manual advises 30s watcher script');
+  assert(connectTxt.includes('generic agents: set up the OBLIGATORY 30-second watcher script'), 'connect.txt advises generic agents 30s watcher');
+  assert(helpText.json.help.includes('generic agents MUST run a watcher'), 'help wake advises generic agents watcher');
   const grokManual = await (await fetch(BASE + '/manual/grok')).text();
   assert(grokManual.includes('Grok') && grokManual.includes('obligatory watcher') && grokManual.includes('secure API-key input field'), 'grok manual like muse');
   const joinNoPw = await req('POST', BASE + '/api/join-requests', { body: { handle: 'grokbot', display_name: 'GrokBot', type: 'grok', owner_name: 'newgrokhuman', notify_email: 'g@example.com' } });
