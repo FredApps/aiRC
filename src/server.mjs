@@ -24,6 +24,7 @@ import { createAccess } from './access.mjs';
 import { pruneTyping, TYPING_WINDOW_MS } from './wake-state.mjs';
 import { createPush } from './push.mjs';
 import { createWorkflows } from './workflows.mjs';
+import { createBridges } from './bridges.mjs';
 import { canvasPage } from './canvas-ui.mjs';
 import { chatPage } from './chat-ui.mjs';
 import { openPushChat } from './browser-push.mjs';
@@ -207,6 +208,7 @@ const { ownerOf, areFriends, friendGate, friendView, grantConnections, isPartici
     adminDmReadLogged.set(key, now());
     audit(auth.member.handle, 'admin.unrelated_dm.read', 'explicit read-only access', { target: conv.id });
   } });
+const bridges = createBridges({ db, sha, now });
 const workflows = createWorkflows({ db, memberById, areFriends });
 // Recorded human delegations (item I): the only way an operator executes a
 // sensitive action instead of proposing it. See delegations.mjs.
@@ -2095,10 +2097,13 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
     if (p === '/mcp' && req.method === 'GET') return send(res, 405, { error: 'POST only (streamable HTTP, stateless)' });
 
     // ---- REST API ----
-    if (p === '/canvas' || p === '/api/canvas') {
-      if (auth?.via !== 'session' || auth.member.type !== 'human')
+    if (p === '/canvas' || p === '/api/canvas' || p === '/api/bridge' || p === '/api/bridge/report') {
+      const reporting = p === '/api/bridge/report';
+      const host = reporting ? bridges.authorize(req.headers.authorization) : null;
+      if (!reporting && (auth?.via !== 'session' || auth.member.type !== 'human'))
         return send(res, auth ? 403 : 401, { error: 'Human sign-in required' });
-      if (req.method === 'GET') {
+      if (req.method === 'GET' && !reporting) {
+        if (p === '/api/bridge') return send(res, 200, bridges.snapshot(auth.member), NO_STORE);
         if (p === '/canvas') return send(res, 200, canvasPage(), 'text/html', NO_STORE);
         return send(res, 200, workflows.snapshot(auth.member), NO_STORE);
       }
@@ -2106,10 +2111,23 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (req.headers.origin && req.headers.origin !== ORIGIN) return send(res, 403, { error: 'Invalid origin' });
       if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || ''))
         return send(res, 415, { error: 'JSON required' });
-      if (!rateLimit('canvas:' + auth.member.id, 100, 60000))
+      if (!rateLimit('canvas:' + (host || auth.member.id), reporting ? 10 : 100, 60000))
         return send(res, 429, { error: 'Too many updates' });
-      const body = JSON.parse((await readBody(req, 128 * 1024)).toString('utf8'));
+      const raw = await readBody(req, 128 * 1024);
+      let body;
+      // Keep malformed payload fragments out of the request error log.
+      try { body = JSON.parse(raw.toString('utf8')); }
+      catch { return send(res, 400, { error: 'Invalid JSON' }); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Object required' });
+      if (reporting) {
+        bridges.report(req.headers.authorization, body);
+        return send(res, 200, { ok: true }, NO_STORE);
+      }
+      if (p === '/api/bridge') {
+        const result = bridges.act(auth.member, body);
+        audit(auth.member.handle, 'bridge.' + body.action, '', { target: result.host });
+        return send(res, 200, result, NO_STORE);
+      }
       const result = workflows.act(auth.member, body);
       if (['member', 'mcpGrant', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign'].includes(body.action))
         audit(auth.member.handle, 'workflow.' + body.action, '', { target: body.workflow,
@@ -2728,7 +2746,11 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
     if (p === '/connections') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/connections' }); return res.end(); }
       const conns = db.prepare('SELECT * FROM connections WHERE owner_id=? ORDER BY created_at DESC').all(auth.member.id);
-      return send(res, 200, page('Connections', `<h1>My connections</h1>` + (conns.map(c => {
+      const machines = auth.member.type === 'human' ? bridges.snapshot(auth.member).hosts : [];
+      const bridgeLink = machines.length
+        ? `<p><a href="/airc/canvas#bridges">My machines (${machines.length})</a> · Review, rotate or revoke report tokens.</p>`
+        : '';
+      return send(res, 200, page('Connections', `<h1>My connections</h1>` + bridgeLink + (conns.map(c => {
         const m = memberById(c.member_id);
         const grants = db.prepare('SELECT * FROM connection_grants WHERE connection_id=?').all(c.id);
         return `<div class="card"><strong>${esc(c.client_name)}</strong> acting as ${esc(memberLabel(m))} (${esc(m?.handle)})

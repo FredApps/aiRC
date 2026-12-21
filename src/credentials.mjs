@@ -50,6 +50,15 @@ export function credentialInactivityReport(db, { now = Date.now(), memberId = nu
       ...classifyCredential({ created_at: k.created_at, last_used_at: k.last_used_at }, now) });
   }
 
+  // Machine names and activity are private to the reporting user.
+  for (const b of db.prepare(`SELECT b.id, b.created_at, b.last_used_at, b.expires_at, m.handle
+      FROM bridge_tokens b JOIN members m ON m.id=b.owner_id
+      WHERE b.expires_at>? ${memberId ? ' AND b.owner_id=?' : ''}`).all(now, ...memberArgs)) {
+    items.push({ kind: 'bridge_token', id: b.id, handle: b.handle, label: '',
+      scopes: 'bridge:report', expires_at: new Date(b.expires_at).toISOString(),
+      ...classifyCredential(b, now) });
+  }
+
   const rank = { dormant: 0, unused_warning: 1, active: 2 };
   items.sort((a, b) => rank[a.status] - rank[b.status] || b.age_days - a.age_days);
   const summary = {

@@ -111,6 +111,39 @@ try {
   assert.equal(await page.locator('#cvWires path').count(), 1);
   await page.setViewportSize({ width:360, height:640 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= 360), 'canvas fits narrow screens');
+  const machines = page.locator('#bridges');
+  await machines.getByRole('button', { name:'Connect a machine' }).click();
+  await machines.getByLabel('Machine name').fill('Test laptop');
+  await machines.getByRole('button', { name:'Create report token' }).click();
+  const secret = machines.locator('#brToken');
+  await secret.waitFor();
+  const token = await secret.textContent();
+  await machines.getByRole('button', { name:'Hide token' }).click();
+  assert.equal(await secret.textContent(), '');
+  const sendReport = key => fetch(base + '/api/bridge/report', {
+    method:'POST', headers:{ authorization:'Bearer ' + key, 'content-type':'application/json' },
+    body:JSON.stringify({
+      sessions:[{ id:'a'.repeat(43), provider:'codex', model:'gpt-6.3-astra', state:'working' }],
+      windows:[{ provider:'claude', minutes:300, remaining:62, resetAt:Date.now()+3600000 }],
+    }),
+  });
+  assert.equal((await sendReport(token)).status, 200);
+  await page.reload();
+  await machines.getByText('gpt-6.3-astra').waitFor();
+  assert.equal(await machines.locator('meter').getAttribute('aria-label'), 'Claude Code · 5 h remaining');
+  await machines.getByText('62% left').waitFor();
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= 360), 'machine reports fit narrow screens');
+  page.once('dialog', prompt => prompt.accept());
+  await machines.getByRole('button', { name:'Rotate token' }).click();
+  await secret.waitFor();
+  const replacement = await secret.textContent();
+  assert.notEqual(token, replacement);
+  await machines.getByRole('button', { name:'Hide token' }).click();
+  assert.equal((await sendReport(token)).status, 401);
+  page.once('dialog', prompt => prompt.accept());
+  await machines.getByRole('button', { name:'Revoke', exact:true }).click();
+  await machines.getByText('Test laptop').waitFor({ state:'detached' });
+  assert.equal((await sendReport(replacement)).status, 401);
   await page.setViewportSize({ width:1280, height:720 });
   await page.goto(base + '/chat');
   const alpha = page.getByRole('button', { name: /Fixture Alpha/ });
@@ -183,7 +216,7 @@ try {
     assert(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 360 &&
       bounds.y >= 0 && bounds.y + bounds.height <= 640, 'mobile composer controls fit the screen');
   }
-  console.log('Browser: canvas dependencies and status, keyboard navigation, multiline input, failed-send recovery, stale history and mobile composer passed.');
+  console.log('Browser: private machine reports, canvas dependencies and status, keyboard navigation, multiline input, failed-send recovery, stale history and mobile composer passed.');
 } finally {
   try { await browser?.close(); } finally {
     child.kill();

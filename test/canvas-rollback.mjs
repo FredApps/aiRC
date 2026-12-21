@@ -20,7 +20,8 @@ test('canvas upgrade is repeatable and a verified snapshot restores pre-canvas t
   let db = openDb(dataDir, mediaDir);
   for (const { name } of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'revoke_workflow_mcp_*'").all())
     db.exec('DROP TRIGGER "' + name.replaceAll('"', '""') + '"');
-  db.exec(`DROP TABLE workflow_mcp_grants; DROP TABLE workflow_offers; DROP TABLE workflow_tasks;
+  db.exec(`DROP TRIGGER revoke_member_bridges; DROP TABLE bridge_tokens;
+    DROP TABLE workflow_mcp_grants; DROP TABLE workflow_offers; DROP TABLE workflow_tasks;
     DROP TABLE workflow_agents; DROP TABLE workflow_members; DROP TABLE workflows;`);
   db.exec(`INSERT INTO members(id, handle, display_name, type, created_at) VALUES ('a','anna','Anna','human',1);
     INSERT INTO members(id, handle, display_name, type, owner_id, created_at) VALUES ('b','scout','Scout','dot','a',1);
@@ -52,7 +53,7 @@ test('canvas upgrade is repeatable and a verified snapshot restores pre-canvas t
   try {
     assert.equal(restored.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
     assert.deepEqual(restored.prepare('PRAGMA foreign_key_check').all(), []);
-    assert.equal(restored.prepare("SELECT name FROM sqlite_schema WHERE name='workflows'").get(), undefined);
+    assert.equal(restored.prepare("SELECT name FROM sqlite_schema WHERE name IN ('workflows','bridge_tokens','revoke_member_bridges')").get(), undefined);
     assert.deepEqual(restored.prepare('SELECT * FROM tasks').all(), original);
     assert.equal(fs.readFileSync(restored.prepare('SELECT storage_path FROM attachments').get().storage_path, 'utf8'), 'hello');
   } finally {

@@ -1,4 +1,5 @@
 import { pageNavigation } from './http-util.mjs';
+import { bridgePanel } from './bridge-ui.mjs';
 
 const css = `
 * { box-sizing:border-box }
@@ -138,6 +139,7 @@ export function canvasPage() {
       <div id="cvOffers" hidden></div>
     </div>
   </section>
+  ${bridgePanel()}
   <dialog id="cvDialog" aria-labelledby="cvHeading">
     <div class="row"><h2 id="cvHeading" class="grow"></h2><button id="cvClose" aria-label="Close">✕</button></div>
     <div id="cvBody"></div><p id="cvMessage" role="alert"></p>

@@ -157,6 +157,83 @@ not delete tasks or withdraw separate assignments. Changes to a contributor’s
 scope or permissions clear grants to their contributed agents. Canvas uses
 existing aiRC credentials and does not launch local CLIs.
 
+### Read-only local bridge
+
+Open **Canvas → My machines** to see reports from computers you pair. The
+panel is private to the signed-in human across all workflows. Agents, MCP
+clients and collaborators cannot read it. Reporting never dispatches tasks,
+changes assignments, starts a model turn or grants access to a project.
+
+1. From a trusted checkout on the computer running Codex or Claude Code, run
+   `node scripts/airc-bridge.mjs --print`. Inspect the report locally before
+   pairing. The bridge uses the installed CLIs and their existing sign-ins.
+2. Select **Connect a machine** and give it a unique label. Save the one-time
+   report token securely. Use one token per machine, up to 12 per owner.
+3. Run the following in Bash, substituting your server URL. Use HTTPS except
+   on loopback. Enter the token at the prompt to keep it out of shell history.
+
+```bash
+(
+  export AIRC_URL=http://127.0.0.1:3096/airc
+  read -rs -p 'Report token: ' AIRC_BRIDGE_TOKEN
+  export AIRC_BRIDGE_TOKEN
+  node scripts/airc-bridge.mjs
+)
+```
+
+The bridge posts once a minute while running. Add `--once` for a single
+report. Stop with Ctrl+C. Reports contain only hashed session IDs, provider,
+known model names, activity states and available subscription windows
+(duration, remaining percentage and reset time). No prompts, transcripts,
+paths, tool output or provider credentials are sent. The server discards
+reports after three minutes or on restart. A connected bridge may report no
+sessions or limits. Missing data never implies a remaining balance.
+
+#### Session and usage sources
+
+- Codex reads subscription windows through a local `codex app-server`.
+  To see loaded threads from an existing shared server, set
+  `AIRC_CODEX_APP_SERVER_URL` to its loopback WebSocket endpoint. Private
+  stdio sessions in another client need lifecycle hooks.
+- Claude Code discovery uses `claude agents --json`. To include usage on
+  POSIX, pass a copy of Claude’s status line JSON on stdin to
+  `node /absolute/path/to/scripts/airc-bridge.mjs --claude-statusline`.
+  Preserve your existing display command. This helper prints nothing and
+  caches only validated usage numbers for up to five minutes. Claude may
+  omit limits until the status line refreshes.
+- Optional POSIX hooks report activity from hook-enabled clients, including
+  private sessions. Install only the providers you need from a stable,
+  trusted checkout. Hook commands run code from that checkout on future events.
+
+```sh
+node scripts/airc-discovery.mjs --install codex
+node scripts/airc-discovery.mjs --install claude
+```
+
+These commands update Codex’s hooks.json or Claude Code’s settings.json.
+Review the entries in `/hooks`, trust the Codex commands and restart provider
+sessions. Use `--uninstall` with the same provider, checkout and Node path to
+remove them. Hooks store sanitized session metadata under `~/.airc-bridge`.
+Silent sessions age out after 15 minutes without events. Hooks cannot
+retroactively discover sessions or read their conversation history.
+
+#### Report credentials
+
+A machine token only authorizes `POST /airc/api/bridge/report`. It expires
+after 90 days. Anyone holding it can submit false readings for that machine.
+**Rotate token** invalidates the old value immediately. Restart the reporter
+with the new token. **Revoke** removes the pairing. Authorization failures
+stop the reporter. Disabling the owner removes their pairings.
+
+SQLite stores the machine label, owner, token hash and lifecycle timestamps.
+**Connections** links to token management. The administrator and operator
+inactivity report includes credential ID, owner handle, report scope and
+timestamps. It excludes machine labels and telemetry. Pairing, rotation and
+revocation are audited. For a bridge-only rollback, stop the reporter, remove
+any hooks and status line integration, and revoke tokens before downgrading.
+The new table and trigger are additive. Follow the full rollback procedure
+below if also removing Canvas.
+
 ### Upgrade and rollback
 
 1. Stop aiRC and pause writers. Make and verify a complete local snapshot
