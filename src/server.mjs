@@ -28,7 +28,7 @@ import { canvasPage } from './canvas-ui.mjs';
 import { chatPage } from './chat-ui.mjs';
 import { openPushChat } from './browser-push.mjs';
 import { createManuals } from './manuals.mjs';
-import { TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
+import { TOOLS, WORKFLOW_TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic, validRedirects } from './ssrf.mjs';
 import { createDoorbellQueue } from './doorbell.mjs';
@@ -1008,6 +1008,22 @@ async function callTool(auth, name, args = {}) {
     return text({ friends: rows.map(r => memberById(r.from_owner === me ? r.to_owner : r.from_owner)?.handle) });
   }
 
+  if (typeof name === 'string' && Object.hasOwn(WORKFLOW_TOOLS, name)) {
+    if (!scopes.includes('airc:read')) throw new Error('missing airc:read scope for ' + name);
+    const { action, properties, required } = WORKFLOW_TOOLS[name];
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+        Object.keys(args).some(key => !Object.hasOwn(properties, key)) ||
+        required.some(key => !Object.hasOwn(args, key))) throw new Error('Invalid workflow arguments');
+    if (WRITE_TOOLS.has(name) && !rateLimit('canvas:' + auth.member.id, 100, 60000))
+      throw new Error('Too many updates');
+    const result = workflows.agentAct(auth.member, action, args);
+    if (WRITE_TOOLS.has(name)) {
+      audit(auth.member.handle, 'workflow.mcp.' + action, '', {
+        target: args.workflow ?? result.id, metadata: { task: action === 'task' ? result.id : undefined },
+      });
+    }
+    return text(result);
+  }
   if (name === 'airc_task_create') {
     const assignee = args.assignee ? db.prepare("SELECT * FROM members WHERE handle=? AND status='active'").get(args.assignee) : auth.member;
     if (!assignee) throw Object.assign(new Error('assignee not found'), { status: 404 });
@@ -2095,9 +2111,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const body = JSON.parse((await readBody(req, 128 * 1024)).toString('utf8'));
       if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Object required' });
       const result = workflows.act(auth.member, body);
-      if (['member', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign'].includes(body.action))
+      if (['member', 'mcpGrant', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign'].includes(body.action))
         audit(auth.member.handle, 'workflow.' + body.action, '', { target: body.workflow,
-          metadata: { agent: body.agent, handle: body.handle, role: body.role, task: body.task } });
+          metadata: { agent: body.agent, handle: body.handle, role: body.role, task: body.task,
+            scope: body.scope, root: body.root, create: body.create } });
       return send(res, 200, result, NO_STORE);
     }
 

@@ -68,7 +68,7 @@ async function fixture(t) {
     if (result.isError) throw new Error(result.content[0].text);
     return JSON.parse(result.content[0].text);
   }
-  return { db, base, anna, bob, agent, session, bearer, canvas, mcp };
+  return { db, base, anna, bob, agent, session, bearer, request, canvas, mcp };
 }
 
 test('canvas requires a human session and same-origin JSON writes', async t => {
@@ -148,4 +148,62 @@ test('MCP checks a new block before updates even without a canvas refresh', asyn
   await assert.rejects(mcp('airc_task_update', { id, result: 'late' }), /not your task/);
   assert.deepEqual((await mcp('airc_tasks')).tasks, []);
   assert.deepEqual((await canvas(bob)).workflows, []);
+});
+
+test('MCP exposes planning tools to scoped agents without human management powers', async t => {
+  const { db, anna, bob, agent, request, canvas, mcp } = await fixture(t);
+  const { result } = await request('/mcp', agent, { jsonrpc:'2.0', id:1, method:'tools/list' });
+  const names = result.tools.filter(tool => tool.name.startsWith('airc_workflow')).map(tool => tool.name);
+  assert.deepEqual(names.sort(), ['airc_workflow_create','airc_workflow_get','airc_workflow_task','airc_workflows']);
+  const { help } = await mcp('airc_help', { topic:'workflows' });
+  for (const name of names) assert.ok(help.includes(name));
+  await assert.rejects(mcp('airc_workflows', {}, anna));
+  await assert.rejects(mcp('airc_workflow_create', { title:'Private', owner:'anna' }), /Invalid workflow arguments/);
+  const { id: workflow } = await mcp('airc_workflow_create', { title:'Private' });
+  assert.equal((await canvas(bob)).workflows[0].id, workflow);
+  assert.deepEqual((await canvas(anna)).workflows, []);
+  assert.equal((await mcp('airc_workflows')).workflows[0].id, workflow);
+  const add = fields => mcp('airc_workflow_task', { workflow, title:'Check', ...fields });
+  for (const field of ['agent','action','role','status','assignee','owner','permissions'])
+    await assert.rejects(add({ [field]:'agent' }), /Invalid workflow arguments/);
+  const { id: first } = await add({ title:'Plan' });
+  const { id: second } = await add({ deps:[first] });
+  const inspect = () => mcp('airc_workflow_get', { workflow });
+  assert.deepEqual((await inspect()).tasks.map(task => task.deps), [[], [first]]);
+  assert.deepEqual((await mcp('airc_tasks')).tasks, []);
+  const grant = { workflow, action:'mcpGrant', agent:'agent', scope:'task', root:second, create:false };
+  await canvas(agent, grant, 403);
+  await canvas(anna, grant, 404);
+  await canvas(bob, grant);
+  const view = await inspect();
+  assert.deepEqual(view.tasks.map(t => t.id), [second]);
+  assert.deepEqual(view.tasks[0].deps, []);
+  assert(!JSON.stringify(view).includes(first));
+  await assert.rejects(add({}));
+  await canvas(bob, { ...grant, scope:'remove' });
+  assert.deepEqual((await mcp('airc_workflows')).workflows, []);
+  await assert.rejects(inspect());
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM audit WHERE action='workflow.mcp.task'").get().n, 2);
+});
+
+test('workflow tools enforce read and write scopes independently for API keys and OAuth', async t => {
+  const { db, mcp } = await fixture(t);
+  db.prepare("UPDATE api_keys SET scopes='airc:read' WHERE member_id='c'").run();
+  assert.deepEqual((await mcp('airc_workflows')).workflows, []);
+  await assert.rejects(mcp('airc_workflow_create', { title:'Denied' }), /missing airc:reply/);
+  db.exec("UPDATE api_keys SET scopes='airc:post' WHERE member_id='c'");
+  await assert.rejects(mcp('airc_workflows'), /missing airc:read/);
+  await assert.rejects(mcp('airc_workflow_create', { title:'Denied' }), /missing airc:read/);
+
+  const token = 'airc_at_workflow_fixture';
+  const oauth = { authorization:'Bearer ' + token };
+  db.exec(`INSERT INTO connections(id,member_id,owner_id,kind,scopes,created_at)
+    VALUES('conn','c','b','oauth','airc:read airc:post',1)`);
+  db.prepare(`INSERT INTO oauth_tokens(id,connection_id,access_hash,scopes,expires_at,created_at)
+    VALUES('token','conn',?,'airc:read airc:post',?,1)`).run(sha(token), Date.now()+60000);
+  const { id: workflow } = await mcp('airc_workflow_create', { title:'Review' }, oauth);
+  db.exec("UPDATE oauth_tokens SET scopes='airc:read' WHERE id='token'");
+  assert.equal((await mcp('airc_workflow_get', { workflow }, oauth)).id, workflow);
+  await assert.rejects(mcp('airc_workflow_task', { workflow, title:'Denied' }, oauth), /missing airc:reply/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM tasks').get().n, 0);
 });

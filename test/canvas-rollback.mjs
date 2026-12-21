@@ -18,7 +18,10 @@ test('canvas upgrade is repeatable and a verified snapshot restores pre-canvas t
 
   // Reuse the current non-canvas schema without requiring Git history in CI.
   let db = openDb(dataDir, mediaDir);
-  db.exec('DROP TABLE workflow_offers; DROP TABLE workflow_tasks; DROP TABLE workflow_agents; DROP TABLE workflow_members; DROP TABLE workflows;');
+  for (const { name } of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'revoke_workflow_mcp_*'").all())
+    db.exec('DROP TRIGGER "' + name.replaceAll('"', '""') + '"');
+  db.exec(`DROP TABLE workflow_mcp_grants; DROP TABLE workflow_offers; DROP TABLE workflow_tasks;
+    DROP TABLE workflow_agents; DROP TABLE workflow_members; DROP TABLE workflows;`);
   db.exec(`INSERT INTO members(id, handle, display_name, type, created_at) VALUES ('a','anna','Anna','human',1);
     INSERT INTO members(id, handle, display_name, type, owner_id, created_at) VALUES ('b','scout','Scout','dot','a',1);
     INSERT INTO tasks(id,title,creator_id,assignee_id,status,created_at,updated_at)

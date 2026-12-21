@@ -126,7 +126,8 @@ export function canvasPage() {
     <div id="cvProject" hidden>
       <div class="row summary">
         <div class="grow"><h1 id="cvTitle"></h1><div class="row dim"><span id="cvRole" class="badge"></span><span id="cvStats"></span></div></div>
-        <button id="cvAccess">Access</button><button id="cvContribute">Contribute agents</button>
+        <button id="cvAccess">Access</button><button id="cvAgentAccess" hidden>Agent access</button>
+        <button id="cvContribute">Contribute agents</button>
         <button id="cvAdd" class="primary">+ New task</button>
       </div>
       <div id="cvRoster" class="row"></div>
@@ -205,6 +206,7 @@ function canvasClient() {
     $('Message').textContent = '';
     body.replaceChildren();
     delete dialog.dataset.task;
+    delete dialog.dataset.agentAccess;
     if (!dialog.open) dialog.showModal();
   }
 
@@ -215,6 +217,8 @@ function canvasClient() {
   function checkbox(checked = false) {
     return Object.assign(element('input'), { type:'checkbox', checked });
   }
+
+  const scopes = [['workflow','Whole workflow'], ['branch','Branch including downstream tasks'], ['task','One task']];
 
   function access(member) {
     open(member ? 'Access for @' + member.handle : 'Workflow access');
@@ -232,7 +236,7 @@ function canvasClient() {
     const handle = input();
     handle.placeholder = '@handle';
     const role = select([['viewer','Viewer'], ['collaborator','Collaborator']], member?.role);
-    const scope = select([['workflow','Whole workflow'], ['branch','Branch including downstream tasks'], ['task','One task']], member?.scope);
+    const scope = select(scopes, member?.scope);
     const root = select(workflow.tasks.map(t => [t.id,t.title]), member?.root);
     const start = field('Shared task', root);
     const checks = element('div', null, 'checks');
@@ -255,6 +259,72 @@ function canvasClient() {
       permissions:{ create:createTasks.checked && !createTasks.disabled, contribute:shareAgents.checked }
     }));
     if (member) body.append(button('Remove access', () => save('member', {handle:member.handle, role:'remove'})));
+  }
+
+  function agentAccess() {
+    if (workflow.role !== 'owner') return;
+    open('Agent access');
+    dialog.dataset.agentAccess = '';
+    body.append(element('p', 'MCP access lets agents read task titles, status and dependencies. ' +
+      'You can also let them add unassigned tasks. Only you can assign tasks or approve offers.', 'dim'));
+    if (!workflow.agents.length) body.append(element('p', 'No agents available for this workflow.'));
+    for (const agent of workflow.agents) {
+      const grant = workflow.mcpGrants?.find(g => g.agent === agent.handle);
+      const row = element('div', null, 'row item');
+      const info = element('div', '@' + agent.handle + ' · ' +
+        (agent.owner === workflow.owner ? 'Yours' : 'From @' + agent.owner), 'grow');
+      let summary = 'No access';
+      if (grant) {
+        const task = workflow.tasks.find(t => t.id === grant.root);
+        summary = grant.scope === 'workflow' ? 'Whole workflow' :
+          (grant.scope === 'branch' ? 'Branch from ' : 'Task · ') + (task?.title ?? grant.root);
+        summary += grant.create ? ' · Read and add tasks' : ' · Read only';
+      }
+      info.append(element('div', summary, 'dim'));
+      row.append(info, button(grant ? 'Edit' : 'Grant', () => editAgentAccess(agent, grant)));
+      body.append(row);
+    }
+  }
+
+  function editAgentAccess(agent, grant) {
+    open('Agent access for @' + agent.handle);
+    dialog.dataset.agentAccess = '';
+    const contributor = workflow.members.find(m => m.handle === agent.owner);
+    let tasks = workflow.tasks;
+    if (agent.owner !== workflow.owner) {
+      body.append(element('p', 'This agent is limited to the scope and permissions shared with @' + agent.owner + '.', 'dim'));
+      if (contributor?.root) {
+        const visible = new Set([contributor.root]);
+        if (contributor.scope === 'branch') {
+          for (const task of tasks) if (task.deps.some(id => visible.has(id))) visible.add(task.id);
+        }
+        tasks = tasks.filter(t => visible.has(t.id));
+      }
+    }
+    const choices = scopes.filter(([key]) => key === 'workflow' ? !contributor?.root :
+      tasks.length && (key === 'task' || contributor?.scope !== 'task'));
+    const scope = select(choices, grant?.scope);
+    const root = select([['', 'Choose a task'], ...tasks.map(t => [t.id, t.title])], grant?.root);
+    const start = field('Task', root);
+    const checks = element('div', null, 'checks');
+    const create = checkbox(grant?.create);
+    checks.append(field('Add unassigned tasks', create));
+    scope.onchange = () => {
+      start.hidden = scope.value === 'workflow';
+      start.firstChild.textContent = scope.value === 'branch' ? 'Starting task' : 'Task';
+      root.required = !start.hidden;
+      create.disabled = scope.value === 'task' || contributor?.permissions?.create === false;
+      if (create.disabled) create.checked = false;
+    };
+    scope.onchange();
+    form(grant ? 'Save access' : 'Grant access', [field('Scope', scope), start, checks], () =>
+      save('mcpGrant', { agent:agent.handle, scope:scope.value, root:start.hidden ? null : root.value,
+        create:!create.disabled && create.checked }));
+    const actions = element('div', null, 'row item');
+    actions.append(button('All agents', agentAccess));
+    if (grant) actions.append(button('Revoke access', () => save('mcpGrant', { agent:agent.handle, scope:'remove' }), 'end'));
+    body.append(actions);
+    scope.focus();
   }
 
   function contribute() {
@@ -543,6 +613,11 @@ function canvasClient() {
     }
     $('Stats').textContent = `Owned by @${owner} · ${tasks.filter(t => t.status === 'done').length} of ${tasks.length} done`;
     $('Access').textContent = 'Access · ' + members.length;
+    $('AgentAccess').hidden = role !== 'owner';
+    if (dialog.open && dialog.hasAttribute('data-agent-access') &&
+        (JSON.stringify(previous.members) !== JSON.stringify(members) ||
+         JSON.stringify(previous.agents) !== JSON.stringify(agents) ||
+         JSON.stringify(previous.mcpGrants) !== JSON.stringify(workflow.mcpGrants))) agentAccess();
     $('Contribute').hidden = role !== 'collaborator' || !workflow.permissions.contribute;
     $('Add').hidden = !workflow.permissions.create;
     $('Reset').parentElement.hidden = !tasks.length;
@@ -653,6 +728,7 @@ function canvasClient() {
   $('Create').onclick = create;
   $('Add').onclick = newTask;
   $('Access').onclick = () => access();
+  $('AgentAccess').onclick = agentAccess;
   $('Contribute').onclick = contribute;
   $('Close').onclick = () => dialog.close();
   dialog.oncancel = event => { if (saving) event.preventDefault(); };
