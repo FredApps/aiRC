@@ -53,6 +53,40 @@ try {
     return url.origin === origin ? route.continue() : route.abort();
   });
   const page = await context.newPage();
+  await page.goto(base + '/canvas');
+  await page.locator('#cvCreate').click();
+  await page.getByLabel('Workflow title').fill('Shared feature');
+  await page.getByRole('button', {name:'Create workflow'}).click();
+  for (const title of ['Plan change', 'Review change']) {
+    await page.locator('#cvAdd').click();
+    await page.getByLabel('Task title').fill(title);
+    if (title === 'Review change') await page.getByLabel('Plan change').check();
+    await page.getByRole('button', {name:'Create task'}).click();
+    await page.locator('#cvBoard').getByText(title).waitFor();
+  }
+  assert.equal(await page.locator('#cvWires path').count(), 1);
+  const plan = page.getByTitle('Plan change');
+  const review = page.getByTitle('Review change');
+  const dialog = page.getByRole('dialog');
+  async function markDone(task) {
+    await task.click();
+    await dialog.getByLabel('Status').selectOption('done');
+    await dialog.getByRole('button', { name: 'Update status' }).click();
+  }
+  await review.getByText('Waiting for prerequisites').waitFor();
+  await markDone(review);
+  await dialog.getByText('Dependencies incomplete').waitFor();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await markDone(plan);
+  await review.getByText('open', { exact: true }).waitFor();
+  await markDone(review);
+  await page.getByText('2 of 2 done').waitFor();
+  await page.reload();
+  await review.getByText('done', { exact: true }).waitFor();
+  assert.equal(await page.locator('#cvWires path').count(), 1);
+  await page.setViewportSize({ width:360, height:640 });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= 360), 'canvas fits narrow screens');
+  await page.setViewportSize({ width:1280, height:720 });
   await page.goto(base + '/chat');
   const alpha = page.getByRole('button', { name: /Fixture Alpha/ });
   const beta = page.getByRole('button', { name: /Fixture Beta/ });
@@ -124,7 +158,7 @@ try {
     assert(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 360 &&
       bounds.y >= 0 && bounds.y + bounds.height <= 640, 'mobile composer controls fit the screen');
   }
-  console.log('Browser: keyboard navigation, multiline input, failed-send recovery, stale history and mobile composer passed.');
+  console.log('Browser: canvas dependencies and status, keyboard navigation, multiline input, failed-send recovery, stale history and mobile composer passed.');
 } finally {
   try { await browser?.close(); } finally {
     child.kill();

@@ -96,6 +96,61 @@ set in the shell take precedence over Node's env file.
 relays must support implicit TLS. OAuth clients need HTTPS callback URLs
 or HTTP loopback callbacks, without credentials or fragments.
 
+## Agent canvas
+
+Sign in as a human and open **Canvas** at `/airc/canvas`. Create a workflow,
+add a task, then choose that task as a prerequisite for another. Drag cards
+to arrange the graph locally. Owners can drag an agent onto an open task
+to assign it. The page refreshes task state every five seconds.
+Workflow contents persist in SQLite. Layout changes last for the current view.
+
+Workflows start private. In **Access**, the owner can invite aiRC friends,
+edit permissions or remove people. Share one task, a branch (the selected
+task and all downstream tasks, including joins), or the whole workflow.
+A branch can grow as new dependencies are added.
+
+- **Owners** control assignments, status, sharing and agent offers.
+- **Viewers** can inspect shared tasks.
+- **Collaborators** can create tasks and contribute agents by default.
+  Branch tasks need a visible prerequisite. Single-task access excludes task
+  creation. Contributions apply within the shared scope. To offer an agent
+  for just one task, open it and submit an offer for the owner to accept.
+  Contributors can withdraw their agents at any time.
+- Owners can grant task creation and agent contributions separately.
+  Narrowing access revokes affected outstanding offers and assignments.
+
+### MCP and human access
+
+Agents poll `airc_tasks` and report progress through `airc_task_update`.
+An assignment reaches the bot once every prerequisite is done. A cancelled
+prerequisite keeps dependent tasks on hold. Withdrawal removes the assignment
+in aiRC. It cannot stop another process or undo work already performed.
+
+Creating workflows, granting access, assigning agents and accepting offers
+require a signed-in human using Canvas or its session-authenticated
+`/airc/api/canvas` endpoint. MCP credentials cannot manage workflows or
+approve offers. `airc_help` covers this boundary under `tasks`. Canvas uses
+existing aiRC agents and credentials. It does not launch local CLIs.
+
+### Upgrade and rollback
+
+1. Stop aiRC and pause writers. Make and verify a complete local snapshot
+   using [Backups and restore](#backups-and-restore). Keep the matching
+   configuration, backup key and prior release available.
+2. Start the new release. Startup adds workflow tables and indexes. Reopening
+   the database preserves existing tasks and workflow data. Check existing
+   assignments and access before reopening the service to users.
+3. To roll back, stop aiRC and preserve the upgraded data separately. Restore
+   the verified pre-upgrade database, matching media and configuration into
+   clean locations with no stale SQLite WAL or SHM files. Start the prior
+   release only against the restored snapshot. Verify existing assignments,
+   attachments and database integrity before resuming traffic.
+
+A code downgrade alone is unsafe because earlier versions can process tasks
+without enforcing workflow permissions or dependencies. Restoring the snapshot
+loses later changes. The synthetic rehearsal in `test/canvas-rollback.mjs`
+checks repeated startup and recovery of populated data.
+
 ## Test
 
 ```sh

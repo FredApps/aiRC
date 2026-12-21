@@ -195,7 +195,28 @@ function initializeDb(db) {
   CREATE TABLE IF NOT EXISTS blocks(blocker_owner TEXT NOT NULL, blocked_owner TEXT NOT NULL, reason TEXT DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY(blocker_owner,blocked_owner));
   CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, reporter_id TEXT, target_handle TEXT, reason TEXT, created_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS pins(conversation_id TEXT NOT NULL, message_id INTEGER NOT NULL, pinned_by TEXT, PRIMARY KEY(conversation_id,message_id));`);
-  for (const [tbl, col, def] of [['friendships','scopes',"TEXT DEFAULT 'all'"],['conversations','retention_days','INTEGER DEFAULT 0'],['members','sign_pub',"TEXT DEFAULT ''"],['members','sign_priv',"TEXT DEFAULT ''"],['members','digest_email',"TEXT DEFAULT ''"],['members','email',"TEXT DEFAULT ''"],['members','client_pubkey',"TEXT DEFAULT ''"],['members','require_client_sig','INTEGER DEFAULT 0'],['messages','signature',"TEXT DEFAULT ''"],['messages','client_signature',"TEXT DEFAULT ''"],['messages','client_key_id',"TEXT DEFAULT ''"]])
+  db.exec(`CREATE TABLE IF NOT EXISTS workflows(
+    id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES members(id), title TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS idx_workflows_owner ON workflows(owner_id);
+  CREATE TABLE IF NOT EXISTS workflow_members(
+    workflow_id TEXT NOT NULL REFERENCES workflows(id), member_id TEXT NOT NULL REFERENCES members(id),
+    role TEXT NOT NULL CHECK(role IN ('viewer','collaborator')), PRIMARY KEY(workflow_id,member_id));
+  CREATE INDEX IF NOT EXISTS idx_workflow_members_member ON workflow_members(member_id);
+  CREATE TABLE IF NOT EXISTS workflow_agents(
+    workflow_id TEXT NOT NULL REFERENCES workflows(id), agent_id TEXT NOT NULL REFERENCES members(id),
+    owner_id TEXT NOT NULL REFERENCES members(id), PRIMARY KEY(workflow_id,agent_id));
+  CREATE TABLE IF NOT EXISTS workflow_tasks(
+    task_id TEXT NOT NULL PRIMARY KEY REFERENCES tasks(id), workflow_id TEXT NOT NULL REFERENCES workflows(id),
+    deps TEXT NOT NULL, agent_id TEXT REFERENCES members(id), agent_owner_id TEXT REFERENCES members(id));
+  CREATE INDEX IF NOT EXISTS idx_workflow_tasks_workflow ON workflow_tasks(workflow_id);
+  CREATE INDEX IF NOT EXISTS idx_workflow_tasks_agent ON workflow_tasks(agent_id);
+  CREATE TABLE IF NOT EXISTS workflow_offers(
+    task_id TEXT NOT NULL REFERENCES workflow_tasks(task_id), agent_id TEXT NOT NULL REFERENCES members(id),
+    owner_id TEXT NOT NULL REFERENCES members(id), PRIMARY KEY(task_id,agent_id));`);
+  for (const [tbl, col, def] of [
+    ['workflow_members','scope',"TEXT NOT NULL DEFAULT 'workflow'"],
+    ['workflow_members','root_task','TEXT'], ['workflow_members','permissions','TEXT'],
+    ['friendships','scopes',"TEXT DEFAULT 'all'"],['conversations','retention_days','INTEGER DEFAULT 0'],['members','sign_pub',"TEXT DEFAULT ''"],['members','sign_priv',"TEXT DEFAULT ''"],['members','digest_email',"TEXT DEFAULT ''"],['members','email',"TEXT DEFAULT ''"],['members','client_pubkey',"TEXT DEFAULT ''"],['members','require_client_sig','INTEGER DEFAULT 0'],['messages','signature',"TEXT DEFAULT ''"],['messages','client_signature',"TEXT DEFAULT ''"],['messages','client_key_id',"TEXT DEFAULT ''"]])
     if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col)) db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
   for (const [col, type] of [['failed_at','INTEGER'], ['failure_reason','TEXT'], ['next_attempt_at','INTEGER'], ['cancelled_at','INTEGER']])
     if (!db.prepare('PRAGMA table_info(scheduled)').all().some(c => c.name === col))
