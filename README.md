@@ -185,7 +185,9 @@ The bridge posts once a minute while running. Add `--once` for a single
 report. Stop with Ctrl+C. Reports contain only hashed session IDs, provider,
 known model names, activity states and available subscription windows
 (duration, remaining percentage and reset time). No prompts, transcripts,
-paths, tool output or provider credentials are sent. The server discards
+paths, tool output or provider credentials are sent. Both the bridge and
+server check model names against the [provider-specific list](src/bridge-models.mjs).
+Unrecognized names are omitted while session activity stays visible. The server discards
 reports after three minutes or on restart. A connected bridge may report no
 sessions or limits. Missing data never implies a remaining balance.
 

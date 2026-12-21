@@ -1,4 +1,5 @@
 // Local, opt-in lifecycle hooks. Never read transcripts or persist hook payloads.
+import { knownModel } from '../src/bridge-models.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { homedir } from 'node:os';
@@ -34,17 +35,10 @@ function write(path, value) {
   }
 }
 
-// Keep custom aliases, paths and other free-form metadata out of reports and hooks.
-function modelSlug(value) {
-  if (typeof value !== 'string' || value.length > 56) return;
-  if (/^(?:gpt-\d+(?:\.\d+)?o?|o[1-9]|codex)(?:-(?:codex|mini|nano|pro|max|spark|latest|astra|sol|luna|\d+))*$/.test(value) ||
-      /^(?:claude-(?:\d+-)*)?(?:opus|sonnet|haiku)(?:-(?:\d+|latest))*$/.test(value)) return value;
-}
-
 export function session(provider, key, state, model) {
   if (typeof key !== 'string' || !key.trim()) return null;
   const id = createHash('sha256').update(provider + ':' + key).digest('base64url');
-  return { id, provider, state, model: modelSlug(model) };
+  return { id, provider, state, model: knownModel(provider, model) };
 }
 
 export function writeCache(name, data) {
@@ -69,11 +63,11 @@ export function readCache(name, maxAge, maxBytes) {
   return JSON.parse(fs.readFileSync(path, 'utf8'));
 }
 
-function read(name) {
+function read(name, provider) {
   try {
     const { state, model } = readCache(name, ttl, 1024) || {};
     if (!['working', 'idle', 'blocked'].includes(state)) return;
-    return { state, model: modelSlug(model) };
+    return { state, model: knownModel(provider, model) };
   } catch {
     // A missing, unsafe or malformed record must not hide other sessions.
   }
@@ -86,7 +80,7 @@ export function discoveredSessions() {
     for (const name of fs.readdirSync(cache)) {
       const match = /^(codex|claude)-([\w-]{43})\.json$/.exec(name);
       if (!match) continue;
-      const data = read(name);
+      const data = read(name, match[1]);
       if (data && sessions.length < 200) sessions.push({ id: match[2], provider: match[1], ...data });
     }
   } catch {
@@ -119,7 +113,7 @@ export async function recordHook(provider) {
   const name = provider + '-' + item.id + '.json';
   if (state === null) return writeCache(name, null);
   // Claude usually supplies model only on SessionStart.
-  writeCache(name, { state, model: model === undefined ? read(name)?.model : item.model });
+  writeCache(name, { state, model: model === undefined ? read(name, provider)?.model : item.model });
 }
 
 function configure(provider, install) {

@@ -39,6 +39,9 @@ test('discovery never installs hooks implicitly or caches free-form model aliase
   assert.deepEqual(fs.readdirSync(home), []);
   hook('codex', 'SessionStart', { model: 'gpt-5.4-sk-private' });
   hook('claude', 'SessionStart', { model: 'claude-sonnet-private' });
+  for (const item of sessions()) assert.ok(!Object.hasOwn(item, 'model'));
+  hook('codex', 'SessionStart', { model: 'claude-sonnet-4-6' });
+  hook('claude', 'SessionStart', { model: 'gpt-5.4' });
   const discovered = sessions();
   assert.equal(discovered.length, 2);
   for (const session of discovered) assert.ok(!Object.hasOwn(session, 'model'));

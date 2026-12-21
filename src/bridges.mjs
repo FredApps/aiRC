@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { knownModel } from './bridge-models.mjs';
 import { id } from './util.mjs';
 
 const TOKEN_TTL = 90 * 24 * 60 * 60 * 1000;
@@ -25,7 +26,9 @@ function cleanReport(body) {
         typeof s.id !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(s.id) ||
         (s.model != null && (typeof s.model !== 'string' || !/^[A-Za-z0-9_.:-]{1,96}$/.test(s.model))) ||
         !['working', 'idle', 'blocked', 'unknown'].includes(s.state)) fail(400, 'Invalid session');
-    return { ...s };
+    const { id, provider, state } = s;
+    const model = knownModel(provider, s.model);
+    return model ? { id, provider, state, model } : { id, provider, state };
   });
   const windows = body.windows.map(w => {
     if (!onlyFields(w, ['provider', 'minutes', 'remaining', 'resetAt']) || !providers.includes(w.provider) ||

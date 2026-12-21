@@ -13,7 +13,7 @@ const bob = { id: 'bob' };
 const pair = { action: 'pair', label: 'Desk' };
 const start = 1700000000000;
 const lifetime = 90 * 86400000;
-const session = { id: 'X_-'.repeat(14) + 'A', provider: 'codex', model: 'test.1', state: 'idle' };
+const session = { id: 'X_-'.repeat(14) + 'A', provider: 'codex', model: 'gpt-5.4', state: 'idle' };
 const usage = { provider: 'claude', minutes: 300, remaining: 12.5, resetAt: start + 60000 };
 const data = { sessions: [session], windows: [usage] };
 const sha = makeSha('bridge-test');
@@ -97,6 +97,24 @@ test('pairing requires unique bounded labels and allows up to twelve machines pe
   assert.throws(() => act(alice, { ...pair, label: 'overflow' }), { status: 400 });
   assert.equal(snapshot(alice).hosts.length, 12);
   assert.ok(act(bob, pair).token);
+});
+
+test('reports retain only model IDs known to the session provider', t => {
+  const { report, desk, header } = fixture(t);
+  const codex = { id: session.id, provider: 'codex', state: 'working' };
+  const claude = { id: 'C'.repeat(43), provider: 'claude', state: 'blocked' };
+  const astra = 'gpt-6.3-astra';
+  const sonnet = 'claude-sonnet-5-5';
+  function reported(codexModel, claudeModel) {
+    const sessions = [{ ...codex, model: codexModel }, { ...claude, model: claudeModel }];
+    report(header, { sessions, windows: [] });
+    return desk().sessions;
+  }
+
+  assert.deepEqual(reported(astra, sonnet), [{ ...codex, model: astra }, { ...claude, model: sonnet }]);
+  assert.deepEqual(reported('desk.alias', 'team:default'), [codex, claude]);
+  assert.deepEqual(reported('gpt-99.9', 'claude-sonnet-99-9'), [codex, claude]);
+  assert.deepEqual(reported(sonnet, astra), [codex, claude]);
 });
 
 test('reports have a restricted schema and invalid updates leave the last good report intact', t => {
