@@ -195,14 +195,6 @@ function initializeDb(db) {
   CREATE TABLE IF NOT EXISTS blocks(blocker_owner TEXT NOT NULL, blocked_owner TEXT NOT NULL, reason TEXT DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY(blocker_owner,blocked_owner));
   CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, reporter_id TEXT, target_handle TEXT, reason TEXT, created_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS pins(conversation_id TEXT NOT NULL, message_id INTEGER NOT NULL, pinned_by TEXT, PRIMARY KEY(conversation_id,message_id));`);
-  db.exec(`CREATE TABLE IF NOT EXISTS bridges(
-    id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    label TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, UNIQUE(owner_id,label));
-  CREATE TABLE IF NOT EXISTS bridge_limits(
-    owner_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    agent_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    bridge_id TEXT NOT NULL, provider TEXT NOT NULL, short INTEGER NOT NULL, weekly INTEGER NOT NULL,
-    PRIMARY KEY(owner_id,agent_id));`);
   db.exec(`CREATE TABLE IF NOT EXISTS workflows(
     id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES members(id), title TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS idx_workflows_owner ON workflows(owner_id);
@@ -221,20 +213,9 @@ function initializeDb(db) {
   CREATE TABLE IF NOT EXISTS workflow_offers(
     task_id TEXT NOT NULL REFERENCES workflow_tasks(task_id), agent_id TEXT NOT NULL REFERENCES members(id),
     owner_id TEXT NOT NULL REFERENCES members(id), PRIMARY KEY(task_id,agent_id));`);
-  db.exec(`CREATE TABLE IF NOT EXISTS canvas_runs(
-    id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES workflow_tasks(task_id),
-    host_id TEXT NOT NULL, host_owner TEXT NOT NULL, requester TEXT NOT NULL, approver TEXT,
-    provider TEXT NOT NULL, model TEXT NOT NULL, prompt TEXT NOT NULL, writable INTEGER NOT NULL,
-    state TEXT NOT NULL, lease_hash TEXT, expires INTEGER NOT NULL, output TEXT, created_at INTEGER NOT NULL);
-  CREATE UNIQUE INDEX IF NOT EXISTS one_live_run ON canvas_runs(task_id)
-    WHERE state IN ('pending','queued','running');
-  CREATE INDEX IF NOT EXISTS canvas_host_runs ON canvas_runs(host_id,state);
-  CREATE INDEX IF NOT EXISTS canvas_task_runs ON canvas_runs(task_id,created_at);`);
   for (const [tbl, col, def] of [
-    ['canvas_runs','instance','TEXT'],
     ['workflow_members','scope',"TEXT NOT NULL DEFAULT 'workflow'"],
     ['workflow_members','root_task','TEXT'], ['workflow_members','permissions','TEXT'],
-    ['bridges','execution','INTEGER NOT NULL DEFAULT 0'], ['bridges','run_short','INTEGER'], ['bridges','run_weekly','INTEGER'],
     ['friendships','scopes',"TEXT DEFAULT 'all'"],['conversations','retention_days','INTEGER DEFAULT 0'],['members','sign_pub',"TEXT DEFAULT ''"],['members','sign_priv',"TEXT DEFAULT ''"],['members','digest_email',"TEXT DEFAULT ''"],['members','email',"TEXT DEFAULT ''"],['members','client_pubkey',"TEXT DEFAULT ''"],['members','require_client_sig','INTEGER DEFAULT 0'],['messages','signature',"TEXT DEFAULT ''"],['messages','client_signature',"TEXT DEFAULT ''"],['messages','client_key_id',"TEXT DEFAULT ''"]])
     if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col)) db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
   for (const [col, type] of [['failed_at','INTEGER'], ['failure_reason','TEXT'], ['next_attempt_at','INTEGER'], ['cancelled_at','INTEGER']])

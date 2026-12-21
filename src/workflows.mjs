@@ -17,18 +17,17 @@ const finished = t => t.status === 'done' || t.status === 'cancelled';
 
 function checkStatus(t, status) {
   validateTaskStatus(status);
-  if (t.busy && status !== 'cancelled') fail(409, 'Local run active');
   if (['working','done'].includes(status) && !t.ready) fail(409, 'Dependencies incomplete');
   if (status === 'working' && !t.assignee_id) fail(409, 'Agent not dispatched');
 }
 
-export function createWorkflows({ db, areFriends, memberById, capacity = () => 'available', busy = () => false }) {
+export function createWorkflows({ db, areFriends, memberById }) {
   const sql = query => db.prepare(query);
   const byHandle = handle => sql('SELECT * FROM members WHERE handle=?').get(field(handle, 'handle'));
   const owned = owner => sql("SELECT * FROM members WHERE owner_id=? AND type<>'human' AND status='active' ORDER BY handle").all(owner);
   const workflow = wid => sql('SELECT * FROM workflows WHERE id=?').get(wid);
   const forTask = tid => sql(`SELECT w.* FROM workflows w JOIN workflow_tasks wt ON w.id=wt.workflow_id
-    WHERE wt.task_id=?`).get(field(tid, 'task'));
+    WHERE wt.task_id=?`).get(tid);
   const visible = mid => sql(`SELECT * FROM workflows WHERE owner_id=? OR id IN
     (SELECT workflow_id FROM workflow_members WHERE member_id=?) ORDER BY rowid`).all(mid, mid);
 
@@ -61,23 +60,6 @@ export function createWorkflows({ db, areFriends, memberById, capacity = () => '
     return tasks;
   }
 
-  // Run authorization must not trigger dispatch or call back into busy().
-  function access(member, workflowId, taskId) {
-    const me = member?.id && memberById(member.id);
-    if (!human(me) || typeof workflowId !== 'string' || typeof taskId !== 'string') return null;
-    const w = sql(`SELECT w.* FROM workflows w JOIN workflow_tasks wt ON wt.workflow_id=w.id
-      WHERE w.id=? AND wt.task_id=?`).get(workflowId, taskId);
-    const owner = w && memberById(w.owner_id);
-    if (!human(owner)) return null;
-    if (owner.id === me.id) return { role: 'owner', permissions: grant({ role: 'owner' }).details.permissions };
-    const row = sql('SELECT * FROM workflow_members WHERE workflow_id=? AND member_id=?').get(w.id, me.id);
-    if (!row || !areFriends(owner, me)) return null;
-    if (row.scope === 'task' && row.root_task !== taskId) return null;
-    const tasks = row.scope === 'branch' ? loadTasks(w) : new Set([taskId]);
-    const g = storedGrant(row, tasks);
-    return g.sees(taskId) ? { role: row.role, permissions: g.details.permissions } : null;
-  }
-
   function sync(w) {
     const owner = memberById(w.owner_id);
     const grants = new Map(), agents = new Map(), tasks = loadTasks(w), offers = [];
@@ -106,18 +88,17 @@ export function createWorkflows({ db, areFriends, memberById, capacity = () => '
     for (const t of tasks.values()) {
       t.ready = t.deps.every(dep => tasks.get(dep)?.complete);
       t.complete = t.ready && t.status === 'done';
-      t.busy = busy(t.id);
-      const bot = !t.busy && authorized(t.agent_id, t.agent_owner_id, t.id);
+      const bot = authorized(t.agent_id, t.agent_owner_id, t.id);
       if (!bot && t.agent_id) {
         // Keep completed attribution, but never revive a revoked grant.
-        if (t.busy || !finished(t)) t.agent_id = null;
+        if (!finished(t)) t.agent_id = null;
         if (t.agent_owner_id || !t.agent_id)
           sql('UPDATE workflow_tasks SET agent_id=?,agent_owner_id=NULL WHERE task_id=?').run(t.agent_id, t.id);
       }
-      const dispatched = bot && t.assignee_id === bot.id;
-      const start = bot && t.status === 'open' && t.ready && !dispatched && ['available','low'].includes(capacity(bot));
-      const assignee = start || (dispatched && (t.ready || finished(t))) ? bot.id : null;
-      const orphaned = t.status === 'working' && !assignee && !t.busy;
+      const start = t.status === 'open' && t.ready;
+      const keep = t.assignee_id === t.agent_id && (t.ready || finished(t));
+      const assignee = bot && (start || keep) ? bot.id : null;
+      const orphaned = t.status === 'working' && !assignee;
       if (assignee !== t.assignee_id || orphaned) {
         if (orphaned) t.status = 'open';
         sql('UPDATE tasks SET assignee_id=?,status=?,updated_at=? WHERE id=?').run(assignee, t.status, now(), t.id);
@@ -134,23 +115,17 @@ export function createWorkflows({ db, areFriends, memberById, capacity = () => '
     return { owner, grants, agents, tasks, offers };
   }
 
-  function reconcile(taskId, memberId) {
-    atomic(() => {
-      if (taskId !== undefined) {
-        const w = forTask(taskId);
-        if (w) sync(w);
-        return;
-      }
-      const rows = memberId === undefined ? sql('SELECT * FROM workflows').all()
-        : sql(`SELECT * FROM workflows WHERE owner_id=? OR id IN
-          (SELECT workflow_id FROM workflow_tasks WHERE agent_id=?)`).all(memberId, memberId);
-      for (const w of rows) sync(w);
-    });
+  function reconcileTask(taskId) {
+    const w = forTask(taskId);
+    if (w) return atomic(() => sync(w).tasks.get(taskId));
   }
 
-  function validateUpdate(taskId, status) {
-    const w = forTask(taskId);
-    if (w) atomic(() => checkStatus(sync(w).tasks.get(taskId.trim()), status));
+  function reconcileMember(memberId) {
+    atomic(() => {
+      const rows = sql(`SELECT * FROM workflows WHERE owner_id=? OR id IN
+        (SELECT workflow_id FROM workflow_tasks WHERE agent_id=?)`).all(memberId, memberId);
+      for (const w of rows) sync(w);
+    });
   }
 
   function snapshot(member) {
@@ -174,12 +149,11 @@ export function createWorkflows({ db, areFriends, memberById, capacity = () => '
         workflows.push({
           id: w.id, title: w.title, owner: owner.handle, ...mine.details, members,
           agents: roster.map(bot => ({
-            handle: bot.handle, type: bot.type, owner: memberById(bot.owner_id).handle, capacity: capacity(bot),
+            handle: bot.handle, type: bot.type, owner: memberById(bot.owner_id).handle,
           })),
           tasks: visibleTasks.map(t => ({
             id: t.id, title: t.title, status: t.status, assignee: memberById(t.agent_id)?.handle ?? null, deps: t.deps.filter(mine.sees),
-            ...(t.status === 'open' && !t.ready ? { waiting: 'dependencies' } :
-              t.status === 'open' && t.agent_id && !t.assignee_id ? { waiting: 'capacity' } : {}),
+            ...(t.status === 'open' && !t.ready ? { waiting: 'dependencies' } : {}),
           })),
           offers: offers.filter(o => mine.sees(o.task)),
         });
@@ -261,7 +235,6 @@ export function createWorkflows({ db, areFriends, memberById, capacity = () => '
 
     const t = tasks.get(field(body.task, 'task'));
     if (!t || !mine.sees(t.id)) fail(404, 'Task not found');
-    if (t.busy && ['assign', 'accept', 'offer'].includes(action)) fail(409, 'Local run active');
     if (action === 'status') {
       checkStatus(t, body.status);
       sql('UPDATE tasks SET status=?,updated_at=? WHERE id=?').run(body.status, now(), t.id);
@@ -316,5 +289,5 @@ export function createWorkflows({ db, areFriends, memberById, capacity = () => '
     });
   }
 
-  return { snapshot, act, reconcile, validateUpdate, access };
+  return { snapshot, act, reconcileTask, reconcileMember, checkStatus };
 }

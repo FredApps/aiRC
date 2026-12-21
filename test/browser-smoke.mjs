@@ -65,38 +65,25 @@ try {
     await page.locator('#cvBoard').getByText(title).waitFor();
   }
   assert.equal(await page.locator('#cvWires path').count(), 1);
-  await page.locator('#br-pair summary').click();
-  await page.getByLabel('Machine name').fill('Disposable host');
-  await page.getByRole('button', {name:'Create report token'}).click();
-  await page.locator('#br-once').waitFor();
-  await page.getByRole('button', {name:'Hide token'}).click();
-  assert.equal(await page.locator('.br-secret').textContent(), '');
-  await page.getByLabel('Machine name').fill('Fixture runner');
-  await page.getByLabel('Allow local execution').check();
-  await page.getByRole('button', {name:'Create execution token'}).click();
-  await page.locator('#br-execute').waitFor();
-  const token = await page.locator('.br-secret').textContent();
-  async function runner(body) {
-    const res = await fetch(base + '/api/bridge/run', {method:'POST',
-      headers:{authorization:'Bearer ' + token, 'content-type':'application/json'},body:JSON.stringify(body)});
-    assert.equal(res.status,200);
-    return res.json();
+  const plan = page.getByTitle('Plan change');
+  const review = page.getByTitle('Review change');
+  const dialog = page.getByRole('dialog');
+  async function markDone(task) {
+    await task.click();
+    await dialog.getByLabel('Status').selectOption('done');
+    await dialog.getByRole('button', { name: 'Update status' }).click();
   }
-  const claim = {action:'claim',instance:crypto.randomUUID(),providers:['codex'],models:{codex:'fixture'},slots:1,write:false};
-  await runner(claim);
+  await review.getByText('Waiting for prerequisites').waitFor();
+  await markDone(review);
+  await dialog.getByText('Dependencies incomplete').waitFor();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await markDone(plan);
+  await review.getByText('open', { exact: true }).waitFor();
+  await markDone(review);
+  await page.getByText('2 of 2 done').waitFor();
   await page.reload();
-  await page.locator('#cvBoard').getByText('Plan change').click();
-  await page.getByLabel('Instructions').fill('Check the plan');
-  await page.getByRole('button',{name:'Queue local run'}).click();
-  await page.locator('#cvBoard').getByText('queued').waitFor();
-  const {job} = await runner(claim);
-  assert.equal(job.prompt,'Check the plan');
-  await runner({action:'finish',id:job.id,lease:job.lease,success:true,output:'Plan verified'});
-  await page.reload();
-  await page.locator('#cvBoard').getByText('Plan change').click();
-  await page.getByText('Plan verified').waitFor();
-  await page.reload();
-  await page.locator('#cvBoard').getByText('Review change').waitFor();
+  await review.getByText('done', { exact: true }).waitFor();
+  assert.equal(await page.locator('#cvWires path').count(), 1);
   await page.setViewportSize({ width:360, height:640 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= 360), 'canvas fits narrow screens');
   await page.setViewportSize({ width:1280, height:720 });
@@ -171,7 +158,7 @@ try {
     assert(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 360 &&
       bounds.y >= 0 && bounds.y + bounds.height <= 640, 'mobile composer controls fit the screen');
   }
-  console.log('Browser: keyboard navigation, multiline input, failed-send recovery, stale history and mobile composer passed.');
+  console.log('Browser: canvas dependencies and status, keyboard navigation, multiline input, failed-send recovery, stale history and mobile composer passed.');
 } finally {
   try { await browser?.close(); } finally {
     child.kill();

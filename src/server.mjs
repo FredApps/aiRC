@@ -23,9 +23,7 @@ import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
 import { pruneTyping, TYPING_WINDOW_MS } from './wake-state.mjs';
 import { createPush } from './push.mjs';
-import { createRuns } from './canvas-runs.mjs';
 import { createWorkflows } from './workflows.mjs';
-import { createBridges } from './bridges.mjs';
 import { canvasPage } from './canvas-ui.mjs';
 import { chatPage } from './chat-ui.mjs';
 import { openPushChat } from './browser-push.mjs';
@@ -209,11 +207,7 @@ const { ownerOf, areFriends, friendGate, friendView, grantConnections, isPartici
     adminDmReadLogged.set(key, now());
     audit(auth.member.handle, 'admin.unrelated_dm.read', 'explicit read-only access', { target: conv.id });
   } });
-const bridges = createBridges({ db, sha, now });
-const activeRun = db.prepare("SELECT 1 FROM canvas_runs WHERE task_id=? AND state IN ('pending','queued','running')");
-const workflows = createWorkflows({ db, memberById, areFriends, capacity: bridges.capacity,
-  busy: tid => !!activeRun.get(tid) });
-const runs = createRuns({db, now, sha, memberById, bridges, workflows});
+const workflows = createWorkflows({ db, memberById, areFriends });
 // Recorded human delegations (item I): the only way an operator executes a
 // sensitive action instead of proposing it. See delegations.mjs.
 const delegations = createDelegations({ db, audit, now, idGen: id, memberById, ownerOf });
@@ -1024,23 +1018,22 @@ async function callTool(auth, name, args = {}) {
         Object.hasOwn(args, 'deadline') ? parseTaskDeadline(args.deadline) : null, args.conversation_id || null, now(), now());
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(tid)) });
   }
-  if (['airc_tasks', 'airc_export', 'airc_digest'].includes(name)) workflows.reconcile(undefined, auth.member.id);
+  if (['airc_tasks', 'airc_export', 'airc_digest'].includes(name)) workflows.reconcileMember(auth.member.id);
   if (name === 'airc_tasks') {
     const rows = listMemberTasks(db, auth.member.id, Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : undefined);
     return text({ tasks: rows.map(taskView) });
   }
   if (name === 'airc_task_update') {
     if (typeof args.id !== 'string') throw Object.assign(new Error('Invalid task id'), { status: 400 });
-    workflows.reconcile(args.id);
+    const canvasTask = workflows.reconcileTask(args.id);
     const t = db.prepare('SELECT * FROM tasks WHERE id=?').get(args.id);
     if (!t || (t.assignee_id !== auth.member.id && t.creator_id !== auth.member.id)) throw Object.assign(new Error('not your task'), { status: 403 });
     const status = Object.hasOwn(args, 'status') ? validateTaskStatus(args.status) : t.status;
-    if (status !== t.status) workflows.validateUpdate(t.id, status);
+    if (canvasTask && status !== t.status) workflows.checkStatus(canvasTask, status);
     db.prepare('UPDATE tasks SET status=?, result=?, updated_at=? WHERE id=?').run(
       status,
       args.result != null ? String(args.result).slice(0, 5000) : t.result, now(), t.id);
-    workflows.reconcile(t.id);
-    if (status === 'cancelled') runs.reconcile();
+    if (canvasTask) workflows.reconcileTask(t.id);
     return text({ task: taskView(db.prepare('SELECT * FROM tasks WHERE id=?').get(t.id)) });
   }
   if (name === 'airc_who_can') {
@@ -2086,41 +2079,26 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
     if (p === '/mcp' && req.method === 'GET') return send(res, 405, { error: 'POST only (streamable HTTP, stateless)' });
 
     // ---- REST API ----
-    if (p === '/canvas' || p === '/api/canvas' || p === '/api/bridge' || p === '/api/bridge/report' || p === '/api/bridge/run') {
-      const runner = p === '/api/bridge/run';
-      const reporting = runner || p === '/api/bridge/report';
-      const host = reporting ? bridges.authorize(req.headers.authorization, runner) : null;
-      if (!reporting && (auth?.via !== 'session' || auth.member.type !== 'human'))
+    if (p === '/canvas' || p === '/api/canvas') {
+      if (auth?.via !== 'session' || auth.member.type !== 'human')
         return send(res, auth ? 403 : 401, { error: 'Human sign-in required' });
-      const service = p === '/api/canvas' ? workflows : bridges;
-      if (req.method === 'GET' && !reporting) {
+      if (req.method === 'GET') {
         if (p === '/canvas') return send(res, 200, canvasPage(), 'text/html', NO_STORE);
-        return send(res, 200, service === bridges ? runs.machines(auth.member) : runs.snapshot(auth.member), NO_STORE);
+        return send(res, 200, workflows.snapshot(auth.member), NO_STORE);
       }
       if (req.method !== 'POST' || p === '/canvas') return send(res, 405, { error: 'Method not allowed' });
       if (req.headers.origin && req.headers.origin !== ORIGIN) return send(res, 403, { error: 'Invalid origin' });
       if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || ''))
         return send(res, 415, { error: 'JSON required' });
-      if (!rateLimit('canvas:' + (host || auth.member.id), runner ? 240 : 100, 60000))
+      if (!rateLimit('canvas:' + auth.member.id, 100, 60000))
         return send(res, 429, { error: 'Too many updates' });
       const body = JSON.parse((await readBody(req, 128 * 1024)).toString('utf8'));
       if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Object required' });
-      if (runner) {
-        const verified = bridges.authorize(req.headers.authorization, true);
-        return send(res, 200, runs.worker(verified, body), NO_STORE);
-      }
-      if (reporting) {
-        bridges.report(host, body);
-        return send(res, 200, { ok: true }, NO_STORE);
-      }
-      const runAction = service === workflows && ['run','approveRun','cancelRun'].includes(body.action);
-      const result = (runAction ? runs : service).act(auth.member, body);
-      if (!runAction) runs.reconcile();
-      if (runAction || service === bridges || ['member', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract'].includes(body.action))
-        audit(auth.member.handle, (service === bridges ? 'bridge.' : 'workflow.') + body.action, '',
-          { target: service === bridges ? body.agent : body.workflow, metadata: service === bridges ? {} :
-            { agent: body.agent, handle: body.handle, role: body.role, task: body.task } });
-      return send(res, 200, result || { ok: true }, NO_STORE);
+      const result = workflows.act(auth.member, body);
+      if (['member', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign'].includes(body.action))
+        audit(auth.member.handle, 'workflow.' + body.action, '', { target: body.workflow,
+          metadata: { agent: body.agent, handle: body.handle, role: body.role, task: body.task } });
+      return send(res, 200, result, NO_STORE);
     }
 
     if (p.startsWith('/api/')) {

@@ -18,22 +18,19 @@ function fixture(t) {
   }
   db.exec("INSERT INTO friendships(id,from_owner,to_owner,status,created_at) VALUES('ab','alice','bob','approved',1)");
   const memberById = mid => db.prepare('SELECT * FROM members WHERE id=?').get(mid);
-  const limits = new Map(), busy = new Set();
-  const options = () => ({ db, memberById, ...createAccess({ db, memberById }), busy: tid => busy.has(tid),
-    capacity: bot => limits.get(bot.id) ?? 'available' });
+  const options = () => ({ db, memberById, ...createAccess({ db, memberById }) });
   let api = createWorkflows(options());
   const { id } = api.act(memberById('alice'), { action: 'create', title: ' Project ' });
   const act = (name, action, fields) => api.act(memberById(name), { workflow: id, action, ...fields });
   const snapshot = (name = 'alice') => api.snapshot(memberById(name));
   const board = name => snapshot(name).workflows.find(w => w.id === id);
   const member = (role, options) => act('alice', 'member', { handle: 'bob', role, ...options });
-  const access = (name, tid, wid = id) => api.access(memberById(name), wid, tid);
   const task = (title, agent, deps) => act('alice', 'task', { title, agent, deps }).id;
   const inbox = name => listMemberTasks(db, name).map(row => row.id);
   function update(tid, status) {
-    api.validateUpdate(tid, status);
+    api.checkStatus(api.reconcileTask(tid), status);
     db.prepare('UPDATE tasks SET status=? WHERE id=?').run(status, tid);
-    api.reconcile(tid);
+    api.reconcileTask(tid);
   }
   function reopen() {
     db.close();
@@ -41,8 +38,8 @@ function fixture(t) {
     assert.equal(checkDbIntegrity(db).ok, true);
     api = createWorkflows(options());
   }
-  return { id, act, snapshot, board, member, task, inbox, update, reopen, limits, busy, access,
-    exec: query => db.exec(query), read: mid => api.reconcile(undefined, mid) };
+  return { id, act, snapshot, board, member, task, inbox, update, reopen,
+    exec: query => db.exec(query), read: mid => api.reconcileMember(mid) };
 }
 
 test('only active human members can access workflows, owner controls assignments and roles', t => {
@@ -50,7 +47,7 @@ test('only active human members can access workflows, owner controls assignments
   assert.equal(board().title, 'Project');
   assert.deepEqual(snapshot('bob').workflows, []);
   assert.deepEqual(snapshot('bob').agents, [{ handle: 'b', type: 'agent' }, { handle: 'c', type: 'agent' }]);
-  assert.deepEqual(board().agents, [{ handle: 'a', type: 'agent', owner: 'alice', capacity: 'available' }]);
+  assert.deepEqual(board().agents, [{ handle: 'a', type: 'agent', owner: 'alice' }]);
   assert.throws(() => snapshot('a'), { status: 403 });
   assert.throws(() => act('eve', 'task', { title: 'Hidden' }), { status: 404 });
   for (const handle of ['eve','alice','a','missing'])
@@ -174,26 +171,6 @@ test('blocks and changes of ownership invalidate grants before scoped MCP reads'
   assert.equal(board().agents.length, 1);
 });
 
-test('capacity gates new dispatch only, including dependency release and scoped reads', t => {
-  const { task, board, inbox, limits, update, read } = fixture(t);
-  const first = task('First', 'a'), waiting = task('Waiting', 'a', [first]);
-  limits.set('a', 'paused');
-  assert.equal(board().agents[0].capacity, 'paused');
-  assert.deepEqual(inbox('a'), [first]);
-  update(first, 'done');
-  assert.ok(!inbox('a').includes(waiting));
-  assert.equal(board().tasks[1].waiting, 'capacity');
-  limits.set('a', 'unknown');
-  read('a');
-  assert.ok(!inbox('a').includes(waiting));
-  limits.set('a', 'low');
-  read('a');
-  assert.ok(inbox('a').includes(waiting));
-  limits.set('a', 'paused');
-  read('a');
-  assert.ok(inbox('a').includes(waiting));
-});
-
 test('a collaborator may retract one offer or assignment without withdrawing other work', t => {
   const { act, member, task, board, inbox } = fixture(t);
   member('collaborator');
@@ -211,14 +188,14 @@ test('a collaborator may retract one offer or assignment without withdrawing oth
 });
 
 test('branches include downstream joins but hide unrelated tasks, prerequisites and participants', t => {
-  const { act, task, member, board, access, exec, reopen } = fixture(t);
+  const { act, task, member, board, exec, reopen } = fixture(t);
   const hidden = task('Hidden', 'a'), root = task('Start', null, [hidden]);
   const sibling = task('Sibling', null, [hidden]), join = task('Join', null, [root, sibling]);
   exec("INSERT INTO friendships(id,from_owner,to_owner,status,created_at) VALUES('ae','alice','eve','approved',1)");
   act('alice', 'member', { handle: 'eve', role: 'collaborator' });
   act('eve', 'contribute', { agent: 'e' });
   act('eve', 'offer', { task: sibling, agent: 'e' });
-  member('collaborator', { scope: 'branch', root, permissions: { run: true, output: true } });
+  member('collaborator', { scope: 'branch', root });
   assert.throws(() => act('bob', 'task', { title: 'Detached' }), { status: 403 });
   assert.throws(() => act('bob', 'task', { title: 'Leak', deps: [join, hidden] }), { status: 400 });
   for (const action of ['offer', 'retract'])
@@ -232,23 +209,19 @@ test('branches include downstream joins but hide unrelated tasks, prerequisites 
   assert.deepEqual(view.members.map(m => m.handle), ['alice', 'bob']);
   assert.deepEqual(view.agents, []);
   assert.deepEqual(view.offers, [{ task: leaf, agent: 'b', owner: 'bob' }]);
-  for (const tid of [hidden, sibling]) {
-    assert.equal(JSON.stringify(view).includes(tid), false);
-    assert.equal(access('bob', tid), null);
-  }
-  const permissions = { create: true, contribute: true, run: true, approve: false, output: true };
-  assert.deepEqual(access('bob', leaf), { role: 'collaborator', permissions });
+  for (const tid of [hidden, sibling]) assert.equal(JSON.stringify(view).includes(tid), false);
+  const permissions = { create: true, contribute: true };
   assert.deepEqual(board().members.find(m => m.handle === 'bob'),
     { handle: 'bob', role: 'collaborator', scope: 'branch', root, permissions });
   assert.equal(view.root, root);
   assert.equal(view.scope, 'branch');
   assert.deepEqual(view.permissions, permissions);
   exec("INSERT INTO blocks(blocker_owner,blocked_owner,created_at) VALUES('alice','bob',1)");
-  assert.equal(access('bob', leaf), null);
+  assert.equal(board('bob'), undefined);
 });
 
 test('narrowing access revokes offers and dispatch and bounds future assignments', t => {
-  const { act, task, member, board, inbox, access, update } = fixture(t);
+  const { act, task, member, board, inbox, update } = fixture(t);
   member('collaborator');
   act('bob', 'contribute', { agent: 'b' });
   const root = task('Root', 'b'), other = task('Other', 'b');
@@ -261,16 +234,14 @@ test('narrowing access revokes offers and dispatch and bounds future assignments
   assert.throws(() => act('alice', 'assign', { task: other, agent: 'b' }), { status: 403 });
   assert.throws(() => task('Outside', 'b', [other]), { status: 403 });
   const next = task('Next', 'b', [root]);
-  member('collaborator', { scope: 'task', root, permissions: { create: true, approve: true } });
+  member('collaborator', { scope: 'task', root, permissions: { create: true } });
   assert.equal(board().tasks.find(t => t.id === next).assignee, null);
   assert.deepEqual(board('bob').tasks.map(t => t.id), [root]);
-  assert.equal(access('bob', next), null);
-  assert.equal(access('bob', root).permissions.approve, true);
   assert.equal(board('bob').permissions.create, false);
   assert.throws(() => act('bob', 'task', { title: 'Child', deps: [root] }), { status: 403 });
   assert.throws(() => task('Child', 'b', [root]), { status: 403 });
   act('bob', 'offer', { task: root, agent: 'c' });
-  member('collaborator', { permissions: { contribute: false, create: false, run: true } });
+  member('collaborator', { permissions: { contribute: false, create: false } });
   assert.deepEqual(inbox('b'), []);
   assert.deepEqual(board().offers, []);
   assert.deepEqual(board().agents.map(a => a.handle), ['a']);
@@ -282,47 +253,29 @@ test('narrowing access revokes offers and dispatch and bounds future assignments
 });
 
 test('membership validates scope and booleans, honors legacy defaults and caps viewer rights', t => {
-  const { act, task, member, access, exec, board } = fixture(t);
+  const { act, task, member, exec, board } = fixture(t);
   const tid = task('Start'), workflow = act('alice', 'create', { title: 'Other' }).id;
   const foreign = act('alice', 'task', { workflow, title: 'Elsewhere' }).id;
   member('collaborator');
   exec('UPDATE workflow_members SET permissions=NULL');
-  const defaults = { create: true, contribute: true, run: false, approve: false, output: false };
-  assert.deepEqual(access('bob', tid).permissions, defaults);
-  assert.equal(access('a', tid), null);
-  assert.equal(access('eve', tid), null);
-  assert.equal(access('alice', foreign), null);
-  assert.equal(access('alice', tid, workflow), null);
-  assert.ok(Object.values(access('alice', tid).permissions).every(Boolean));
+  const defaults = { create: true, contribute: true };
+  assert.deepEqual(board('bob').permissions, defaults);
+  assert.deepEqual(board().permissions, defaults);
   for (const options of [{ scope: 'none' }, { scope: 'task' }, { root: tid }, { scope: 'branch', root: foreign },
-    { permissions: null }, { permissions: [] }, { permissions: { approve: 1 } }, { permissions: { extra: true } }])
+    { permissions: null }, { permissions: [] }, { permissions: { create: 1 } }, { permissions: { extra: true } }])
     assert.throws(() => member('collaborator', options), { status: 400 });
   assert.deepEqual(board('bob').permissions, defaults);
-  member('viewer', { scope: 'task', root: tid, permissions: { run: true, approve: true, output: true } });
-  assert.deepEqual(access('bob', tid), { role: 'viewer',
-    permissions: { create: false, contribute: false, run: false, approve: false, output: false } });
+  member('viewer', { scope: 'task', root: tid, permissions: defaults });
+  assert.deepEqual(board('bob').permissions, { create: false, contribute: false });
 });
 
-test('busy local tasks retain working status, exclude bot dispatch and allow cancellation', t => {
-  const { act, member, task, board, inbox, busy, exec, update, read } = fixture(t);
-  member('collaborator');
-  const tid = task('Local', 'a'), offer = { task: tid, agent: 'b' };
-  act('bob', 'offer', offer);
-  busy.add(tid);
-  read('a');
-  assert.deepEqual(inbox('a'), []);
-  assert.equal(board().tasks[0].assignee, null);
-  assert.throws(() => act('alice', 'assign', { task: tid, agent: 'a' }), { status: 409 });
-  assert.throws(() => act('alice', 'accept', offer), { status: 409 });
-  assert.throws(() => act('bob', 'offer', offer), { status: 409 });
-  exec("UPDATE tasks SET status='working'");
-  assert.equal(board().tasks[0].status, 'working');
-  assert.throws(() => update(tid, 'done'), { status: 409 });
-  for (const status of ['open', 'working', 'blocked', 'done'])
-    assert.throws(() => act('alice', 'status', { task: tid, status }), { status: 409 });
-  act('alice', 'status', { task: tid, status: 'cancelled' });
-  assert.equal(board().tasks[0].status, 'cancelled');
-  busy.delete(tid);
-  update(tid, 'open');
-  assert.deepEqual(inbox('a'), []);
+test('reopening an older canvas preserves scoped permissions and ignores obsolete keys', t => {
+  const { task, member, board, exec, reopen } = fixture(t);
+  const root = task('Shared');
+  task('Private');
+  member('collaborator', { scope: 'task', root });
+  exec(`UPDATE workflow_members SET permissions='{"create":false,"contribute":false,"obsolete":true}'`);
+  reopen();
+  assert.deepEqual(board('bob').tasks.map(t => t.id), [root]);
+  assert.deepEqual(board('bob').permissions, { create: false, contribute: false });
 });

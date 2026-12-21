@@ -1,4 +1,4 @@
-const defaults = { create: true, contribute: true, run: false, approve: false, output: false };
+const defaults = { create: true, contribute: true };
 
 function invalid(message) {
   throw Object.assign(new Error(message), { status: 400 });
@@ -32,8 +32,11 @@ export function grant({ role, scope = 'workflow', root = null, permissions = {} 
 }
 
 export function storedGrant(row, tasks) {
-  return grant({
-    role: row.role, scope: row.scope, root: row.root_task,
-    permissions: row.permissions == null ? undefined : JSON.parse(row.permissions),
-  }, tasks);
+  // Older canvases may store additional rights. Only restore supported keys.
+  const stored = row.permissions == null ? defaults : JSON.parse(row.permissions);
+  const permissions = {};
+  for (const key of Object.keys(defaults)) {
+    if (Object.hasOwn(stored, key)) permissions[key] = stored[key];
+  }
+  return grant({ role: row.role, scope: row.scope, root: row.root_task, permissions }, tasks);
 }

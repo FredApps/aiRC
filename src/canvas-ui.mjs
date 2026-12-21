@@ -1,5 +1,4 @@
 import { pageNavigation } from './http-util.mjs';
-import { bridgePanel } from './bridge-ui.mjs';
 
 const css = `
 * { box-sizing:border-box }
@@ -21,7 +20,7 @@ main { max-width:1480px; margin:auto; padding:0 clamp(10px,3vw,40px) 32px }
   & h1, & h2, & p { margin:0; overflow-wrap:anywhere }
   & h1 { font-size:clamp(21px,2.5vw,28px); letter-spacing:-.035em; line-height:1.2; margin-bottom:6px }
   & h2 { font-size:16px; letter-spacing:-.02em }
-  & button, & select, & input, & textarea { background:#272b33; border:1px solid #3e444f; color:inherit; font:inherit;
+  & button, & select, & input { background:#272b33; border:1px solid #3e444f; color:inherit; font:inherit;
     font-size:13px; border-radius:8px; padding:8px 12px; min-width:0; max-width:100% }
   & button { cursor:pointer; font-weight:600 }
   & button:hover { background:#343945; border-color:#646b7b }
@@ -45,7 +44,6 @@ main { max-width:1480px; margin:auto; padding:0 clamp(10px,3vw,40px) 32px }
   & .avatar { flex:none; display:inline-grid; place-items:center; border-radius:8px; width:27px; height:27px;
     color:var(--mint); background:#264139; font-weight:700; text-transform:uppercase }
   & .shared .avatar { color:var(--lilac); background:#3c3252 }
-  & .warning { color:#ffca84; font-size:12px }
   & .hint { font-size:12px; color:var(--dim); padding:0 var(--pad) 10px }
   & .hint button { padding:4px 9px; font-size:12px; background:transparent }
   & #cvViewport { overflow:auto; max-height:65vh; border-top:1px solid var(--line); background:
@@ -82,7 +80,6 @@ main { max-width:1480px; margin:auto; padding:0 clamp(10px,3vw,40px) 32px }
   & .item + .item { border-top:1px solid var(--line) }
   & dialog { width:min(440px,94%); padding:21px; box-shadow:0 16px 70px #0009; overflow-wrap:anywhere }
   & dialog::backdrop { background:#090a0dc4 }
-  & pre { white-space:pre-wrap; max-height:32vh; overflow:auto; background:#111318; padding:12px; border-radius:8px }
   & dialog h2 { font-size:19px }
   & dialog form, & dialog label { display:grid; gap:7px; min-width:0 }
   & dialog form, & dialog p { margin-top:16px }
@@ -145,7 +142,6 @@ export function canvasPage() {
     <div id="cvBody"></div><p id="cvMessage" role="alert"></p>
   </dialog>
 </div>
-${bridgePanel()}
 </main><script>(${canvasClient.toString()})();</script></body></html>`;
 }
 
@@ -212,15 +208,8 @@ function canvasClient() {
     if (!dialog.open) dialog.showModal();
   }
 
-  function capacity(agent) {
-    if (agent.capacity === 'low') return 'Low capacity';
-    if (agent.capacity === 'paused') return 'Paused · new assignments on hold';
-    if (agent.capacity === 'unknown') return 'Unknown capacity · new assignments on hold';
-    return '';
-  }
-
   function agentLabel(agent) {
-    return ['@' + agent.handle, agent.type, capacity(agent)].filter(Boolean).join(' · ');
+    return '@' + agent.handle + ' · ' + agent.type;
   }
 
   function checkbox(checked = false) {
@@ -247,19 +236,15 @@ function canvasClient() {
     const root = select(workflow.tasks.map(t => [t.id,t.title]), member?.root);
     const start = field('Shared task', root);
     const checks = element('div', null, 'checks');
-    const boxes = {};
-    for (const [key, label] of Object.entries({
-      create:'Create tasks', contribute:'Contribute agents and machines', run:'Request read-only runs on my machines',
-      approve:'Approve others’ read-only requests on my machines', output:'Read final run answers'
-    })) {
-      boxes[key] = checkbox(member?.role === 'collaborator' ? member.permissions[key] : ['create','contribute'].includes(key));
-      checks.append(field(label, boxes[key]));
-    }
+    const permissions = member?.role === 'collaborator' ? member.permissions : { create:true, contribute:true };
+    const createTasks = checkbox(permissions.create);
+    const shareAgents = checkbox(permissions.contribute);
+    checks.append(field('Create tasks', createTasks), field('Contribute agents', shareAgents));
     role.onchange = scope.onchange = () => {
       checks.hidden = role.value !== 'collaborator';
       start.hidden = scope.value === 'workflow';
       root.required = !start.hidden;
-      boxes.create.disabled = scope.value === 'task';
+      createTasks.disabled = scope.value === 'task';
     };
     role.onchange();
     const controls = member ? [] : [field('Friend’s handle', handle)];
@@ -267,7 +252,7 @@ function canvasClient() {
     form(member ? 'Save access' : 'Grant access', controls, () => save('member', {
       handle:member?.handle ?? handle.value.trim().replace(/^@/, ''), role:role.value,
       scope:scope.value, root:start.hidden ? null : root.value,
-      permissions:Object.fromEntries(Object.entries(boxes).map(([key, box]) => [key, box.checked && !box.disabled]))
+      permissions:{ create:createTasks.checked && !createTasks.disabled, contribute:shareAgents.checked }
     }));
     if (member) body.append(button('Remove access', () => save('member', {handle:member.handle, role:'remove'})));
   }
@@ -293,8 +278,7 @@ function canvasClient() {
     if (workflow.role === 'owner') controls.push(field('Assign to', agent));
     const checks = element('div', null, 'checks');
     const deps = workflow.tasks.map(task => {
-      const box = element('input');
-      box.type = 'checkbox';
+      const box = checkbox();
       checks.append(field(task.title, box));
       return { box, id:task.id };
     });
@@ -311,49 +295,7 @@ function canvasClient() {
     title.focus();
   }
 
-  const activeRun = task => ['pending','queued','running'].includes(task.run?.state);
-
-  function localRun(task) {
-    const run = task.run;
-    if (run) {
-      body.append(element('p', [run.provider,run.model,run.machine || '@' + run.hostOwner,run.write ? 'Project edits' : 'Read only',run.state].join(' · ')));
-      if (run.prompt) body.append(element('p', 'Requested by @' + run.requester), element('pre', run.prompt));
-      if (run.output) body.append(element('p','Final answer'),element('pre',run.output));
-      const decide = action => save(action, { task:task.id, run:run.id });
-      if (run.approve) body.append(button('Approve run', () => decide('approveRun'), 'primary'));
-      if (run.cancel) body.append(button('Cancel run', () => decide('cancelRun')));
-    }
-    if (activeRun(task) || task.assignee || task.status !== 'open') return;
-    const targets = workflow.targets;
-    if (!targets.length) {
-      if (workflow.permissions.contribute) body.append(element('p', 'To run locally, connect an execution-enabled machine in My machines.', 'dim'));
-      return;
-    }
-    const choice = select(targets.map((t,i) => [String(i),[t.label,t.provider,t.model,capacity(t)].filter(Boolean).join(' · ')]));
-    const prompt = Object.assign(element('textarea'), {value:task.title, rows:4, maxLength:8000, required:true});
-    const write = checkbox();
-    const edit = element('div', null, 'checks');
-    edit.append(field('Allow edits in the runner project',write));
-    choice.onchange = () => {
-      edit.hidden = !targets[choice.value].write;
-      write.checked = false;
-    };
-    choice.onchange();
-    const notice = element('small','The workflow owner and authorized readers can see the final answer. Only send instructions you trust.', 'dim');
-    form(workflow.role === 'owner' ? 'Queue local run' : 'Request approval',
-      [field('Run on',choice),field('Instructions',prompt),edit,notice], () => {
-        const {host,provider} = targets[choice.value];
-        save('run', {task:task.id,host,provider,prompt:prompt.value,write:write.checked});
-      });
-  }
-
   function taskState(task) {
-    if (task.run?.waiting === 'runner') return 'Waiting for runner';
-    if (task.run?.waiting === 'capacity') return 'Waiting for capacity';
-    if (task.run?.state === 'pending') return 'Awaiting approval';
-    if (task.run?.state === 'queued' && task.waiting === 'dependencies') return 'Waiting for prerequisites';
-    if (activeRun(task)) return task.run.state;
-    if (task.waiting === 'capacity') return 'Waiting for capacity';
     if (task.waiting === 'dependencies') return 'Waiting for prerequisites';
     return task.status;
   }
@@ -368,8 +310,6 @@ function canvasClient() {
       const deps = task.deps.map(id => nodes.get(id)?.task.title ?? id);
       body.append(element('p', 'Depends on ' + deps.join(', '), 'dim'));
     }
-    localRun(task);
-    if (activeRun(task)) return;
     const offers = workflow.offers.filter(o => o.task === task.id);
     if (workflow.role === 'owner') {
       const status = select(['open','working','blocked','done','cancelled'].map(s => [s,s]), task.status);
@@ -477,7 +417,6 @@ function canvasClient() {
 
   let draggedAgent;
   function allowAssignment(el, task) {
-    if (activeRun(task)) return;
     el.ondragover = event => {
       if (!draggedAgent || draggedAgent === task.assignee) return;
       event.preventDefault();
@@ -518,18 +457,12 @@ function canvasClient() {
       el.style.height = height + 'px';
       el.title = task.title;
       const identity = element('span', null, 'row');
-      const local = !task.assignee && task.run && (activeRun(task) || task.status !== 'open');
-      const who = element('span', task.assignee ? '@' + task.assignee : local ? task.run.provider + ' · @' + task.run.hostOwner : 'Unassigned', 'grow');
-      const detail = agent ? agent.type + ' · @' + agent.owner : task.assignee ? 'Task only' : local ? task.run.model : 'No agent';
+      const who = element('span', task.assignee ? '@' + task.assignee : 'Unassigned', 'grow');
+      const detail = agent ? agent.type + ' · @' + agent.owner : task.assignee ? 'Task only' : 'No agent';
       who.append(element('small', detail));
       identity.append(element('span', task.assignee?.[0] || '+', 'avatar'), who, element('span', null, 'grip'));
       const tag = element('span', taskState(task), 'tag row');
       tag.dataset.state = task.status;
-      if (!task.waiting && agent && capacity(agent)) {
-        const badge = element('span', agent.capacity, 'warning end');
-        badge.title = capacity(agent);
-        tag.append(badge);
-      }
       el.append(identity, element('strong', task.title), tag);
       enableDrag(el, task);
       if (workflow.role === 'owner' && !['done','cancelled'].includes(task.status)) allowAssignment(el, task);
@@ -606,7 +539,7 @@ function canvasClient() {
       const task = tasks.find(t => t.id === dialog.dataset.task);
       const before = previous.tasks.find(t => t.id === dialog.dataset.task);
       if (!task) dialog.close();
-      else if (JSON.stringify(task.run) !== JSON.stringify(before?.run)) inspect(task);
+      else if (JSON.stringify(task) !== JSON.stringify(before)) inspect(task);
     }
     $('Stats').textContent = `Owned by @${owner} · ${tasks.filter(t => t.status === 'done').length} of ${tasks.length} done`;
     $('Access').textContent = 'Access · ' + members.length;
@@ -622,7 +555,6 @@ function canvasClient() {
       const chip = element('span', null, agent.owner === owner ? 'agent' : 'agent shared');
       chip.append(element('span', agent.handle[0], 'avatar'), element('b', '@' + agent.handle),
         element('small', agent.type + ' · @' + agent.owner));
-      if (capacity(agent)) chip.append(element('span', capacity(agent), 'warning'));
       if (role === 'owner') {
         chip.draggable = true;
         chip.ondragstart = event => {
