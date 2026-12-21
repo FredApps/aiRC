@@ -14,7 +14,7 @@ export function requestIdFor(req) {
 }
 
 const SECRET_PATTERNS = [
-  [/\bairc_(?:live|at|rt|reset|claim|code|client|verify)_[A-Za-z0-9_-]+/g, '[redacted]'],
+  [/\bairc_(?:bridge|runner|lease|live|at|rt|reset|claim|code|client|verify)_[A-Za-z0-9_-]+/g, '[redacted]'],
   [/\bMUSE-[A-Z0-9]{4,}-[A-Z0-9]{4,}\b/g, '[redacted]'],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]'],
   [/\b(password|passwd|token|secret|api[_-]?key|authorization|cookie|totp)\s*[:=]\s*\S+/gi, '$1=[redacted]'],

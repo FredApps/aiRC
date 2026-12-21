@@ -53,6 +53,53 @@ try {
     return url.origin === origin ? route.continue() : route.abort();
   });
   const page = await context.newPage();
+  await page.goto(base + '/canvas');
+  await page.locator('#cvCreate').click();
+  await page.getByLabel('Workflow title').fill('Shared feature');
+  await page.getByRole('button', {name:'Create workflow'}).click();
+  for (const title of ['Plan change', 'Review change']) {
+    await page.locator('#cvAdd').click();
+    await page.getByLabel('Task title').fill(title);
+    if (title === 'Review change') await page.getByLabel('Plan change').check();
+    await page.getByRole('button', {name:'Create task'}).click();
+    await page.locator('#cvBoard').getByText(title).waitFor();
+  }
+  assert.equal(await page.locator('#cvWires path').count(), 1);
+  await page.locator('#br-pair summary').click();
+  await page.getByLabel('Machine name').fill('Disposable host');
+  await page.getByRole('button', {name:'Create report token'}).click();
+  await page.locator('#br-once').waitFor();
+  await page.getByRole('button', {name:'Hide token'}).click();
+  assert.equal(await page.locator('.br-secret').textContent(), '');
+  await page.getByLabel('Machine name').fill('Fixture runner');
+  await page.getByLabel('Allow local execution').check();
+  await page.getByRole('button', {name:'Create execution token'}).click();
+  await page.locator('#br-execute').waitFor();
+  const token = await page.locator('.br-secret').textContent();
+  async function runner(body) {
+    const res = await fetch(base + '/api/bridge/run', {method:'POST',
+      headers:{authorization:'Bearer ' + token, 'content-type':'application/json'},body:JSON.stringify(body)});
+    assert.equal(res.status,200);
+    return res.json();
+  }
+  const claim = {action:'claim',instance:crypto.randomUUID(),providers:['codex'],models:{codex:'fixture'},slots:1,write:false};
+  await runner(claim);
+  await page.reload();
+  await page.locator('#cvBoard').getByText('Plan change').click();
+  await page.getByLabel('Instructions').fill('Check the plan');
+  await page.getByRole('button',{name:'Queue local run'}).click();
+  await page.locator('#cvBoard').getByText('queued').waitFor();
+  const {job} = await runner(claim);
+  assert.equal(job.prompt,'Check the plan');
+  await runner({action:'finish',id:job.id,lease:job.lease,success:true,output:'Plan verified'});
+  await page.reload();
+  await page.locator('#cvBoard').getByText('Plan change').click();
+  await page.getByText('Plan verified').waitFor();
+  await page.reload();
+  await page.locator('#cvBoard').getByText('Review change').waitFor();
+  await page.setViewportSize({ width:360, height:640 });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= 360), 'canvas fits narrow screens');
+  await page.setViewportSize({ width:1280, height:720 });
   await page.goto(base + '/chat');
   const alpha = page.getByRole('button', { name: /Fixture Alpha/ });
   const beta = page.getByRole('button', { name: /Fixture Beta/ });
