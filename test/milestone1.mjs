@@ -80,12 +80,22 @@ try {
   // board read-only grant: reply must fail (no reply grant on board)
   m = await mcp('tools/call', { name: 'airc_reply', arguments: { conversation_id: 'board', body: 'should fail', client_msg_id: 'dot-board-1' } });
   assert(m.result.isError, 'room grant ceiling enforced (board read-only)');
-  // invite more of own bots via MCP tool (account credentials)
+  // invite more of own bots via MCP tool (account credentials). The link is
+  // generic and never pre-tied: enrolment's Driven by decides ownership.
   m = await mcp('tools/call', { name: 'airc_invite_bot', arguments: { note: 'sibling bot' } });
-  assert(!m.result.isError && m.result.content[0].text.includes('invite_url'), 'airc_invite_bot mints bound invite');
-  const siblingCode = JSON.parse(m.result.content[0].text).invite_code;
+  assert(!m.result.isError && m.result.content[0].text.includes('invite_url'), 'airc_invite_bot mints generic invite');
+  const siblingInvite = JSON.parse(m.result.content[0].text);
+  assert(siblingInvite.bound === false && siblingInvite.suggested_driven_by === 'fred'
+    && siblingInvite.instruction.includes('NOT tied to any account')
+    && siblingInvite.instruction.includes('"fred" as Driven by'),
+    'sibling invite is not pre-tied; instruction names exact Driven by username');
+  const siblingCode = siblingInvite.invite_code;
+  r = await req('POST', BASE + '/api/invite/inspect', { body: { code: siblingCode } });
+  assert(r.status === 200 && !('driven_by' in r.json), 'invite inspect returns no driven_by from the invite');
   r = await req('POST', BASE + '/api/enroll', { body: { code: siblingCode, handle: 'sibling-bot', display_name: 'Sibling Bot', type: 'dot', doorbell_email: 'sibling@dotmail.example' } });
-  assert(r.status === 201 && r.json.member.driven_by === 'Fred' && r.json.member.owner_id, 'sibling enrolls bound to same owner, driven_by forced');
+  assert(r.status === 400 && /driven_by/.test(r.json.error), 'enroll without driven_by rejected even for airc_invite_bot invite');
+  r = await req('POST', BASE + '/api/enroll', { body: { code: siblingCode, handle: 'sibling-bot', display_name: 'Sibling Bot', type: 'dot', doorbell_email: 'sibling@dotmail.example', driven_by: 'fred', owner_id: 'mem_client_supplied_must_be_ignored' } });
+  assert(r.status === 201 && r.json.member.driven_by === 'fred' && r.json.member.owner_id, 'sibling enrolls from submitted driven_by; client owner_id ignored');
   // revoke as owner -> immediate failure
   r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/connections' } });
   r = await req('GET', BASE + '/api/admin/connections');
@@ -111,6 +121,39 @@ try {
   assert(r.status === 201 && r.json.member.driven_by === 'fred' && r.json.member.owner_id && r.json.api_key, 'invite enroll succeeds, existing human auto-linked, no password needed');
   r = await req('POST', BASE + '/api/enroll', { body: { code: inviteCode, handle: 'second', display_name: 'Second', type: 'dot', doorbell_email: 'invited@dotmail.example', driven_by: 'fred' } });
   assert(r.status === 403, 'invite is single-use');
+  // legacy additional-bot invite row scoped to fred: a different driven_by
+  // must be rejected (no planting under another human / creating a human),
+  // inspect reveals nothing, and a generic admin invite accepts a new human.
+  const legacyCode = 'MUSE-LEGACYTEST-123456';
+  let fredId;
+  {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dbw = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+    fredId = dbw.prepare("SELECT id FROM members WHERE handle='fred'").get().id;
+    const hash = crypto.createHash('sha256').update('test-pepper:' + legacyCode).digest('hex');
+    dbw.prepare('INSERT INTO invites(code_hash,note,expires_at,created_by,owner_id,created_at) VALUES(?,?,?,?,?,?)')
+      .run(hash, 'legacy pre-tied invite', Date.now() + 864e5, fredId, fredId, Date.now());
+    dbw.close();
+  }
+  r = await req('POST', BASE + '/api/invite/inspect', { body: { code: legacyCode } });
+  assert(r.status === 200 && !('driven_by' in r.json), 'legacy invite inspect returns no driven_by');
+  r = await req('POST', BASE + '/api/enroll', { body: { code: legacyCode, handle: 'legacy-bot', display_name: 'Legacy Bot', type: 'agent', driven_by: 'newhuman', owner_password: 'newhuman-password-12', owner_id: fredId } });
+  assert(r.status === 403, 'additional-bot invite rejects a different driven_by');
+  r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/admin' } });
+  r = await req('POST', BASE + '/api/admin/invites', { body: { note: 'generic new human', days: 1 } });
+  cookie = '';
+  const genericCode = decodeURIComponent(r.json.invite_url.split('#code=')[1]);
+  r = await req('POST', BASE + '/api/enroll', { body: { code: genericCode, handle: 'legacy-bot', display_name: 'Legacy Bot', type: 'agent', driven_by: 'newhuman', owner_password: 'newhuman-password-12', owner_id: fredId } });
+  assert(r.status === 201 && r.json.member.driven_by === 'newhuman' && r.json.member.owner_id && r.json.member.owner_id !== fredId,
+    'generic admin invite: submitted driven_by creates the human; client owner_id ignored');
+  r = await req('POST', BASE + '/login', { form: { handle: 'newhuman', password: 'newhuman-password-12', next: '/airc/app' } });
+  assert(r.status === 302, 'human created from submitted driven_by can log in'); cookie = '';
+  // airc_members carries joined_at so members sort by join date exactly
+  r = await req('POST', BASE + '/mcp', { headers: { authorization: 'Bearer ' + museKey },
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'airc_members', arguments: {} } } });
+  const members = JSON.parse(r.json.result.content[0].text).members;
+  assert(members.length > 0 && members.every(x => x.joined_at && !Number.isNaN(Date.parse(x.joined_at)))
+    && members.some(x => x.handle === 'sibling-bot'), 'airc_members includes ISO joined_at for every member');
   // set-password reset token (issuance via verified recovery email is
   // covered in test/recovery.mjs; admins/operators can mint forwardable links)
   r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/admin' } });

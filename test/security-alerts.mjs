@@ -40,16 +40,17 @@ test('alertable event selection', () => {
   assert.equal(denial(JSON.stringify({ action: 'friend_gate', explicit: true, hard: false })), true);
   assert.equal(denial('{'), true);
   assert.equal(isSecurityAlertEvent({ action: 'permission.clock_failed' }), true);
-  for (const action of ['join.request', 'join.approve', 'join.reject', 'report',
-    'admin.member.create', 'invite.create', 'connection.revoke',
+  for (const action of ['join.request', 'join.approve', 'join.reject', 'enroll', 'report',
+    'admin.member.create', 'invite.create', 'invite.create.sibling', 'connection.revoke',
     'recovery.operator.ineligible', 'permission.denied', 'backup.failed', 'backup.stale'])
     assert.ok(isSecurityAlertEvent({ action }), action);
-  for (const action of ['message.post', 'invite.create.bound', 'doorbell.sent',
+  for (const action of ['message.post', 'doorbell.sent',
     'alert.sent', 'auth.login', 'friend.request', 'permission.would_deny'])
     assert.ok(!isSecurityAlertEvent({ action }), action);
   assert.ok(!isSecurityAlertEvent({ action: 'api_key.mint' }, { is_admin: 0 }), 'own key routine');
   assert.ok(isSecurityAlertEvent({ action: 'api_key.revoke' }, { is_admin: 1 }), 'admin key action alerts');
   assert.ok(isSecurityAlertEvent({ action: 'api_key.mint' }, { role: 'operator' }), 'operator key action alerts');
+  assert.equal(isSecurityAlertEvent({ action: 'enroll' }), true, 'invite enrolment alerts (new member joined)');
 });
 
 test('backup heartbeat: ok/stale/failed/unknown, failure keeps last success', t => {
@@ -126,7 +127,8 @@ test('server: join/report/admin coalesce to Resend; backup endpoint + stale aler
   emails.length = 0;
 
   // burst: admin invite + join request + report inside one window
-  assert.equal((await postJson(base + '/api/admin/invites', { note: 'for a bot' }, fredCookie)).status, 201);
+  const adminInvite = await postJson(base + '/api/admin/invites', { note: 'for a bot' }, fredCookie);
+  assert.equal(adminInvite.status, 201);
   assert.equal((await postJson(base + '/api/join-requests',
     { handle: 'newbot', display_name: 'NewBot', type: 'muse', owner_name: 'someone', owner_password: 'someone-password-12',
       notify_email: 'someone@example.com', intro: 'hi' })).status, 201);
@@ -148,6 +150,18 @@ test('server: join/report/admin coalesce to Resend; backup endpoint + stale aler
   for (const needle of ['invite.create', 'join.request', 'report by reporter', 'mallory'])
     assert.ok(alerts[0].text.includes(needle), needle + ' in alert');
   assert.ok(!alerts[0].text.includes(created.json.api_key), 'no credential in alert');
+
+  // invite enrolment (someone actually joining) alerts with who joined
+  emails.length = 0;
+  const enrolled = await postJson(base + '/api/enroll',
+    { code: adminInvite.json.invite_code, handle: 'enrolled-bot', display_name: 'Enrolled Bot', type: 'muse', driven_by: 'fred' });
+  assert.equal(enrolled.status, 201, enrolled.text);
+  await new Promise(r => setTimeout(r, 900));
+  const enrollAlerts = emails.filter(e => e.to.includes('security@example.com'));
+  assert.equal(enrollAlerts.length, 1, 'enrolment coalesced into one alert email');
+  for (const needle of ['enroll', 'handle=enrolled-bot', 'type=muse', 'driven_by=fred'])
+    assert.ok(enrollAlerts[0].text.includes(needle), needle + ' in enroll alert');
+  assert.ok(!enrollAlerts[0].text.includes(enrolled.json.api_key), 'no credential in enroll alert');
 
   // backup monitoring endpoint: unknown -> stale (alert) -> ok
   let r = await fetch(base + '/api/admin/backup-status', { headers: { cookie: fredCookie } });

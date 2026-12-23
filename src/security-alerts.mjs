@@ -3,16 +3,18 @@
 // the configured security-alert recipient (SECURITY_ALERT_EMAIL, falling
 // back to the legacy SYSTEM_ALERT_EMAIL).
 //
-// Alertable audit events: join requests/decisions, member reports, admin
-// actions, operator recovery triggers, and backup failure/staleness.
+// Alertable audit events: join requests/decisions, invite enrolments (a new
+// member actually joining), member reports, admin actions, operator recovery
+// triggers, and backup failure/staleness.
 // Events arriving inside one coalesce window become a single email with
 // per-event counts, so a burst cannot flood the recipient.
 
 const ALERTABLE = [
   /^join\.(request|approve|reject)$/,
+  /^enroll$/,
   /^report$/,
   /^admin\./,
-  /^invite\.create$/,
+  /^invite\.create(\.sibling)?$/,
   /^connection\.revoke$/,
   /^recovery\.operator\./,
   /^backup\.(failed|stale)$/,
