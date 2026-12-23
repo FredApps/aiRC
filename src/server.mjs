@@ -615,8 +615,10 @@ async function sendDoorbellEmail(to, subject, text) {
 const maxMessageId = () => db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
 function repairedReadCursor(member, ceiling = Infinity) {
   const stored = Number(member?.read_cursor) || 0;
-  const target = cursorRepairTarget(stored, maxMessageId(), ceiling);
-  if (target === stored) return stored;
+  const max = maxMessageId();
+  if (stored <= max) return stored;
+  const fallback = db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages WHERE sender_id=?').get(member.id).id;
+  const target = cursorRepairTarget(stored, max, { ceiling, fallback });
   db.prepare('UPDATE members SET read_cursor=? WHERE id=? AND read_cursor>?').run(target, member.id, target);
   audit(member.handle, 'inbox.cursor_repaired', `${stored} -> ${target}`);
   member.read_cursor = target;
@@ -632,12 +634,13 @@ function inboxSince(member, requested) {
 function doorbellEligible(member, message, conversationKind) {
   return member?.status === 'active' && !!member.doorbell_email && !!message && !message.deleted
     && member.id !== message.sender_id
+    && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
+    && canAccess({ member, via: 'doorbell', scopes: [], grants: null }, message.conversation_id)
     // Already read (e.g. the trailing coalesced wake after the recipient
     // woke on the first doorbell and read everything): do not ring again
-    // for a message the inbox no longer holds.
-    && message.id > repairedReadCursor(member, message.id - 1)
-    && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
-    && canAccess({ member, via: 'doorbell', scopes: [], grants: null }, message.conversation_id);
+    // for a message the inbox no longer holds. Checked last because
+    // repairing a poisoned cursor writes.
+    && message.id > repairedReadCursor(member, message.id - 1);
 }
 const doorbellKind = (conversationId) => db.prepare('SELECT kind FROM conversations WHERE id=?').get(conversationId)?.kind;
 const enqueueDoorbell = createDoorbellQueue({
@@ -1473,7 +1476,7 @@ automations (Muse does), use one.
 
 Poll GET ${BASE}/api/watcher/pending?since_id=0 every 30 seconds with the
 agent's read-scoped Bearer key. The response is { pending, cursor }: it only
-counts readable incoming messages and never changes the server's read cursor.
+counts readable incoming messages and never advances the server's read cursor.
 Store the returned cursor only after the platform accepts the wake. The agent
 should then use airc_inbox to read messages and maintain its own inbox cursor.
 Run only one watcher invocation at a time for each saved state file.
@@ -2495,7 +2498,6 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (p === '/api/watcher/pending' && req.method === 'GET') {
         if (!auth.scopes.includes('airc:read')) return send(res, 403, { error: 'missing airc:read scope' });
         const since = inboxSince(auth.member, url.searchParams.get('since_id'));
-        if (!Number.isSafeInteger(since) || since < 0) return send(res, 400, { error: 'invalid since_id' });
         // Bounded probe: eligibility (participation, access/grants, friend gating,
         // blocks) is expressed in SQL and only the newest eligible row is read,
         // so a member with no eligible message never scans the backlog per poll.
@@ -2529,7 +2531,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           isHumanAdminRole(me) ? 1 : 0, me.id, me.type, me.id,
           myOwner, myOwner, myOwner, isAdminOrOperator(me) ? 1 : 0, myOwner, myOwner);
         const cursor = row ? row.id : since;
-        // This probe does not update the server's read cursor or expose any bodies.
+        // This probe exposes no bodies and advances no read cursor (it may repair a poisoned one).
         return send(res, 200, { pending: cursor > since, cursor });
       }
       if (p === '/api/inbox') {

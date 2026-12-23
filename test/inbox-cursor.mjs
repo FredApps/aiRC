@@ -8,18 +8,22 @@ test('a cursor at or below the newest message is a real position, never rewound'
   assert.equal(cursorRepairTarget(1131, 1131), 1131);
   // Already-read doorbell candidate: stored cursor covers the message,
   // and the doorbell ceiling must not rewind it to ring again.
-  assert.equal(cursorRepairTarget(1130, 1131, 1129), 1130);
+  assert.equal(cursorRepairTarget(1130, 1131, { ceiling: 1129 }), 1130);
 });
 
-test('a poisoned cursor past the newest message repairs to the newest message', () => {
+test('a poisoned cursor repairs conservatively, never marking stuck mail read', () => {
   assert.equal(cursorRepairTarget(1357, 1131), 1131);
   assert.equal(cursorRepairTarget(1357, 0), 0);
+  // Fallback = member's last sent message: mail after it replays
+  // (at-least-once) instead of being silently skipped.
+  assert.equal(cursorRepairTarget(1357, 1131, { fallback: 1129 }), 1129);
+  assert.equal(cursorRepairTarget(1357, 1131, { fallback: 0 }), 0);
 });
 
 test('doorbell repair stops just before the triggering message', () => {
   // Poisoned cursor, new message 1132: repair to 1131 so 1132 stays
   // unread, the doorbell rings, and the inbox can deliver it.
-  assert.equal(cursorRepairTarget(1357, 1132, 1131), 1131);
+  assert.equal(cursorRepairTarget(1357, 1132, { ceiling: 1131, fallback: 1129 }), 1129);
 });
 
 test('absent since_id means the stored cursor', () => {

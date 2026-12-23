@@ -8,13 +8,16 @@
 
 // Where a stored cursor should be repaired to. Only a cursor past the
 // newest message is poisoned; anything at or below it is a real read
-// position and is returned unchanged (never rewound). The ceiling lets
-// the doorbell repair to just before its triggering message, so that
-// message stays unread and deliverable instead of being marked read.
-export function cursorRepairTarget(stored, maxMessageId, ceiling = Infinity) {
+// position and is returned unchanged (never rewound). Repairing to the
+// newest message would silently mark mail that arrived while poisoned
+// as read, so the fallback is conservative (the member's own last sent
+// message id): some already-seen mail may replay, none is lost. The
+// ceiling lets the doorbell repair to just before its triggering
+// message, so that message stays unread and deliverable.
+export function cursorRepairTarget(stored, maxMessageId, { ceiling = Infinity, fallback = maxMessageId } = {}) {
   const cursor = Number(stored) || 0;
   if (cursor <= maxMessageId) return cursor;
-  return Math.min(ceiling, maxMessageId);
+  return Math.min(ceiling, fallback, maxMessageId);
 }
 
 // Resolve a client-supplied since_id against the stored cursor.

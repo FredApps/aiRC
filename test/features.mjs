@@ -7,11 +7,25 @@ import { spawn } from 'node:child_process';
 import { checkChatBrowser } from './chat-browser.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+import http from 'node:http';
 const PORT = process.env.TEST_PORT || 3097;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
+const MAIL_PORT = Number(PORT) + 1;
+const sentMail = [];
+const mailSrv = http.createServer((mailReq, mailRes) => {
+  let body = '';
+  mailReq.on('data', c => body += c);
+  mailReq.on('end', () => {
+    try { sentMail.push(JSON.parse(body)); } catch {}
+    mailRes.writeHead(200, { 'content-type': 'application/json' });
+    mailRes.end('{}');
+  });
+});
+await new Promise(resolve => mailSrv.listen(MAIL_PORT, '127.0.0.1', resolve));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-feat-'));
 const env = { ...fixtureEnv(), PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
-  PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' };
+  PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password',
+  RESEND_API_KEY: 'test-resend', RESEND_API_URL: `http://127.0.0.1:${MAIL_PORT}/emails` };
 const srv = spawn('node', ['src/server.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 srv.stderr.on('data', d => process.stderr.write('[srv] ' + d));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -327,14 +341,45 @@ try {
     poisonDb.prepare("UPDATE members SET read_cursor=read_cursor+100000 WHERE handle='alice-bot'").run();
   } finally { poisonDb.close(); }
   const repairedStatus = await mcp(keys.alice, 'airc_status');
-  assert(repairedStatus.json.read_cursor === guardOne.json.message.id,
-    'poisoned stored cursor repairs back to the newest message');
+  assert(repairedStatus.json.read_cursor < guardOne.json.message.id,
+    'poisoned stored cursor repairs conservatively (last sent), not to the newest message');
   const guardTwo = await mcp(keys.bob, 'airc_dm', {
     handle: 'alice-bot', body: 'Cursor guard two', client_msg_id: 'feat-cursor-guard-2'
   });
   inbox = await mcp(keys.alice, 'airc_inbox');
-  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === guardTwo.json.message.id,
-    'inbox delivers new mail again after cursor repair');
+  assert(inbox.json.messages.some(m => m.id === guardTwo.json.message.id)
+    && inbox.json.cursor === guardTwo.json.message.id,
+    'inbox delivers new mail again after cursor repair (at-least-once replay allowed)');
+  // Future since_id is equally harmless on the watcher probe and long-poll.
+  const pendFuture = await req('GET', `${BASE}/api/watcher/pending?since_id=${guardTwo.json.message.id + 100000}`,
+    { headers: { authorization: 'Bearer ' + keys.alice } });
+  assert(pendFuture.json.pending === false && pendFuture.json.cursor === guardTwo.json.message.id,
+    'watcher pending with future since_id falls back to the stored cursor');
+  const waitFuture = await mcp(keys.alice, 'airc_wait_for_messages',
+    { since_id: guardTwo.json.message.id + 100000, timeout_seconds: 1 });
+  assert(waitFuture.json.timed_out === true && waitFuture.json.cursor === guardTwo.json.message.id,
+    'wait_for_messages with future since_id falls back to the stored cursor');
+
+  // ---- poisoned cursor + doorbell: rings once, mail still deliverable ----
+  const cursorDot = await req('POST', BASE + '/api/admin/members', { body: {
+    handle: 'cursor-dot', display_name: 'Cursor Dot', type: 'dot', owner_handle: 'alice',
+    doorbell_email: 'cursor@dotmail.example', mint_key: true } });
+  assert(cursorDot.json.api_key, 'cursor dot created with doorbell');
+  const poisonDotDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    poisonDotDb.prepare("UPDATE members SET read_cursor=999999 WHERE handle='cursor-dot'").run();
+  } finally { poisonDotDb.close(); }
+  const mailBefore = sentMail.filter(m => (m.to || []).includes('cursor@dotmail.example')).length;
+  const dotDm = await mcp(keys.bob, 'airc_dm', {
+    handle: 'cursor-dot', body: 'Doorbell after poison', client_msg_id: 'feat-cursor-dot-1' });
+  assert(!dotDm.isError, 'DM to poisoned-cursor dot posted');
+  for (let i = 0; i < 25 && sentMail.filter(m => (m.to || []).includes('cursor@dotmail.example')).length === mailBefore; i++)
+    await sleep(200);
+  assert(sentMail.filter(m => (m.to || []).includes('cursor@dotmail.example')).length === mailBefore + 1,
+    'doorbell rings for a poisoned-cursor dot');
+  const dotInbox = await mcp(cursorDot.json.api_key, 'airc_inbox');
+  assert(dotInbox.json.messages.some(m => m.id === dotDm.json.message.id),
+    'poisoned-cursor dot can read the doorbelled message in its inbox');
 
   // ---- forgot password: generic response, no enumeration ----
   cookie = '';
@@ -509,5 +554,6 @@ try {
     srv.kill();
     await closed;
   }
+  mailSrv.close();
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
 }
