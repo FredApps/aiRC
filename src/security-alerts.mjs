@@ -14,7 +14,7 @@ const ALERTABLE = [
   /^enroll$/,
   /^report$/,
   /^admin\./,
-  /^invite\.create$/,
+  /^invite\.create(\.sibling)?$/,
   /^connection\.revoke$/,
   /^recovery\.operator\./,
   /^backup\.(failed|stale)$/,

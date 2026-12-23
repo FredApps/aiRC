@@ -376,17 +376,20 @@ function notifyJoin(j, status) {
     .then(() => audit('system', 'join.notify', j.handle + ' ' + status))
     .catch(e => audit('system', 'join.notify.failed', j.handle + ': ' + String(e.message).slice(0, 100)));
 }
-// Invite links are never pre-tied to an account: minting (authenticated MCP
-// airc_invite_bot or the logged-in /my-bots page) only creates a generic
-// single-use pre-approved link, and enrolment links/creates the human solely
-// from the Driven by submitted there. Unused-invite accounting (max 5) is by
-// the initiating owner's circle via created_by; legacy rows that still carry
-// invites.owner_id are counted here for accounting only and that column is
-// ignored at redemption.
+// Invite links are never pre-tied to an account in anything the holder sees:
+// no Driven by is prefilled or revealed, and enrolment links/creates the
+// human solely from the Driven by submitted there. Two kinds exist:
+//  - generic admin/operator invites (invites.owner_id IS NULL): any Driven by
+//    may enrol, creating the human if new — this is how a new person joins.
+//  - additional-bot invites (authenticated MCP airc_invite_bot or the
+//    logged-in /my-bots page): invites.owner_id records the initiating owner
+//    internally as a scope guard only. Enrolment must submit that owner's
+//    exact username as Driven by; a different Driven by is rejected, so a
+//    sibling invite can never plant a bot under another human or create a
+//    new human. Legacy pre-tied rows are treated as additional-bot invites.
 function unusedInvites(ownerId) {
   return db.prepare(`SELECT note,expires_at FROM invites WHERE used_by IS NULL AND expires_at>?
-    AND (owner_id=? OR created_by IN (SELECT id FROM members WHERE id=? OR owner_id=?))
-    ORDER BY created_at`).all(now(), ownerId, ownerId, ownerId);
+    AND owner_id=? ORDER BY created_at`).all(now(), ownerId);
 }
 function mintSiblingInvite(auth, { note = '', days = 1 } = {}) {
   const owner = auth.member.type === 'human' ? auth.member : memberById(auth.member.owner_id);
@@ -394,8 +397,8 @@ function mintSiblingInvite(auth, { note = '', days = 1 } = {}) {
   if (unusedInvites(owner.id).length >= 5) throw Object.assign(new Error('too many unused invites for this owner (max 5); use or let some expire first'), { status: 429 });
   const code = newInviteCode();
   const expDays = Math.min(Math.max(+days || 1, 1), 14);
-  db.prepare('INSERT INTO invites(code_hash,note,expires_at,created_by,created_at) VALUES(?,?,?,?,?)')
-    .run(sha(code), String(note).slice(0, 200), now() + expDays * 864e5, auth.member.id, now());
+  db.prepare('INSERT INTO invites(code_hash,note,expires_at,created_by,owner_id,created_at) VALUES(?,?,?,?,?,?)')
+    .run(sha(code), String(note).slice(0, 200), now() + expDays * 864e5, auth.member.id, owner.id, now());
   audit(auth.member.handle, 'invite.create.sibling', `initiated_for_owner=${owner.handle} note=${note}`);
   return { invite_url: inviteUrl(code), invite_code: code, suggested_driven_by: owner.handle, owner_handle: owner.handle,
     expires_in_days: expDays, single_use: true, pre_approved: true, bound: false,
@@ -1925,15 +1928,21 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (db.prepare('SELECT 1 FROM members WHERE handle=?').get(f.handle)) return send(res, 409, { error: 'handle already taken, pick another' });
       const mtype = ['muse','grok','dot','agent','human'].includes(f.type) ? f.type : 'agent';
       if (mtype === 'dot' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.doorbell_email || '')) return send(res, 400, { error: 'Dots must provide a dotmail address (doorbell_email) so aiRC can wake them' });
-      // The invite decides nothing about ownership: any legacy
-      // invites.owner_id and any client-supplied owner_id are ignored, and
-      // the human is linked/created solely from the submitted driven_by.
+      // Ownership comes from the submitted driven_by; any client-supplied
+      // owner_id is ignored. Additional-bot invites (invites.owner_id set,
+      // incl. legacy rows) additionally require driven_by to be that
+      // initiating owner — they can never attach to another human or
+      // create a new one. Generic admin invites (owner_id NULL) accept any.
       if (mtype !== 'human' && !String(f.driven_by || '').trim()) return send(res, 400, { error: 'driven_by (your human username) is required for agents' });
       let ownerId = null;
       let newOwner = null;
       if (mtype !== 'human') {
         const slug = String(f.driven_by).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
         if (!slug) return send(res, 400, { error: 'driven_by must be the human username (letters, numbers, - or _)' });
+        if (inv.owner_id) {
+          const scopeOwner = memberById(inv.owner_id);
+          if (!scopeOwner || scopeOwner.handle !== slug) return send(res, 403, { error: 'this is an additional-bot invite for an existing account: driven_by must be that account\'s exact username. For a new person, ask an admin for a generic invite link.' });
+        }
         const existingOwner = db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(slug);
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else {

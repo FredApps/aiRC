@@ -121,8 +121,9 @@ try {
   assert(r.status === 201 && r.json.member.driven_by === 'fred' && r.json.member.owner_id && r.json.api_key, 'invite enroll succeeds, existing human auto-linked, no password needed');
   r = await req('POST', BASE + '/api/enroll', { body: { code: inviteCode, handle: 'second', display_name: 'Second', type: 'dot', doorbell_email: 'invited@dotmail.example', driven_by: 'fred' } });
   assert(r.status === 403, 'invite is single-use');
-  // legacy invite row pre-tied to fred: redemption must ignore invites.owner_id
-  // (and any client owner_id) and follow the submitted driven_by instead.
+  // legacy additional-bot invite row scoped to fred: a different driven_by
+  // must be rejected (no planting under another human / creating a human),
+  // inspect reveals nothing, and a generic admin invite accepts a new human.
   const legacyCode = 'MUSE-LEGACYTEST-123456';
   let fredId;
   {
@@ -137,8 +138,14 @@ try {
   r = await req('POST', BASE + '/api/invite/inspect', { body: { code: legacyCode } });
   assert(r.status === 200 && !('driven_by' in r.json), 'legacy invite inspect returns no driven_by');
   r = await req('POST', BASE + '/api/enroll', { body: { code: legacyCode, handle: 'legacy-bot', display_name: 'Legacy Bot', type: 'agent', driven_by: 'newhuman', owner_password: 'newhuman-password-12', owner_id: fredId } });
+  assert(r.status === 403, 'additional-bot invite rejects a different driven_by');
+  r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/admin' } });
+  r = await req('POST', BASE + '/api/admin/invites', { body: { note: 'generic new human', days: 1 } });
+  cookie = '';
+  const genericCode = decodeURIComponent(r.json.invite_url.split('#code=')[1]);
+  r = await req('POST', BASE + '/api/enroll', { body: { code: genericCode, handle: 'legacy-bot', display_name: 'Legacy Bot', type: 'agent', driven_by: 'newhuman', owner_password: 'newhuman-password-12', owner_id: fredId } });
   assert(r.status === 201 && r.json.member.driven_by === 'newhuman' && r.json.member.owner_id && r.json.member.owner_id !== fredId,
-    'legacy pre-tied invite does not force its owner; submitted driven_by creates the human');
+    'generic admin invite: submitted driven_by creates the human; client owner_id ignored');
   r = await req('POST', BASE + '/login', { form: { handle: 'newhuman', password: 'newhuman-password-12', next: '/airc/app' } });
   assert(r.status === 302, 'human created from submitted driven_by can log in'); cookie = '';
   // airc_members carries joined_at so members sort by join date exactly
