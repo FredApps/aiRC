@@ -41,10 +41,10 @@ test('alertable event selection', () => {
   assert.equal(denial('{'), true);
   assert.equal(isSecurityAlertEvent({ action: 'permission.clock_failed' }), true);
   for (const action of ['join.request', 'join.approve', 'join.reject', 'enroll', 'report',
-    'admin.member.create', 'invite.create', 'connection.revoke',
+    'admin.member.create', 'invite.create', 'invite.create.sibling', 'connection.revoke',
     'recovery.operator.ineligible', 'permission.denied', 'backup.failed', 'backup.stale'])
     assert.ok(isSecurityAlertEvent({ action }), action);
-  for (const action of ['message.post', 'invite.create.sibling', 'doorbell.sent',
+  for (const action of ['message.post', 'doorbell.sent',
     'alert.sent', 'auth.login', 'friend.request', 'permission.would_deny'])
     assert.ok(!isSecurityAlertEvent({ action }), action);
   assert.ok(!isSecurityAlertEvent({ action: 'api_key.mint' }, { is_admin: 0 }), 'own key routine');
