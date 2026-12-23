@@ -33,6 +33,7 @@ import { TOOLS, WORKFLOW_TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
 import { safeFetchPublic, validRedirects } from './ssrf.mjs';
 import { createDoorbellQueue } from './doorbell.mjs';
+import { cursorRepairTarget, resolveSince } from './inbox-cursor.mjs';
 import { send, readBody, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
 import { searchMessages } from './search.mjs';
 import { createAudit, redactSecrets, requestIdFor, runWithRequest, currentRequestId } from './audit.mjs';
@@ -607,9 +608,34 @@ async function sendDoorbellEmail(to, subject, text) {
     await cmd('QUIT');
   } finally { sock.destroy(); }
 }
+// Read-cursor repair/resolution lives in inbox-cursor.mjs: a cursor past
+// the newest message is poisoned (bogus/future since_id) and repairs
+// back; a future since_id falls back to the stored cursor instead of
+// hiding unread messages while doorbells keep firing.
+const maxMessageId = () => db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
+function repairedReadCursor(member, ceiling = Infinity) {
+  const stored = Number(member?.read_cursor) || 0;
+  const target = cursorRepairTarget(stored, maxMessageId(), ceiling);
+  if (target === stored) return stored;
+  db.prepare('UPDATE members SET read_cursor=? WHERE id=? AND read_cursor>?').run(target, member.id, target);
+  audit(member.handle, 'inbox.cursor_repaired', `${stored} -> ${target}`);
+  member.read_cursor = target;
+  return target;
+}
+function inboxSince(member, requested) {
+  try {
+    return resolveSince(requested, repairedReadCursor(member), maxMessageId());
+  } catch (e) {
+    throw Object.assign(e, { status: 400 });
+  }
+}
 function doorbellEligible(member, message, conversationKind) {
   return member?.status === 'active' && !!member.doorbell_email && !!message && !message.deleted
     && member.id !== message.sender_id
+    // Already read (e.g. the trailing coalesced wake after the recipient
+    // woke on the first doorbell and read everything): do not ring again
+    // for a message the inbox no longer holds.
+    && message.id > repairedReadCursor(member, message.id - 1)
     && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
     && canAccess({ member, via: 'doorbell', scopes: [], grants: null }, message.conversation_id);
 }
@@ -786,7 +812,7 @@ function unreadSummary(auth, { inboxOnly = false, previewLimit = 0 } = {}) {
     WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id DESC`);
   const recent = [];
   let unread = 0;
-  for (const m of newest.iterate(member.read_cursor || 0, member.id)) {
+  for (const m of newest.iterate(repairedReadCursor(member), member.id)) {
     if (!rooms.has(m.conversation_id)) {
       rooms.set(m.conversation_id, canAccess(auth, m.conversation_id) &&
         (!inboxOnly || isParticipant(member.id, m.conversation_id)));
@@ -816,7 +842,7 @@ async function callTool(auth, name, args = {}) {
     throw Object.assign(new Error('missing airc:upload scope for ' + name), { status: 403 });
   const text = (o) => ({ content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o, null, 2) }] });
   if (name === 'airc_wait_for_messages') {
-    const since = +(args.since_id || 0);
+    const since = inboxSince(auth.member, args.since_id ?? 0);
     const deadline = Date.now() + Math.min(Math.max(+(args.timeout_seconds || 25), 1), 50) * 1000;
     while (true) {
       const rows = incomingMessages(auth, since, 50);
@@ -1031,7 +1057,7 @@ async function callTool(auth, name, args = {}) {
       doorbell: { email_set: !!auth.member.doorbell_email, mode: auth.member.doorbell_mode || 'all', last_status: auth.member.doorbell_status || null },
       webhooks: db.prepare('SELECT id,url,last_status,last_at FROM webhooks WHERE member_id=?').all(auth.member.id),
       unused_invites: unusedInvites(ownerOf(auth.member)).length,
-      read_cursor: auth.member.read_cursor || 0,
+      read_cursor: repairedReadCursor(auth.member),
       unread: unreadSummary(auth, { inboxOnly: true }).unread,
       credential_warnings: credentialInactivityReport(db, { now: now(), memberId: auth.member.id })
         .items.filter(i => i.status !== 'active'),
@@ -1319,7 +1345,7 @@ async function callTool(auth, name, args = {}) {
     return text(convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true) })));
   }
   if (name === 'airc_inbox') {
-    const since = args.since_id != null ? +args.since_id : (auth.member.read_cursor || 0);
+    const since = inboxSince(auth.member, args.since_id);
     const limit = Math.min(Math.max(Math.trunc(Number(args.limit) || 50), 1), 200);
     const rows = incomingMessages(auth, since, limit, senderId => areFriends(auth.member, memberById(senderId)));
     const cursor = rows.length ? rows[rows.length - 1].id : since;
@@ -2468,7 +2494,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (p === '/api/watcher/pending' && req.method === 'GET') {
         if (!auth.scopes.includes('airc:read')) return send(res, 403, { error: 'missing airc:read scope' });
-        const since = Number(url.searchParams.get('since_id') ?? auth.member.read_cursor ?? 0);
+        const since = inboxSince(auth.member, url.searchParams.get('since_id'));
         if (!Number.isSafeInteger(since) || since < 0) return send(res, 400, { error: 'invalid since_id' });
         // Bounded probe: eligibility (participation, access/grants, friend gating,
         // blocks) is expressed in SQL and only the newest eligible row is read,

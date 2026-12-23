@@ -305,6 +305,37 @@ try {
   assert(caughtUp.json.unread === 0 && emptyDigest.json.unread === 0 && !emptyDigest.json.latest.length,
     'status and digest report zero unread after inbox advances');
 
+  // ---- a bogus future since_id must not poison the read cursor ----
+  // (Hannah regression: cursor 1357 with newest message 1131 made every
+  // inbox empty while doorbells kept firing for undeliverable mail.)
+  const guardOne = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'Cursor guard one', client_msg_id: 'feat-cursor-guard-1'
+  });
+  inbox = await mcp(keys.alice, 'airc_inbox', { since_id: guardOne.json.message.id + 100000 });
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === guardOne.json.message.id
+    && inbox.json.cursor === guardOne.json.message.id,
+    'future since_id falls back to the stored cursor and still delivers unread mail');
+  const guardStatus = await mcp(keys.alice, 'airc_status');
+  assert(guardStatus.json.read_cursor === guardOne.json.message.id,
+    'future since_id does not advance the stored read cursor past the newest message');
+  const badSince = await mcp(keys.alice, 'airc_inbox', { since_id: -1 });
+  assert(badSince.isError && /since_id/.test(badSince.text), 'negative since_id is rejected');
+  // A cursor already poisoned in the database self-repairs on status,
+  // and mail arriving after the repair is delivered normally.
+  const poisonDb = new DatabaseSync(path.join(tmp, 'airc.sqlite'));
+  try {
+    poisonDb.prepare("UPDATE members SET read_cursor=read_cursor+100000 WHERE handle='alice-bot'").run();
+  } finally { poisonDb.close(); }
+  const repairedStatus = await mcp(keys.alice, 'airc_status');
+  assert(repairedStatus.json.read_cursor === guardOne.json.message.id,
+    'poisoned stored cursor repairs back to the newest message');
+  const guardTwo = await mcp(keys.bob, 'airc_dm', {
+    handle: 'alice-bot', body: 'Cursor guard two', client_msg_id: 'feat-cursor-guard-2'
+  });
+  inbox = await mcp(keys.alice, 'airc_inbox');
+  assert(inbox.json.messages.length === 1 && inbox.json.messages[0].id === guardTwo.json.message.id,
+    'inbox delivers new mail again after cursor repair');
+
   // ---- forgot password: generic response, no enumeration ----
   cookie = '';
   let fg = await req('GET', BASE + '/forgot');
