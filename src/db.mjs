@@ -28,6 +28,7 @@ const FK_PLAN = {
   mfa_recovery_codes: [['member_id', 'members', 'id']],
   proposals: [['proposer_id', 'members', 'id']],
   delegations: [['authorizer_id', 'members', 'id'], ['operator_id', 'members', 'id']],
+  member_handle_history: [['member_id', 'members', 'id']],
   report_case_tokens: [['report_id', 'reports', 'id'], ['member_id', 'members', 'id']],
 };
 const INDEX_PLAN = [
@@ -50,6 +51,7 @@ const INDEX_PLAN = [
   'CREATE INDEX IF NOT EXISTS idx_delegations_authorizer ON delegations(authorizer_id, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_report_case_tokens_report ON report_case_tokens(report_id, member_id)',
+  'CREATE INDEX IF NOT EXISTS idx_member_handle_history_member ON member_handle_history(member_id)',
 ];
 const qident = n => '"' + String(n).replaceAll('"', '""') + '"';
 
@@ -303,6 +305,9 @@ function initializeDb(db) {
     report_id TEXT NOT NULL, member_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
     created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
     revoked_at INTEGER, last_used_at INTEGER, uses INTEGER NOT NULL DEFAULT 0)`);
+  // ---- member rename: old handles stay reserved + signature-verifiable ----
+  db.exec(`CREATE TABLE IF NOT EXISTS member_handle_history(
+    handle TEXT PRIMARY KEY, member_id TEXT NOT NULL, replaced_at INTEGER NOT NULL)`);
   db.exec(`DROP TRIGGER IF EXISTS revoke_member_sessions_role;
     CREATE TRIGGER revoke_member_sessions_role
       AFTER UPDATE OF role ON members WHEN OLD.role IS NOT NEW.role

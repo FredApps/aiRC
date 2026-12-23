@@ -16,6 +16,9 @@
 //   backup status              allow         allow                 deny
 //   role/policy/MFA/delete/    allow         propose only          deny
 //     ownership changes
+//   member rename              allow         self / same-owner     self/owner only
+//                                            non-human; else
+//                                            recorded delegation
 //   credential revoke (other)  allow         recorded delegation   own/owner only
 //                                            or proposal (item I)
 //   friend accept for owner /  allow/owner   recorded delegation   own owner only
@@ -72,6 +75,7 @@ export const PERMISSION_MATRIX = {
   member_suspend: { admin: 'allow', operator: 'delegation_or_propose', member: 'deny' },
   exceptional_access: { admin: 'explicit_audited_read_only', operator: 'delegation_only', member: 'deny' },
   credential_revoke_other: { admin: 'allow', operator: 'delegation_or_propose', member: 'own_or_owner' },
+  member_rename: { admin: 'allow', operator: 'self_or_same_owner_nonhuman_else_delegation_or_propose', member: 'self_or_owner' },
 };
 
 export function createPermissionGate({ db, audit = () => {}, now = Date.now, env = process.env } = {}) {
