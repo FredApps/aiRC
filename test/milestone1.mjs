@@ -112,10 +112,10 @@ try {
   r = await req('POST', BASE + '/api/enroll', { body: { code: inviteCode, handle: 'second', display_name: 'Second', type: 'dot', doorbell_email: 'invited@dotmail.example', driven_by: 'fred' } });
   assert(r.status === 403, 'invite is single-use');
   // set-password reset token (issuance via verified recovery email is
-  // covered in test/recovery.mjs; operators no longer receive reset links)
+  // covered in test/recovery.mjs; admins/operators can mint forwardable links)
   r = await req('POST', BASE + '/login', { form: { handle: 'fred', password: 'test-admin-password', next: '/airc/admin' } });
   r = await req('POST', BASE + '/api/admin/members/fred/reset-link', { body: {} });
-  assert(r.status === 410 && !r.json.reset_url, 'operators no longer receive reset links');
+  assert(r.status === 201 && r.json.reset_url?.includes('/reset#token=') && r.json.valid_hours === 48, 'admin can mint 48h forwardable reset link');
   const resetToken = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
   {
     const { DatabaseSync } = await import('node:sqlite');

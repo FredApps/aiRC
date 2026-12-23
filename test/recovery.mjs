@@ -80,13 +80,13 @@ test('verified recovery email, operator trigger, generic responses, limits', asy
   assert.ok(!r.text.includes('alice@example.com') && !r.text.includes('token'), 'generic operator response');
   assert.ok(!lastEmailTo('attacker@example.com'), 'operator cannot change destination');
   let mail = lastEmailTo('alice@example.com');
-  assert.ok(mail.text.includes('/reset#token=') && mail.text.includes('30 minutes'));
+  assert.ok(mail.text.includes('/reset#token=') && mail.text.includes('48 hours'));
   let token = tokenFrom(mail);
-  { // 30-minute expiry recorded in DB
+  { // 48-hour expiry recorded in DB
     const db = new DatabaseSync(path.join(root, 'airc.sqlite'), { readOnly: true });
     const row = db.prepare("SELECT expires_at, created_at, purpose, created_by FROM reset_tokens WHERE purpose='recovery' ORDER BY created_at DESC LIMIT 1").get();
     db.close();
-    assert.equal(row.expires_at - row.created_at, 30 * 60e3);
+    assert.equal(row.expires_at - row.created_at, 48 * 3600e3);
     assert.equal(row.created_by, 'fred');
   }
   assert.equal((await postJson(base + '/api/reset', { token, password: 'alice-new-password-1' })).status, 200);

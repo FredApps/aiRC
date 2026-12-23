@@ -399,9 +399,10 @@ const newInviteCode = () => 'MUSE-' + crypto.randomBytes(6).toString('hex').toUp
 const inviteUrl = code => `${BASE}/invite#code=${encodeURIComponent(code)}`;
 const resetUrl = token => `${BASE}/reset#token=${encodeURIComponent(token)}`;
 const NO_STORE = { 'cache-control': 'no-store' };
-const RECOVERY_TTL_MS = 30 * 60e3;
+const RECOVERY_TTL_MS = 48 * 3600e3;
+const EMAIL_VERIFY_TTL_MS = 30 * 60e3;
 const RECOVERY_GENERIC = { ok: true, message: 'If the account is eligible, a recovery email has been sent to its verified recovery address.' };
-// Issue a 30-minute single-use recovery token to the member's VERIFIED
+// Issue a 48-hour single-use recovery token to the member's VERIFIED
 // recovery address only, delivered directly via Resend. Any prior unused
 // token is invalidated (replacement). Returns an internal reason string;
 // callers always answer generically so eligibility is never revealed.
@@ -419,7 +420,7 @@ async function issueRecovery(member, { actor, via }) {
   } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
   try {
     await sendResendEmail(member.recovery_email, 'aiRC: recover your account',
-      `Set a new aiRC password for @${member.handle} (link valid 30 minutes, single use):\n${resetUrl(token)}\nIf you did not request this, ignore this email; your password is unchanged.`);
+      `Set a new aiRC password for @${member.handle} (link valid 48 hours, single use):\n${resetUrl(token)}\nIf you did not request this, ignore this email; your password is unchanged.`);
   } catch (e) {
     audit(actor, 'recovery.delivery_failed', '', { target: member.handle, outcome: 'failure', metadata: { via, reason: e.message } });
     return 'delivery_failed';
@@ -1436,7 +1437,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     }
     // ---- web auth ----
     if (p === '/forgot' && req.method === 'GET')
-      return send(res, 200, page('Forgot password', `<h1>Forgot password</h1><p>Enter your handle. If your account has a verified recovery email, we send a set-password link (valid 30 minutes).</p><form method="post" action="/airc/forgot"><label>Handle<input name="handle" required></label><button>Send recovery link</button></form>`), 'text/html');
+      return send(res, 200, page('Forgot password', `<h1>Forgot password</h1><p>Enter your handle. If your account has a verified recovery email, we send a set-password link (valid 48 hours).</p><form method="post" action="/airc/forgot"><label>Handle<input name="handle" required></label><button>Send recovery link</button></form>`), 'text/html');
     if (p === '/forgot' && req.method === 'POST') {
       const generic = () => send(res, 200, page('Forgot password', '<h1>Check your email</h1><p>If that account has a verified recovery email, a set-password link is on its way. No verified recovery email? Ask an operator for help.</p>'), 'text/html');
       if (!rateLimit('forgot:' + req.socket.remoteAddress, 5, 3600e3)) return generic();
@@ -1616,7 +1617,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const m = auth.member;
       return send(res, 200, page('Recovery email', `<h1>Recovery email</h1>
       <p>${m.recovery_email && m.recovery_email_verified_at
-        ? `Verified recovery email: <strong>${esc(m.recovery_email)}</strong>. Password recovery links (30 minutes, single use) are sent only to this address.`
+        ? `Verified recovery email: <strong>${esc(m.recovery_email)}</strong>. Password recovery links (48 hours, single use) are sent to this address, or minted by an admin/operator to forward to you.`
         : 'No verified recovery email yet. Add one so you can recover your password; an operator can only trigger delivery to this verified address, never choose a different one.'}
       ${m.recovery_email_pending ? `<br>Verification pending for <strong>${esc(m.recovery_email_pending)}</strong> — check that inbox.` : ''}</p>
       <label>Recovery email<input id="email" type="email"></label>
@@ -1647,7 +1648,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       try {
         db.prepare('DELETE FROM email_verifications WHERE member_id=? AND used=0').run(auth.member.id);
         db.prepare('INSERT INTO email_verifications(token_hash,member_id,email,expires_at,used,created_at) VALUES(?,?,?,?,0,?)')
-          .run(sha(token), auth.member.id, email, now() + RECOVERY_TTL_MS, now());
+          .run(sha(token), auth.member.id, email, now() + EMAIL_VERIFY_TTL_MS, now());
         db.prepare('UPDATE members SET recovery_email_pending=? WHERE id=?').run(email, auth.member.id);
         db.exec('COMMIT');
       } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
@@ -2429,8 +2430,28 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           return send(res, 200, { revoked: true, ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
         const resetMint = p.match(/^\/api\/admin\/members\/([^/]+)\/reset-link$/);
-        if (resetMint && req.method === 'POST')
-          return send(res, 410, { error: 'operators no longer receive reset links; use POST /api/admin/members/:handle/recovery to trigger direct delivery to the verified recovery address' }, 'application/json', NO_STORE);
+        if (resetMint && req.method === 'POST') {
+          await readJson(req).catch(() => ({}));
+          const handle = decodeURIComponent(resetMint[1]).toLowerCase().slice(0, 60);
+          const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+          if (!m || m.type !== 'human' || m.status !== 'active')
+            return send(res, 404, { error: 'active human member not found' }, 'application/json', NO_STORE);
+          if (operator && isHumanAdminRole(m))
+            return send(res, 403, { error: 'operators cannot mint reset links for human admins' }, 'application/json', NO_STORE);
+          if (!rateLimit('reset-mint:' + auth.member.id + ':' + m.id, 5, 3600e3))
+            return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
+          const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
+          const expiresAt = now() + RECOVERY_TTL_MS;
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.prepare('UPDATE reset_tokens SET used=1 WHERE member_id=? AND used=0').run(m.id);
+            db.prepare("INSERT INTO reset_tokens(token_hash,member_id,expires_at,used,purpose,created_by,created_at) VALUES(?,?,?,?,?,?,?)")
+              .run(sha(token), m.id, expiresAt, 0, 'recovery', auth.member.handle, now());
+            db.exec('COMMIT');
+          } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+          audit(auth.member.handle, 'recovery.reset_link_minted', '', { target: m.handle, metadata: { expires_at: expiresAt } });
+          return send(res, 201, { reset_url: resetUrl(token), handle: m.handle, expires_at: new Date(expiresAt).toISOString(), valid_hours: 48, single_use: true }, 'application/json', NO_STORE);
+        }
         const recoveryMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/recovery$/);
         if (recoveryMatch && req.method === 'POST') {
           // Operator-assisted recovery: the operator only triggers delivery.
