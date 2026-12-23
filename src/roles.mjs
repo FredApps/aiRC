@@ -6,7 +6,7 @@
 //   read participating         allow         allow                 allow
 //   read unrelated DM          explicit-only deny (hard)           deny
 //                              + audited, read-only
-//   invites                    allow         allow                 own-owner bound
+//   invites                    allow         allow                 own-owner initiated*
 //   join approvals             allow         ordinary (non-human)  deny
 //   participating channel mgmt allow         allow                 participant
 //   moderation reports         allow         case-token scoped     report only
@@ -21,6 +21,11 @@
 //   friend accept for owner /  allow/owner   recorded delegation   own owner only
 //     ownership / suspend /
 //     exceptional access
+//
+// * A member may initiate an invite for its own owner only from authenticated
+//   MCP (airc_invite_bot) or the logged-in web interface (/my-bots). The link
+//   itself is generic and never pre-tied to an account: enrolment links or
+//   creates the human solely from the Driven by submitted there.
 //
 // Observation mode: for 72h after first startup with roles, soft would-deny
 // decisions are logged as
@@ -50,7 +55,7 @@ export const PERMISSION_MATRIX = {
   friendship_required: { admin: 'no', operator: 'no', member: 'cross_owner' },
   read_participating: { admin: 'allow', operator: 'allow', member: 'allow' },
   read_unrelated_dm: { admin: 'explicit_audited_read_only', operator: 'deny', member: 'deny' },
-  invite: { admin: 'allow', operator: 'allow', member: 'own_owner_bound' },
+  invite: { admin: 'allow', operator: 'allow', member: 'own_owner_initiated' },
   join_approve_ordinary: { admin: 'allow', operator: 'allow', member: 'deny' },
   join_approve_human: { admin: 'allow', operator: 'propose', member: 'deny' },
   channel_manage_participating: { admin: 'allow', operator: 'allow', member: 'participant' },

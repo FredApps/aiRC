@@ -59,7 +59,7 @@ const CATEGORIES = [
   [/^(recovery|password\.forgot|password\.reset)/, 'recovery'],
   [/^(auth|login|logout|oauth|session)\./, 'auth'],
   [/^(password|totp|api_key|client_key|credential|require_sig|bridge\.)/, 'credential'],
-  [/^(invite|enroll|join)\./, 'invite'],
+  [/^(invite|join)\.|^enroll$/, 'invite'],
   [/^(admin|connection\.revoke|grants)/, 'admin'],
   [/^(report|block|unblock|moderation|message\.delete|friend\.)/, 'moderation'],
 ];
