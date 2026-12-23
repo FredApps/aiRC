@@ -50,18 +50,29 @@ export function handleConflict(db, handle, memberId) {
   return null;
 }
 
-// A display name may not impersonate another active member's name or handle.
+// A display name may not impersonate another active member's name or
+// handle, a reserved system name, or another member's previous handle.
 export function displayNameConflict(db, displayName, memberId) {
+  if (RESERVED_HANDLES.has(displayName.toLowerCase()))
+    return 'display_name is a reserved system name';
   const row = db.prepare(`SELECT handle FROM members WHERE id<>? AND status='active'
     AND (LOWER(display_name)=LOWER(?) OR handle=LOWER(?)) LIMIT 1`)
     .get(memberId, displayName, displayName);
-  return row ? `display_name would impersonate @${row.handle}` : null;
+  if (row) return `display_name would impersonate @${row.handle}`;
+  const hist = db.prepare('SELECT member_id FROM member_handle_history WHERE handle=LOWER(?)')
+    .get(displayName);
+  if (hist && hist.member_id !== memberId)
+    return 'display_name matches another member\'s previous handle';
+  return null;
 }
 
 export function validateRename(db, target, normalized) {
   if (normalized.handle !== target.handle) {
     const conflict = handleConflict(db, normalized.handle, target.id);
     if (conflict) throw err(conflict, 409);
+    const display = db.prepare(`SELECT handle FROM members WHERE id<>? AND status='active'
+      AND LOWER(display_name)=? LIMIT 1`).get(target.id, normalized.handle);
+    if (display) throw err(`new_handle would impersonate @${display.handle}'s display name`, 409);
   }
   if (normalized.display_name !== target.display_name) {
     const conflict = displayNameConflict(db, normalized.display_name, target.id);

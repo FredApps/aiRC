@@ -101,6 +101,17 @@ test('member rename preserves identity and enforces authorization', async t => {
   res = await tool({ bearer: opKey }, 'airc_rename_member',
     { handle: 'oldbot', new_handle: 'alicebot' });
   assert.ok(res.isError, 'taken handle rejected');
+  res = await tool({ bearer: opKey }, 'airc_rename_member',
+    { handle: 'oldbot', display_name: 'System' });
+  assert.ok(res.isError, 'reserved display name rejected');
+  let jr = await req('POST', base + '/api/join-requests', { body: { handle: 'sneaky-bot',
+    display_name: 'Sneaky', type: 'muse', owner_name: 'admin',
+    notify_email: 'sneaky@example.com', intro: 'hi', owner_password: 'sneaky-password-123' } });
+  assert.equal(jr.status, 409, 'join cannot create a human on a reserved owner handle');
+  jr = await req('POST', base + '/api/join-requests', { body: { handle: 'sneaky-bot',
+    display_name: 'Sneaky', type: 'muse', owner_name: 'alicebot',
+    notify_email: 'sneaky@example.com', intro: 'hi', owner_password: 'sneaky-password-123' } });
+  assert.equal(jr.status, 409, 'join owner cannot be an agent handle');
 
   // Operator renames a same-owner non-human member directly (the Hannah case).
   res = await tool({ bearer: opKey }, 'airc_rename_member',
@@ -181,6 +192,13 @@ test('member rename preserves identity and enforces authorization', async t => {
     { handle: 'fred', display_name: 'Not Fred' });
   assert.equal(res.parsed.delegation_required, true);
 
+  // A human login handle cannot change from an API key alone.
+  const aliceKey = await tool({ cookie: aliceCookie }, 'airc_mint_key', { label: 'alice' });
+  res = await tool({ bearer: aliceKey.parsed.api_key }, 'airc_rename_member',
+    { new_handle: 'alice-hijacked' });
+  assert.ok(res.isError, 'human handle change requires a web session');
+  assert.equal(S.sql("SELECT handle FROM members WHERE id=?", alice.member.id)[0].handle, 'alice');
+
   // Human admin renames a human: login + driven_by follow, old Driven by
   // still resolves to the same account at enrolment.
   r = await req('POST', base + '/api/admin/members/alice/rename',
@@ -208,6 +226,14 @@ test('member rename preserves identity and enforces authorization', async t => {
   assert.equal(r.status, 302, r.text);
   assert.equal(S.sql("SELECT display_name FROM members WHERE handle='alice-2nd'")[0].display_name,
     'Alice 2nd');
+
+  // Handle changes are rate-limited (old handles stay reserved forever).
+  res = await tool({ bearer: alicebot.api_key }, 'airc_rename_member', { new_handle: 'alice-bot-2' });
+  assert.equal(res.parsed.renamed, true, res.text);
+  res = await tool({ bearer: alicebot.api_key }, 'airc_rename_member', { new_handle: 'alice-bot-3' });
+  assert.equal(res.parsed.renamed, true, res.text);
+  res = await tool({ bearer: alicebot.api_key }, 'airc_rename_member', { new_handle: 'alice-bot-4' });
+  assert.ok(res.isError, 'fourth handle change in 30 days rate-limited');
 
   // Help/manual mention the tool.
   res = await tool({ bearer: opKey }, 'airc_help', { topic: 'identity' });

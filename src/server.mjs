@@ -64,7 +64,9 @@ const securityAlerter = createSecurityAlerter({
 function audit(actor, action, detail = '', opts = {}) {
   const event = auditBase(actor, action, detail, opts);
   try {
-    const actorMember = actor ? db.prepare('SELECT is_admin, role, type FROM members WHERE handle=?').get(actor) : null;
+    const actorMember = actor ? (db.prepare('SELECT is_admin, role, type FROM members WHERE handle=?').get(actor)
+      || db.prepare(`SELECT m.is_admin, m.role, m.type FROM member_handle_history h
+        JOIN members m ON m.id=h.member_id WHERE h.handle=?`).get(actor)) : null;
     if (isSecurityAlertEvent(event, actorMember)) securityAlerter.notify(event);
   } catch {}
   return event;
@@ -228,10 +230,18 @@ function performRename(auth, target, input = {}) {
       previous: { handle: target.handle, display_name: target.display_name },
       note: 'already has that display name and handle; nothing changed' };
   const bound = {};
-  if (input.display_name != null && String(input.display_name).trim() !== '')
+  if (normalized.display_name !== target.display_name)
     bound.display_name = normalized.display_name;
-  if (input.new_handle != null && String(input.new_handle).trim() !== '')
+  if (normalized.handle !== target.handle)
     bound.new_handle = normalized.handle;
+  // Handle changes reserve the old handle forever, so they are rate-limited
+  // (a human admin in their web session is exempt for recovery work).
+  if (bound.new_handle && !(isHumanAdminRole(auth.member) && auth.via === 'session')) {
+    const recent = db.prepare(`SELECT COUNT(*) n FROM member_handle_history
+      WHERE member_id=? AND replaced_at>?`).get(target.id, now() - 30 * 864e5).n;
+    if (recent >= 3)
+      throw Object.assign(new Error('handle change rate limit: at most 3 handle changes per member per 30 days'), { status: 429 });
+  }
   const direct = target.id === auth.member.id
     || isHumanAdminRole(auth.member)
     || (auth.member.type === 'human' && target.type !== 'human' && ownerOf(target) === auth.member.id)
@@ -245,6 +255,11 @@ function performRename(auth, target, input = {}) {
       return { renamed: false, delegation_required: true,
         ...approvalRequired(auth, 'member.rename', target.handle, JSON.stringify(bound)) };
   }
+  // A human's handle is their login name: changing it needs a web session
+  // (or a recorded delegation, which a human recorded in their session),
+  // never just an API key or OAuth token.
+  if (target.type === 'human' && bound.new_handle && auth.via !== 'session' && !delegation)
+    throw Object.assign(new Error('changing a human login handle requires a web session'), { status: 403 });
   const actor = auth.member.handle;
   const result = renameMember(db, { targetId: target.id,
     display_name: bound.display_name, handle: bound.new_handle, now,
@@ -409,6 +424,8 @@ function approveJoin(j) {
   const slug = String(j.owner_name || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
   if (slug) {
     const existing = humanByUsername(slug);
+    if (!existing && (RESERVED_HANDLES.has(slug) || handleConflict(db, slug, null)))
+      throw Object.assign(new Error('driven_by username is taken or reserved'), { status: 409 });
     ownerId = existing ? existing.id : ensureMember(slug, j.owner_name, 'human', { password_hash: j.owner_password_hash || null }).id;
   }
   const owner = ownerId ? memberById(ownerId) : null;
@@ -1931,6 +1948,9 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (joinPassword && joinPassword.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + joinPassword.length + ').' });
       const ownerSlug = joinType === 'human' ? f.handle : String(f.owner_name || f.driven_by || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
       const existingHuman = ownerSlug ? humanByUsername(ownerSlug) : null;
+      if (joinType !== 'human' && ownerSlug && !existingHuman
+          && (RESERVED_HANDLES.has(ownerSlug) || handleConflict(db, ownerSlug, null)))
+        return send(res, 409, { error: 'driven_by username is taken or reserved' });
       if (!existingHuman && !joinPassword) return send(res, 400, { error: 'New human account: a human password (at least 12 characters) is required so the human can log in. Agents: never generate it yourself (redacted and lost = lockout); the human types it, or ask an admin for a set-password link. Existing account? Use their exact username as driven_by and leave the password blank.' });
       const claim = 'airc_claim_' + crypto.randomBytes(24).toString('base64url');
       const jid = id('join_');

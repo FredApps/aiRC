@@ -116,9 +116,9 @@ export function createDelegations({ db, audit = () => {}, now, idGen, memberById
         if (!normalized.changed) throw err('rename would change nothing');
         validateRename(db, member, normalized);
         const bound = {};
-        if (params.display_name != null && String(params.display_name).trim() !== '')
+        if (normalized.display_name !== member.display_name)
           bound.display_name = normalized.display_name;
-        if (params.new_handle != null && String(params.new_handle).trim() !== '')
+        if (normalized.handle !== member.handle)
           bound.new_handle = normalized.handle;
         return { target: member.handle, params: bound };
       }
