@@ -350,7 +350,8 @@ code. Non-admin humans may disable their own TOTP with a current code.
 
 Humans set a verified recovery email at `/airc/recovery` (verification link
 valid 30 minutes, single use, secret in the URL fragment). Recovery links
-are valid 30 minutes, single use, and are delivered by the server directly
+are valid 48 hours, single use, and are delivered by the server directly
+or minted by an admin/operator to forward to the member
 via Resend (`RESEND_API_KEY`) only to that verified address. An operator can
 trigger delivery with `POST /api/admin/members/:handle/recovery` but cannot
 choose or change the destination, never receives the token, and cannot

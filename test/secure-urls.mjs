@@ -81,7 +81,7 @@ test('fragment secrets, POST-only consume, single-use, expiry, no token in page/
 
   // --- reset ---
   r = await postJson(base + '/api/admin/members/fred/reset-link', {}, cookie);
-  assert.equal(r.status, 410, 'operators no longer receive reset links');
+  assert.equal(r.status, 201, 'admin/operator can mint forwardable reset link'); assert.equal(r.json.valid_hours, 48); assert.ok(r.json.reset_url.includes('/reset#token='));
   const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
   {
     const dbw2 = new DatabaseSync(path.join(root, 'airc.sqlite'));
