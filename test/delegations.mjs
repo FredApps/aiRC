@@ -17,7 +17,7 @@ test('canonical params are order-insensitive', () => {
   assert.equal(canonicalParams({ b: 1, a: ['dm', 'all', 'dm'] }),
     canonicalParams({ a: ['all', 'dm'], b: 1 }));
   assert.deepEqual(DELEGATION_ACTIONS, ['friend.accept', 'ownership.change',
-    'member.suspend', 'member.delete', 'credential.revoke', 'exceptional.access']);
+    'member.suspend', 'member.delete', 'member.rename', 'credential.revoke', 'exceptional.access']);
 });
 
 async function startServer(t, port) {

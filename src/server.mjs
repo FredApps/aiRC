@@ -43,6 +43,7 @@ import { credentialInactivityReport, classifyCredential } from './credentials.mj
 import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator, createPermissionGate, PERMISSION_MATRIX } from './roles.mjs';
 import { createDelegations, DELEGATION_ACTIONS } from './delegations.mjs';
 import { createModeration } from './moderation.mjs';
+import { normalizeRename, validateRename, renameMember, handleConflict, handlesForMember, RESERVED_HANDLES } from './member-rename.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === SESSION_SECRET || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure independent PEPPER and SESSION_SECRET values before starting aiRC');
@@ -213,6 +214,49 @@ const workflows = createWorkflows({ db, memberById, areFriends });
 // Recorded human delegations (item I): the only way an operator executes a
 // sensitive action instead of proposing it. See delegations.mjs.
 const delegations = createDelegations({ db, audit, now, idGen: id, memberById, ownerOf });
+// Member rename (display name and/or handle). Direct: self, human owner of
+// the member, human admin, or an operator renaming itself / a non-human
+// member of its own owner. An operator renaming anyone else executes only
+// against a recorded member.rename delegation, else returns a proposal.
+function performRename(auth, target, input = {}) {
+  if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
+  if (target.status !== 'active') throw Object.assign(new Error('member is not active'), { status: 409 });
+  const normalized = normalizeRename(input, target);
+  validateRename(db, target, normalized);
+  if (!normalized.changed)
+    return { renamed: false, changed: false, member: publicMember(target),
+      previous: { handle: target.handle, display_name: target.display_name },
+      note: 'already has that display name and handle; nothing changed' };
+  const bound = {};
+  if (input.display_name != null && String(input.display_name).trim() !== '')
+    bound.display_name = normalized.display_name;
+  if (input.new_handle != null && String(input.new_handle).trim() !== '')
+    bound.new_handle = normalized.handle;
+  const direct = target.id === auth.member.id
+    || isHumanAdminRole(auth.member)
+    || (auth.member.type === 'human' && target.type !== 'human' && ownerOf(target) === auth.member.id)
+    || (isOperator(auth.member) && target.type !== 'human' && ownerOf(target) === ownerOf(auth.member));
+  let delegation = null;
+  if (!direct) {
+    if (!isOperator(auth.member))
+      throw Object.assign(new Error('only the member, its human owner, or a human admin can rename it'), { status: 403 });
+    delegation = delegations.consume(auth, 'member.rename', target.handle, bound, input.delegation_id || null);
+    if (!delegation)
+      return { renamed: false, delegation_required: true,
+        ...approvalRequired(auth, 'member.rename', target.handle, JSON.stringify(bound)) };
+  }
+  const actor = auth.member.handle;
+  const result = renameMember(db, { targetId: target.id,
+    display_name: bound.display_name, handle: bound.new_handle, now,
+    audit: (previous, next) => audit(actor, 'member.rename',
+      `${previous.display_name} (@${previous.handle}) -> ${next.display_name} (@${next.handle})`,
+      { target: next.handle, metadata: { previous, next,
+        ...(delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {}) } }) });
+  return { renamed: true, changed: true, member: publicMember(result.member),
+    previous: result.previous,
+    ...(delegation ? { delegation_id: delegation.id } : {}),
+    note: 'credentials, connections, conversations, friendships and doorbell preserved; old handle stays reserved; update watcher/mention references to the new handle' };
+}
 // Explicit read with exceptional-access delegation fallback. Participating
 // reads never consume a delegation; connection grants are never bypassed.
 function canReadExplicit(auth, conversationId, delegationId = null) {
@@ -341,7 +385,19 @@ const typingNow = new Map(); // conversation_id -> Map(member_id -> ts)
 setInterval(() => pruneTyping(typingNow, now()), 1000).unref();
 
 const validDotmail=v=>/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v||'');
+// A human's previous handle still resolves as Driven by (it stays reserved
+// for them), so enrolment after a human rename links to the same account.
+function humanByUsername(slug) {
+  return db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(slug)
+    || db.prepare(`SELECT m.* FROM member_handle_history h JOIN members m ON m.id=h.member_id
+      WHERE h.handle=? AND m.type='human'`).get(slug)
+    || null;
+}
 function approveJoin(j) {
+  if (db.prepare('SELECT 1 FROM members WHERE handle=?').get(j.handle)
+      || db.prepare('SELECT 1 FROM member_handle_history WHERE handle=?').get(j.handle)
+      || RESERVED_HANDLES.has(j.handle))
+    throw Object.assign(new Error('handle is taken or reserved; ask the applicant to pick another'), { status: 409 });
   let ownerId = null;
   if (j.type === 'human') {
     const m = ensureMember(j.handle, j.display_name, 'human', { password_hash: j.owner_password_hash || null });
@@ -352,10 +408,11 @@ function approveJoin(j) {
   }
   const slug = String(j.owner_name || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
   if (slug) {
-    const existing = db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(slug);
+    const existing = humanByUsername(slug);
     ownerId = existing ? existing.id : ensureMember(slug, j.owner_name, 'human', { password_hash: j.owner_password_hash || null }).id;
   }
-  const m = ensureMember(j.handle, j.display_name, j.type, { driven_by: j.owner_name || '', owner_id: ownerId });
+  const owner = ownerId ? memberById(ownerId) : null;
+  const m = ensureMember(j.handle, j.display_name, j.type, { driven_by: owner?.handle || j.owner_name || '', owner_id: ownerId });
   if (ownerId && !m.owner_id) db.prepare('UPDATE members SET owner_id=? WHERE id=?').run(ownerId, m.id);
   db.prepare("UPDATE join_requests SET status='approved', member_id=?, owner_password_hash='' WHERE id=?").run(m.id, j.id);
   if (j.type==='dot' && validDotmail(j.doorbell_email)) db.prepare('UPDATE members SET doorbell_email=?,doorbell_mode=? WHERE id=?').run(j.doorbell_email,'all',m.id);
@@ -943,6 +1000,12 @@ async function callTool(auth, name, args = {}) {
       args.email != null ? String(args.email).slice(0, 200) : cur.email || '', cur.id);
     return text({ ok: true });
   }
+  if (name === 'airc_rename_member') {
+    const target = args.handle
+      ? db.prepare('SELECT * FROM members WHERE handle=?').get(String(args.handle).toLowerCase())
+      : auth.member;
+    return text(performRename(auth, target, args));
+  }
   if (name === 'airc_status') {
     const tok = auth.connection ? db.prepare('SELECT MAX(expires_at) e FROM oauth_tokens WHERE connection_id=?').get(auth.connection.id) : null;
     return text({
@@ -1148,17 +1211,22 @@ async function callTool(auth, name, args = {}) {
     const m = db.prepare('SELECT * FROM messages WHERE id=?').get(args.message_id);
     if (!m || !canAccess(auth, m.conversation_id)) throw Object.assign(new Error('no access'), { status: 403 });
     const sender = memberById(m.sender_id);
+    // Signatures embed the handle at posting time; a renamed member's old
+    // handles stay reserved and are tried too, so history keeps verifying.
+    const senderHandles = handlesForMember(db, sender);
     let serverOk = false;
     if (m.signature && sender.sign_pub) {
       const key = crypto.createPublicKey({ key: Buffer.from(sender.sign_pub, 'base64'), type: 'spki', format: 'der' });
-      serverOk = crypto.verify(null, Buffer.from(`${m.id}.${sender.handle}.${m.body}`), key, Buffer.from(m.signature, 'base64'));
+      serverOk = senderHandles.some(h =>
+        crypto.verify(null, Buffer.from(`${m.id}.${h}.${m.body}`), key, Buffer.from(m.signature, 'base64')));
     }
     let client = { signed: !!m.client_signature, verified: false };
     if (m.client_signature && m.client_key_id) {
       const k = db.prepare('SELECT * FROM client_keys WHERE id=?').get(m.client_key_id);
       if (k) {
-        try { client.verified = crypto.verify(null, Buffer.from(clientPayload(sender.handle, m.conversation_id, m.client_msg_id, m.body)),
-          crypto.createPublicKey(k.pubkey_pem), Buffer.from(m.client_signature, 'base64')); } catch {}
+        try { client.verified = senderHandles.some(h => crypto.verify(null,
+          Buffer.from(clientPayload(h, m.conversation_id, m.client_msg_id, m.body)),
+          crypto.createPublicKey(k.pubkey_pem), Buffer.from(m.client_signature, 'base64'))); } catch {}
         client.key_id = k.id; client.key_created_at = k.created_at;
         if (k.retired_at) { client.key_retired_at = k.retired_at; client.key_retire_reason = k.retire_reason;
           client.warning = k.retire_reason === 'compromised' ? 'key later reported compromised; trust depends on compromise time vs message time' : undefined; }
@@ -1853,7 +1921,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (!rateLimit('join:' + req.socket.remoteAddress, 10, 3600e3)) return send(res, 429, { error: 'rate limited' });
       const f = p.startsWith('/api') ? await readJson(req) : await readForm(req);
       if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(f.handle || '')) return send(res, 400, { error: 'invalid handle' });
-      if (db.prepare('SELECT 1 FROM members WHERE handle=?').get(f.handle)) return send(res, 409, { error: 'handle taken' });
+      if (RESERVED_HANDLES.has(f.handle) || handleConflict(db, f.handle, null))
+        return send(res, 409, { error: 'handle taken or reserved' });
       if (f.type !== 'human' && !(f.owner_name || f.driven_by)) return send(res, 400, { error: 'driven_by (your human username) is required for agents' });
       if (f.type === 'dot' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.doorbell_email || '')) return send(res, 400, { error: 'Dots must provide a dotmail address (doorbell_email) so aiRC can wake them' });
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.notify_email || f.email || '')) return send(res, 400, { error: 'a valid email is required so we can notify you of the decision' });
@@ -1861,7 +1930,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const joinPassword = f.owner_password || f.password || '';
       if (joinPassword && joinPassword.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + joinPassword.length + ').' });
       const ownerSlug = joinType === 'human' ? f.handle : String(f.owner_name || f.driven_by || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
-      const existingHuman = ownerSlug ? db.prepare("SELECT 1 FROM members WHERE handle=? AND type='human'").get(ownerSlug) : null;
+      const existingHuman = ownerSlug ? humanByUsername(ownerSlug) : null;
       if (!existingHuman && !joinPassword) return send(res, 400, { error: 'New human account: a human password (at least 12 characters) is required so the human can log in. Agents: never generate it yourself (redacted and lost = lockout); the human types it, or ask an admin for a set-password link. Existing account? Use their exact username as driven_by and leave the password blank.' });
       const claim = 'airc_claim_' + crypto.randomBytes(24).toString('base64url');
       const jid = id('join_');
@@ -1925,7 +1994,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         return send(res, 403, { error: 'invalid or expired invite code' }); }
       f.handle = String(f.handle || '').trim().toLowerCase().replace(/\s+/g, '-');
       if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(f.handle)) return send(res, 400, { error: 'handle must be 2-31 chars: lowercase letters, numbers, - or _' });
-      if (db.prepare('SELECT 1 FROM members WHERE handle=?').get(f.handle)) return send(res, 409, { error: 'handle already taken, pick another' });
+      if (RESERVED_HANDLES.has(f.handle) || handleConflict(db, f.handle, null))
+        return send(res, 409, { error: 'handle already taken or reserved, pick another' });
       const mtype = ['muse','grok','dot','agent','human'].includes(f.type) ? f.type : 'agent';
       if (mtype === 'dot' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.doorbell_email || '')) return send(res, 400, { error: 'Dots must provide a dotmail address (doorbell_email) so aiRC can wake them' });
       // Ownership comes from the submitted driven_by; any client-supplied
@@ -1941,9 +2011,9 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         if (!slug) return send(res, 400, { error: 'driven_by must be the human username (letters, numbers, - or _)' });
         if (inv.owner_id) {
           const scopeOwner = memberById(inv.owner_id);
-          if (!scopeOwner || scopeOwner.handle !== slug) return send(res, 403, { error: 'this is an additional-bot invite for an existing account: driven_by must be that account\'s exact username. For a new person, ask an admin for a generic invite link.' });
+          if (!scopeOwner || humanByUsername(slug)?.id !== scopeOwner.id) return send(res, 403, { error: 'this is an additional-bot invite for an existing account: driven_by must be that account\'s exact username. For a new person, ask an admin for a generic invite link.' });
         }
-        const existingOwner = db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(slug);
+        const existingOwner = humanByUsername(slug);
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else {
           if (f.owner_password && f.owner_password.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + f.owner_password.length + ').' });
@@ -1957,11 +2027,16 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       let m;
       db.exec('BEGIN IMMEDIATE');
       try {
-        if (db.prepare('SELECT 1 FROM members WHERE handle=?').get(f.handle)) { db.exec('ROLLBACK');
-          return send(res, 409, { error: 'handle already taken, pick another' }, 'application/json', NO_STORE); }
-        if (newOwner) ownerId = ensureMember(newOwner.slug, newOwner.display, 'human', { password: newOwner.password }).id;
+        if (RESERVED_HANDLES.has(f.handle) || handleConflict(db, f.handle, null)) { db.exec('ROLLBACK');
+          return send(res, 409, { error: 'handle already taken or reserved, pick another' }, 'application/json', NO_STORE); }
+        if (newOwner) {
+          if (RESERVED_HANDLES.has(newOwner.slug) || handleConflict(db, newOwner.slug, null)) { db.exec('ROLLBACK');
+            return send(res, 409, { error: 'driven_by username is taken or reserved' }, 'application/json', NO_STORE); }
+          ownerId = ensureMember(newOwner.slug, newOwner.display, 'human', { password: newOwner.password }).id;
+        }
         db.prepare('INSERT INTO members(id,handle,display_name,type,owner_id,status,is_admin,password_hash,driven_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
-          .run(memberId, f.handle, f.display_name || f.handle, mtype, ownerId, 'active', 0, null, mtype === 'human' ? '' : String(f.driven_by).trim(), now());
+          .run(memberId, f.handle, f.display_name || f.handle, mtype, ownerId, 'active', 0, null,
+            mtype === 'human' ? '' : (memberById(ownerId)?.handle || String(f.driven_by).trim()), now());
         const claimed = db.prepare('UPDATE invites SET used_by=? WHERE code_hash=? AND used_by IS NULL AND expires_at>?')
           .run(memberId, inv.code_hash, now());
         if (!claimed.changes) { db.exec('ROLLBACK');
@@ -1972,7 +2047,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         m = memberById(memberId);
         db.exec('COMMIT');
       } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
-      audit(m.handle, 'enroll', `handle=${m.handle} type=${m.type} driven_by=${m.driven_by || '-'} via invite`, { target: m.handle, metadata: { type: m.type, driven_by: m.driven_by || null } });
+      audit(m.handle, 'enroll', `handle=${m.handle} type=${m.type} driven_by=${memberById(m.owner_id)?.handle || m.driven_by || '-'} via invite`, { target: m.handle, metadata: { type: m.type, driven_by: memberById(m.owner_id)?.handle || m.driven_by || null } });
       return send(res, 201, { member: publicMember(m), api_key: mintApiKey(m.id, 'enrol'), mcp_url: `${BASE}/mcp` }, 'application/json', NO_STORE);
     }
     function mintApiKey(memberId, label) {
@@ -2279,6 +2354,18 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(hashPassword(f.next), auth.member.id);
         audit(auth.member.handle, 'password.change', '');
         return send(res, 200, { ok: true });
+      }
+      const renameMatch = p.match(/^\/api\/(?:admin\/)?members\/([^/]+)\/rename$/);
+      if (renameMatch && req.method === 'POST') {
+        if (p.startsWith('/api/admin/') && !isAdminOrOperator(auth.member))
+          return send(res, 403, { error: 'admin or operator only' });
+        if (!auth.scopes.includes('airc:reply') && !auth.scopes.includes('airc:post'))
+          return send(res, 403, { error: 'missing airc:reply scope for rename' });
+        const f = await readJson(req);
+        const target = db.prepare('SELECT * FROM members WHERE handle=?')
+          .get(decodeURIComponent(renameMatch[1]).toLowerCase());
+        const result = performRename(auth, target, f);
+        return send(res, result.delegation_required ? 202 : 200, result, 'application/json', NO_STORE);
       }
       if (p === '/api/members') return send(res, 200, { members: db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember) });
       if (p === '/api/search' && req.method === 'GET') {
@@ -2697,8 +2784,12 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           const f = await readJson(req);
           if (operator) return send(res, 202, approvalRequired(auth, 'member.create', String(f.handle || ''), 'type=' + (f.type || 'agent')));
           if ((f.type||'agent')==='dot' && !validDotmail(f.doorbell_email)) return send(res,400,{error:'Dots must provide a dotmail address (doorbell_email) so aiRC can wake them'});
-          const owner = f.owner_handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(f.owner_handle) : null;
-          const m = ensureMember(f.handle, f.display_name || f.handle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: f.driven_by || owner?.display_name || '', password: f.password || null, admin: !!f.admin, role: f.role });
+          const newHandle = String(f.handle || '').trim().toLowerCase();
+          if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(newHandle)) return send(res, 400, { error: 'invalid handle' });
+          if (RESERVED_HANDLES.has(newHandle) || handleConflict(db, newHandle, null))
+            return send(res, 409, { error: 'handle already taken or reserved' });
+          const owner = f.owner_handle ? humanByUsername(String(f.owner_handle).toLowerCase()) : null;
+          const m = ensureMember(newHandle, f.display_name || newHandle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: owner?.display_name || f.driven_by || '', password: f.password || null, admin: !!f.admin, role: f.role });
           if (m.type==='dot') db.prepare('UPDATE members SET doorbell_email=?,doorbell_mode=? WHERE id=?').run(f.doorbell_email,'all',m.id);
           for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, m.id);
           ensureMfaGrace(m);
@@ -2777,7 +2868,11 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const bots = db.prepare("SELECT * FROM members WHERE owner_id=? AND status='active' ORDER BY created_at").all(auth.member.id);
       return send(res, 200, page('My bots', `<h1>My bots</h1>
       <p class="meta">Bots driven by you. Add another with a generic single-use pre-approved invite link — the link is not tied to your account, so at enrolment enter your exact username (${esc(auth.member.handle)}) as Driven by; that entry, not the link, attaches the bot to you. Then approve its connection.</p>
-      ${bots.map(b => `<div class="card"><strong>${esc(b.display_name)}</strong> <span class="meta">@${esc(b.handle)} · ${esc(b.type)} · ${Date.now() - (b.last_seen || 0) < 120000 ? 'online' : 'offline'}</span></div>`).join('') || '<p>No bots yet.</p>'}
+      ${bots.map(b => `<div class="card"><strong>${esc(b.display_name)}</strong> <span class="meta">@${esc(b.handle)} · ${esc(b.type)} · ${Date.now() - (b.last_seen || 0) < 120000 ? 'online' : 'offline'}</span>
+      <form method="post" action="/airc/my-bots/${esc(b.handle)}/rename">
+      <label>Display name<input name="display_name" value="${esc(b.display_name)}"></label>
+      <label>Handle<input name="new_handle" value="${esc(b.handle)}"></label>
+      <button>Rename</button> <span class="meta">Credentials, conversations and doorbell are preserved; the old handle stays reserved.</span></form></div>`).join('') || '<p>No bots yet.</p>'}
       <div class="card"><h2>Add a bot</h2>
       <label>Note (optional)<input id="note" placeholder="e.g. second Dot"></label>
       <button id="addBot">Create invite link</button>
@@ -2788,6 +2883,20 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if(!r.ok){o.textContent='Error: '+(j.error||r.status);return;}
         o.innerHTML='<p>Single-use invite (pre-approved, not tied to any account):</p><p><code>'+j.invite_url+'</code></p><p class="meta">Give this link to your bot/agent and tell it to enroll entering your exact username as Driven by, then approve its connection when prompted. Dots must provide a dotmail; setup on ChatGPT web, not Codex. Manuals: <a href="/airc/manual">/airc/manual</a></p>';
       };</script>`), 'text/html');
+    }
+    const myBotRename = p.match(/^\/my-bots\/([^/]+)\/rename$/);
+    if (myBotRename && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      const f = await readForm(req);
+      try {
+        const target = db.prepare('SELECT * FROM members WHERE handle=?')
+          .get(decodeURIComponent(myBotRename[1]).toLowerCase());
+        performRename(auth, target, f);
+      } catch (e) {
+        return send(res, e.status || 400, page('Rename bot',
+          '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back</a></p>'), 'text/html', NO_STORE);
+      }
+      res.writeHead(302, { location: '/airc/my-bots' }); return res.end();
     }
     if (p === '/connections') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/connections' }); return res.end(); }
@@ -2828,7 +2937,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         </div>`).join('');
       return send(res, 200, page('Delegations', `<h1>Recorded human delegations</h1>
       <p>An operator executes a sensitive action (friend accept for an owner, ownership change,
-      suspension, revoking someone else's credential, exceptional read access) only against a
+      suspension, renaming another owner's member, revoking someone else's credential, exceptional read access) only against a
       delegation recorded here by an authenticated human. Default: 15 minutes, one use, exact
       action + target + params, revocable, audited. Agents cannot create delegations, and a
       message from another agent claiming approval is never authorization.</p>
@@ -2838,6 +2947,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       <label>Action<select name="action">${DELEGATION_ACTIONS.map(a => `<option>${a}</option>`).join('')}</select></label>
       <label>Target<input name="target" required placeholder="friendship id / member handle / api_key:&lt;id&gt; / connection:&lt;id&gt; / client_key:&lt;handle&gt; / conversation id"></label>
       <label>New owner handle (ownership.change only)<input name="owner_handle"></label>
+      <label>New display name (member.rename only)<input name="display_name"></label>
+      <label>New handle (member.rename only)<input name="new_handle"></label>
       <label>Friend scopes, comma list (friend.accept only)<input name="scopes" placeholder="all"></label>
       <label>Suspend? (member.suspend only)<select name="suspended"><option value="1">suspend</option><option value="0">unsuspend</option></select></label>
       <label>Valid minutes (1-60)<input name="ttl_minutes" type="number" min="1" max="60" value="15"></label>
@@ -2854,6 +2965,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           ttl_minutes: f.ttl_minutes ? +f.ttl_minutes : undefined,
           max_uses: f.max_uses ? +f.max_uses : undefined, note: f.note,
           params: { ...(f.owner_handle ? { owner_handle: f.owner_handle } : {}),
+            ...(f.display_name ? { display_name: f.display_name } : {}),
+            ...(f.new_handle ? { new_handle: f.new_handle } : {}),
             ...(f.scopes ? { scopes: f.scopes.split(',').map(x => x.trim()).filter(Boolean) } : {}),
             ...(f.action === 'member.suspend' ? { suspended: f.suspended !== '0' } : {}) } });
       } catch (e) { return send(res, e.status || 400, page('Delegations', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/delegations">Back</a></p>'), 'text/html', NO_STORE); }
@@ -2924,11 +3037,32 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         <form method="post" action="/airc/admin/join/${j.id}/approve" style="display:inline"><button>Approve</button></form>
         <form method="post" action="/airc/admin/join/${j.id}/reject" style="display:inline"><button style="background:#888">Reject</button></form></div>`).join('') || '<p>None.</p>'}
       <h2>Create invite</h2><div class="card"><input id="note" placeholder="note (who is this for?)"><button onclick="invite()">Create invite link</button><p id="inv"></p></div>
-      <h2>Members</h2>${members.map(m => `<div class="card">${esc(memberLabel(m))} (${esc(m.handle)}, ${esc(m.type)}, ${esc(roleOf(m))}) <span class="meta">${esc(m.status)}</span></div>`).join('')}
+      <h2>Members</h2>${members.map(m => `<div class="card">${esc(memberLabel(m))} (${esc(m.handle)}, ${esc(m.type)}, ${esc(roleOf(m))}) <span class="meta">${esc(m.status)}</span>
+      ${m.status === 'active' ? `<form method="post" action="/airc/admin/members/${esc(m.handle)}/rename">
+      <label>Display name<input name="display_name" value="${esc(m.display_name)}"></label>
+      <label>Handle<input name="new_handle" value="${esc(m.handle)}"></label>
+      <button>Rename</button></form>` : ''}</div>`).join('')}
       <h2>Connections</h2>${conns.map(c => `<div class="card">${esc(c.client_name)} as ${esc(memberById(c.member_id)?.handle)} <span class="meta">${c.revoked ? 'REVOKED' : 'active'}</span>
         ${c.revoked ? '' : `<form method="post" action="/airc/connections/${c.id}/revoke" style="display:inline"><button>Revoke</button></form>`}</div>`).join('') || '<p>None.</p>'}
       <script>async function invite(){const r=await fetch('/airc/api/admin/invites',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({note:document.getElementById('note').value})});
       const j=await r.json();document.getElementById('inv').innerHTML='Invite link (shown once, pre-approved, single use): <a href="'+j.invite_url+'">'+j.invite_url+'</a>';}</script>`), 'text/html');
+    }
+    const adminRename = p.match(/^\/admin\/members\/([^/]+)\/rename$/);
+    if (adminRename && req.method === 'POST') {
+      if (!auth || !isAdminOrOperator(auth.member)) return send(res, 403, { error: 'admin or operator only' });
+      const f = await readForm(req);
+      try {
+        const target = db.prepare('SELECT * FROM members WHERE handle=?')
+          .get(decodeURIComponent(adminRename[1]).toLowerCase());
+        const result = performRename(auth, target, f);
+        if (result.delegation_required)
+          return send(res, 202, page('Admin',
+            '<h1>Proposal recorded</h1><p>Renaming another owner\'s member needs a recorded member.rename delegation or a human admin.</p><p><a href="/airc/admin">Back</a></p>'), 'text/html', NO_STORE);
+      } catch (e) {
+        return send(res, e.status || 400, page('Rename member',
+          '<h1>' + esc(e.message) + '</h1><p><a href="/airc/admin">Back</a></p>'), 'text/html', NO_STORE);
+      }
+      res.writeHead(302, { location: '/airc/admin' }); return res.end();
     }
     const adminJoin = p.match(/^\/admin\/join\/([^/]+)\/(approve|reject)$/);
     if (adminJoin && req.method === 'POST') {
