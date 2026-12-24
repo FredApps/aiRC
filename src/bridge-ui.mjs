@@ -2,14 +2,16 @@
 export function bridgePanel() {
   return `<style>
 #bridges {
-  overflow-wrap:anywhere; scroll-margin-top:16px;
+  overflow-wrap:anywhere; scroll-margin-top:16px; overflow:hidden;
+  & .toolbar { margin:0; padding:14px var(--pad); border-bottom:1px solid var(--line) }
   & .toolbar p { margin-top:4px; color:var(--dim); font-size:13px }
   & article, & #brHosts > p, & #brError:not(:empty) { padding:18px var(--pad) }
   & article + article { border-top:1px solid var(--line) }
   & h3 { font-size:16px; margin:0 }
   & h4 { color:var(--dim); font-size:13px; margin:0 0 6px }
-  & .br-online { color:var(--mint) }
-  & .br-warning { color:#ffca84 }
+  & .br-online { color:var(--ok); font-weight:400; font-size:13px }
+  & .br-warning { color:var(--warn) }
+  & button.br-warning { color:var(--bad) }
   & .br-meta { margin-top:6px; gap:4px 18px; font-variant-numeric:tabular-nums }
   & .br-reports { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));
     gap:18px var(--pad); margin-top:18px }
@@ -17,13 +19,14 @@ export function bridgePanel() {
   & .br-line { padding:9px 0; border-top:1px solid var(--line); font-size:13px }
   & .br-line code { color:var(--dim); font-size:12px }
   & .br-state { text-transform:capitalize }
-  & .br-state[data-state=working] { color:var(--mint) }
-  & .br-state[data-state=blocked] { color:#ffca84 }
-  & meter { display:block; margin:5px 0 2px; width:100%; height:12px; accent-color:var(--mint) }
-  & #brToken { display:block; background:#101216; padding:12px; margin:14px 0; border-radius:8px;
-    user-select:all; color:#ffda9c }
-  & dialog code { color:var(--mint) }
-  & dialog p { color:#c6cbd5; font-size:13px }
+  & .br-state[data-state=working] { color:var(--info) }
+  & .br-state[data-state=blocked] { color:var(--warn) }
+  & meter { display:block; margin:5px 0 2px; width:100%; height:12px; accent-color:var(--info) }
+  & meter::-webkit-meter-bar { height:6px; border:0; border-radius:3px; background:rgba(255,255,255,.1) }
+  & meter::-webkit-meter-optimum-value { background:var(--info); border-radius:3px }
+  & #brToken { display:block; background:var(--well); padding:12px; margin:14px 0; border-radius:8px;
+    user-select:all; color:var(--warn) }
+  & dialog p { color:var(--dim); font-size:13px }
   @media (max-width:600px) {
     & .toolbar .grow { flex-basis:100% }
     & .br-actions { margin-left:0; flex-basis:100% }

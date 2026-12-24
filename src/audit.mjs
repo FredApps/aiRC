@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 
 const context = new AsyncLocalStorage();
 export function runWithRequest(requestId, fn) { return context.run({ requestId }, fn); }
+export function requestContext() { return context.getStore() || null; }
 export function currentRequestId() { return context.getStore()?.requestId || null; }
 export function requestIdFor(req) {
   const incoming = String(req?.headers?.['x-request-id'] || '');
