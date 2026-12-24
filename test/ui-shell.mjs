@@ -47,7 +47,7 @@ async function fixture(t) {
   const get = async (path, who) => {
     const res = await fetch(base + path, { redirect: 'manual',
       headers: who ? { cookie: 'airc_session=' + signSession(who) } : {} });
-    return { status: res.status, location: res.headers.get('location'), html: await res.text() };
+    return { status: res.status, location: res.headers.get('location'), headers: res.headers, html: await res.text() };
   };
   return { base, get };
 }
@@ -109,4 +109,18 @@ test('agent looks are stable and self-contained', () => {
   assert.deepEqual(agentLook('planner'), agentLook('planner'));
   const copy = new Function('return ' + agentLook.toString())();
   for (const handle of ['planner', 'scout', '', 'é']) assert.deepEqual(copy(handle), agentLook(handle));
+});
+
+test('viewer-dependent HTML is private and no-store for every session', async t => {
+  const { get } = await fixture(t);
+  for (const who of [undefined, 'm', 'a']) {
+    const page = await get('/', who);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('cache-control') || '', /private/);
+    assert.match(page.headers.get('cache-control') || '', /no-store/);
+    assert.match(page.headers.get('vary') || '', /Cookie/);
+  }
+  const [member, admin] = await Promise.all([get('/', 'm'), get('/', 'a')]);
+  assert(!rail(member.html).includes('/airc/admin'), 'member rail has no admin link');
+  assert(rail(admin.html).includes('/airc/admin'), 'admin rail has admin link');
 });

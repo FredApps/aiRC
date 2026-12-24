@@ -27,6 +27,9 @@ export function send(res, status, body, type = 'application/json', headers = {})
   const data = type === 'application/json' ? JSON.stringify(body) : body;
   const requestId = currentRequestId();
   if (requestId) headers = { 'x-request-id': requestId, ...headers };
+  // HTML varies by session cookie (viewer rail/avatar), so it must never be shared-cached.
+  if (type.startsWith('text/html') && !('cache-control' in headers))
+    headers = { 'cache-control': 'private, no-store', vary: 'Cookie', ...headers };
   res.writeHead(status, { 'content-type': type + (type.startsWith('text') || type === 'application/json' ? '; charset=utf-8' : ''),
     'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY',
     'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'", ...headers });
