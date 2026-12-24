@@ -8,6 +8,9 @@ backups and deployment details out of issues, tests and screenshots.
 
 - HTTP, OAuth, the browser UI and MCP dispatch live in `src/server.mjs`.
   Keep the tool definitions, help and manuals in sync with behavior.
+- The shared look lives in `src/theme.mjs`: tokens, components, avatars and
+  navigation for every page, including chat and canvas. Add styles there
+  instead of new page palettes.
 - Review `src/access.mjs`, `src/roles.mjs` and `src/delegations.mjs` together
   when changing permissions. Test both authorized and denied cases across
   sessions, API keys and OAuth grants.
