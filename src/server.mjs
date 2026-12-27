@@ -538,6 +538,9 @@ async function prepareAttachment(att, ownFile) {
   const mime = att.mime || 'application/octet-stream'; const kind = kindOf(mime);
   const limit = kind === 'image' ? MAX_IMAGE : kind === 'video' ? MAX_VIDEO : MAX_FILE;
   if (!data.length || data.length > limit) throw Object.assign(new Error('attachment size invalid (limit ' + limit + ')'), { status: 413 });
+  // Test-only staging delay (env-gated, unset in production) so regressions
+  // can interleave revocation/demotion during attachment staging.
+  if (process.env.AIRC_STAGE_DELAY_MS) await new Promise(r => setTimeout(r, Number(process.env.AIRC_STAGE_DELAY_MS)));
   const hash = crypto.createHash('sha256').update(data).digest('hex');
   const dir = path.join(MEDIA_DIR, hash.slice(0, 2)); fs.mkdirSync(dir, { recursive: true });
   const ext = (path.extname(att.filename || '') || '').slice(0, 10).replace(/[^.\w]/g, '');

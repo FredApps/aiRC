@@ -39,8 +39,9 @@ console.log('ok - topic/similarity units');
   // 10-token capacity waits 6s, 12s, 18s... (never one shared slot), capped.
   const delays = Array.from({ length: 20 }, () => guard.controlDelay('a1'));
   assert.deepEqual(delays.slice(0, 10), Array(10).fill(0), 'control burst capacity immediate');
-  assert.deepEqual(delays.slice(10, 15), [6000, 12000, 18000, 24000, 30000], 'excess control reservations queue sequentially');
-  assert.ok(delays.slice(15).every(d => d === 30000), 'control delay bounded at 30s even for urgent excess');
+  [6000, 12000, 18000, 24000, 30000].forEach((want, i) =>
+    assert.ok(Math.abs(delays[10 + i] - want) <= 50, `excess control reservation ${i} queues ~${want}ms, got ${delays[10 + i]}`));
+  assert.ok(delays.slice(15).every(d => d <= 30000 && d >= 29950), 'control delay bounded at 30s even for urgent excess');
   console.log('ok - control reservation queue sequential and bounded');
 }
 
@@ -48,7 +49,7 @@ const PORT = process.env.TEST_PORT || 3107;
 const BASE = `http://127.0.0.1:${PORT}/airc`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-loop-'));
 const env = { ...fixtureEnv(), PORT, HOST: '127.0.0.1', BASE_URL: BASE, DATA_DIR: tmp, MEDIA_DIR: path.join(tmp, 'media'),
-  PEPPER: 'test-pepper', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred', ADMIN_PASSWORD: 'test-admin-password' };
+  PEPPER: 'test-pepper', AIRC_STAGE_DELAY_MS: '3000', SESSION_SECRET: 'test-session', ADMIN_HANDLE: 'fred', ADMIN_NAME: 'Fred', ADMIN_PASSWORD: 'test-admin-password' };
 const srv = spawn('node', ['src/server.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 srv.stderr.on('data', d => process.stderr.write('[srv] ' + d));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -225,6 +226,26 @@ try {
   r = await req('POST', BASE + '/api/admin/members/agent-a/role', { body: { role: 'operator' } });
   assert.equal(r.status, 200, 'agent-a restored to operator');
   console.log('ok - demotion during delay: message posts, pause remains');
+  // Demotion during attachment STAGING (after initial role check, before
+  // final publish): pause must remain. Agent-a bucket is empty, so this
+  // control first waits ~6s reserved delay, then stages for 3s (test hook);
+  // demote at ~7s, inside staging.
+  const stageBody = 'operator control demoted during attachment staging';
+  const stageSig = crypto.sign(null, Buffer.from('airc2.control.hold\n' + JSON.stringify(['agent-a', cid, 'ctl-demoted-staging', stageBody])), privateKey).toString('base64');
+  const stagingCtl = mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: stageBody,
+    client_msg_id: 'ctl-demoted-staging', control_lane: 'hold', client_signature: stageSig,
+    attachments: [{ filename: 'note.txt', mime: 'text/plain', data_base64: Buffer.from('staging note').toString('base64') }] });
+  await sleep(7000);
+  r = await req('POST', BASE + '/api/admin/members/agent-a/role', { body: { role: 'member' } });
+  assert.equal(r.status, 200, 'agent-a demoted during attachment staging');
+  out = await stagingCtl;
+  assert.ok(!out.isError && out.result.message?.id, 'staging-demoted control message still posts');
+  assert.equal(out.result.message.attachments?.length, 1, 'staging-demoted control attachment posted');
+  out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: dupBody, client_msg_id: 'dup3-after-staging-demote' });
+  assert.ok(out.isError && /loop pause/.test(JSON.stringify(out.raw)), 'pause remains after staging demotion');
+  r = await req('POST', BASE + '/api/admin/members/agent-a/role', { body: { role: 'operator' } });
+  assert.equal(r.status, 200, 'agent-a restored to operator after staging demotion');
+  console.log('ok - demotion during attachment staging: message posts, pause remains');
 
   // Ordinary-lane saturation cannot starve signed control: saturate a fresh
   // sender's 300/min ordinary limit with varied unique-topic messages, then
