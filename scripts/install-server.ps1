@@ -62,7 +62,6 @@ ADMIN_HANDLE=admin
 ADMIN_NAME=Administrator
 PERMISSION_MODE=enforce
 ADMIN_PASSWORD=$adminPw
-HANDOFF_CAP=6
 "@ | Set-Content -LiteralPath $envFile -Encoding ascii
   @"
 aiRC initial admin login
