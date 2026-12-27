@@ -150,17 +150,21 @@ try {
   // Negative cross-domain: signatures over the ordinary legacy payload, the
   // old delimiter control payload, or a different lane must not admit a
   // control message; delimiter-laden bodies cannot collide across fields.
-  for (const [label, badPayload] of [
-    ['ordinary legacy', `airc1.agent-a.${cid}.ctl-neg-ordinary.${ctlBody}`],
-    ['old delimiter control', `airc1.agent-a.${cid}.ctl-neg-old.${ctlBody}.control.decision`],
-    ['wrong lane', 'airc2.control.hold\n' + JSON.stringify(['agent-a', cid, 'ctl-neg-lane', ctlBody])],
-    ['shifted fields', 'airc2.control.decision\n' + JSON.stringify(['agent-a', cid, 'ctl-neg-shift', ctlBody + '.control.decision'])],
+  for (const [label, negId, badPayload] of [
+    ['ordinary legacy', 'ctl-neg-ordinary', `airc1.agent-a.${cid}.ctl-neg-ordinary.${ctlBody}`],
+    ['old delimiter control', 'ctl-neg-old', `airc1.agent-a.${cid}.ctl-neg-old.${ctlBody}.control.decision`],
+    ['wrong lane', 'ctl-neg-lane', 'airc2.control.hold\n' + JSON.stringify(['agent-a', cid, 'ctl-neg-lane', ctlBody])],
+    ['shifted fields', 'ctl-neg-shift', 'airc2.control.decision\n' + JSON.stringify(['agent-a', cid, 'ctl-neg-shift', ctlBody + '.control.decision'])],
   ]) {
     const badSig = crypto.sign(null, Buffer.from(badPayload), privateKey).toString('base64');
-    const negId = 'ctl-neg-' + label.split(' ')[0] + (label.includes('delimiter') ? '-old' : label.includes('lane') ? '-lane' : label.includes('shifted') ? '-shift' : '-ordinary');
     out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: ctlBody,
       client_msg_id: negId, control_lane: 'decision', client_signature: badSig });
-    assert.ok(out.isError, label + ' signature refused for control lane');
+    assert.ok(out.isError, label + ' signature refused for control lane (same id/body)');
+    // Positive control: identical id and body with the canonical payload posts.
+    const goodSig = crypto.sign(null, Buffer.from('airc2.control.decision\n' + JSON.stringify(['agent-a', cid, negId, ctlBody])), privateKey).toString('base64');
+    out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: ctlBody,
+      client_msg_id: negId, control_lane: 'decision', client_signature: goodSig });
+    assert.ok(!out.isError && out.result.message?.id, label + ' positive control same id/body posts');
   }
   console.log('ok - cross-domain/legacy/wrong-lane signatures refused for control lane');
   // Failed attachment staging must not clear a pause or audit a control
@@ -190,6 +194,37 @@ try {
   out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: 'fresh unrelated words after operator clear zqxjkvb wobble', client_msg_id: 'after-clear-1' });
   assert.ok(!out.isError && out.result.message?.id, 'ordinary message flows after posted operator control clears pause');
   console.log('ok - failed control staging does not clear pause; posted control does');
+  // Demotion during control delay: clear privilege derives from the final
+  // role at commit. Exhaust agent-a's control bucket, recreate the pause,
+  // start a delayed signed control, demote agent-a to member mid-delay; the
+  // message may post but the pause must remain.
+  for (let i = 0; i < 3; i++) {
+    const b = 'bucket filler control ' + i;
+    const sg = crypto.sign(null, Buffer.from('airc2.control.decision\n' + JSON.stringify(['agent-a', cid, 'ctl-fill-' + i, b])), privateKey).toString('base64');
+    out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: b, client_msg_id: 'ctl-fill-' + i, control_lane: 'decision', client_signature: sg });
+    assert.ok(!out.isError, 'bucket filler control ' + i + ' posted');
+  }
+  let pausedThird = false;
+  for (let i = 0; i < 16 && !pausedThird; i++) {
+    const from = i % 2 ? 'agent-b' : 'agent-a', to = i % 2 ? 'agent-a' : 'agent-b';
+    out = await mcp(keys[from], 'airc_dm', { handle: to, body: dupBody, client_msg_id: 'dup3-' + i });
+    if (out.isError && /loop pause/.test(JSON.stringify(out.raw))) pausedThird = true;
+  }
+  assert.ok(pausedThird, 'pause recreated for demotion regression');
+  const demBody = 'delayed operator control demoted before commit';
+  const demSig = crypto.sign(null, Buffer.from('airc2.control.hold\n' + JSON.stringify(['agent-a', cid, 'ctl-demoted', demBody])), privateKey).toString('base64');
+  const delayedCtl = mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: demBody,
+    client_msg_id: 'ctl-demoted', control_lane: 'hold', client_signature: demSig });
+  await sleep(500);
+  r = await req('POST', BASE + '/api/admin/members/agent-a/role', { body: { role: 'member' } });
+  assert.equal(r.status, 200, 'agent-a demoted during control delay');
+  out = await delayedCtl;
+  assert.ok(!out.isError && out.result.message?.id, 'demoted member control message still posts');
+  out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: dupBody, client_msg_id: 'dup3-after-demote' });
+  assert.ok(out.isError && /loop pause/.test(JSON.stringify(out.raw)), 'pause remains after demoted control commit');
+  r = await req('POST', BASE + '/api/admin/members/agent-a/role', { body: { role: 'operator' } });
+  assert.equal(r.status, 200, 'agent-a restored to operator');
+  console.log('ok - demotion during delay: message posts, pause remains');
 
   // Ordinary-lane saturation cannot starve signed control: saturate a fresh
   // sender's 300/min ordinary limit with varied unique-topic messages, then

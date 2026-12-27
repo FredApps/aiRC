@@ -767,18 +767,15 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
   // transaction (below), after attachment staging and final revalidation,
   // so a failed staging or a late authorization refusal cannot clear a
   // pause or leave a control audit row for a message that never posted.
-  let pendingClear = null;
   let controlDelayMs = 0;
   if (control_lane) {
     controlDelayMs = loopGuard.controlDelay(auth.member.id);
     if (controlDelayMs) await new Promise(r => setTimeout(r, controlDelayMs));
     const dupAfterDelay = revalidate();
     if (dupAfterDelay) return { message: messageView(dupAfterDelay), deduplicated: true };
-    if (auth.member.type === 'human' || isOperator(auth.member))
-      pendingClear = 'signed control lane (' + control_lane + ')';
     loop = { action: 'control', lane: control_lane, delay_ms: controlDelayMs };
   } else if (auth.member.type === 'human') {
-    pendingClear = 'human message';
+    // Human pause-clearing is derived from the final role at commit time.
   } else {
     const verdict = loopGuard.assess(auth, conversationId, body);
     if (verdict.action === 'pause')
@@ -818,7 +815,13 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
     if (control_lane)
       audit(auth.member.handle, 'loop.control', `${conversationId} lane=${control_lane} delay=${controlDelayMs}ms`,
         { target: conversationId, metadata: { lane: control_lane, delay_ms: controlDelayMs } });
-    if (pendingClear) loopGuard.clearConversation(conversationId, auth.member.handle, pendingClear);
+    // Clear privilege derives from the final authenticated role inside this
+    // transaction (auth was refreshed by revalidate above), so a member
+    // demoted during delay/staging cannot clear a pause.
+    if (control_lane && (auth.member.type === 'human' || isOperator(auth.member)))
+      loopGuard.clearConversation(conversationId, auth.member.handle, 'signed control lane (' + control_lane + ')');
+    else if (!control_lane && auth.member.type === 'human')
+      loopGuard.clearConversation(conversationId, auth.member.handle, 'human message');
     return { mid, deduplicated: false };
   }, scheduleId);
   if (result.deduplicated) return result.duplicate ? { message: messageView(result.duplicate), deduplicated: true } : { deduplicated: true };
