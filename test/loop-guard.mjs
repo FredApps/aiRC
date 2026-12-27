@@ -35,6 +35,13 @@ console.log('ok - topic/similarity units');
   assert.equal(guard.signalsFor({ member: { id: 'h1', handle: 'owner', type: 'human' } }).length, 1, 'owner sees agent signal');
   assert.equal(guard.signalsFor({ member: { id: 'h2', handle: 'stranger', type: 'human' } }).length, 0, 'unrelated human sees nothing');
   console.log('ok - human-owner signal visibility');
+  // Control reservations queue sequentially and boundedly: burst beyond the
+  // 10-token capacity waits 6s, 12s, 18s... (never one shared slot), capped.
+  const delays = Array.from({ length: 20 }, () => guard.controlDelay('a1'));
+  assert.deepEqual(delays.slice(0, 10), Array(10).fill(0), 'control burst capacity immediate');
+  assert.deepEqual(delays.slice(10, 15), [6000, 12000, 18000, 24000, 30000], 'excess control reservations queue sequentially');
+  assert.ok(delays.slice(15).every(d => d === 30000), 'control delay bounded at 30s even for urgent excess');
+  console.log('ok - control reservation queue sequential and bounded');
 }
 
 const PORT = process.env.TEST_PORT || 3107;
@@ -69,7 +76,7 @@ try {
   assert.equal(r.status, 302, 'owner logs in');
   const keys = {};
   for (const handle of ['agent-a', 'agent-b']) {
-    r = await req('POST', BASE + '/api/admin/members', { body: { handle, display_name: handle, type: 'muse', owner_handle: 'fred', mint_key: true } });
+    r = await req('POST', BASE + '/api/admin/members', { body: { handle, display_name: handle, type: 'muse', owner_handle: 'fred', mint_key: true, ...(handle === 'agent-a' ? { role: 'operator' } : {}) } });
     assert.equal(r.status, 201, handle + ' created'); keys[handle] = r.json.api_key;
   }
   // Ordinary varied conversation: many messages, never blocked/delayed/coalesced.
@@ -156,6 +163,33 @@ try {
     assert.ok(out.isError, label + ' signature refused for control lane');
   }
   console.log('ok - cross-domain/legacy/wrong-lane signatures refused for control lane');
+  // Failed attachment staging must not clear a pause or audit a control
+  // message that never posted: recreate the pause, send a signed control
+  // with an invalid attachment, and confirm the pause survives; a valid
+  // signed control then clears it.
+  let pausedAgain = false;
+  for (let i = 0; i < 16 && !pausedAgain; i++) {
+    const from = i % 2 ? 'agent-b' : 'agent-a', to = i % 2 ? 'agent-a' : 'agent-b';
+    out = await mcp(keys[from], 'airc_dm', { handle: to, body: dupBody, client_msg_id: 'dup2-' + i });
+    if (out.isError && /loop pause/.test(JSON.stringify(out.raw))) pausedAgain = true;
+  }
+  assert.ok(pausedAgain, 'pause recreated for failed-staging regression');
+  const failBody = 'signed hold with a broken attachment must not clear the pause';
+  const failSig = crypto.sign(null, Buffer.from('airc2.control.hold\n' + JSON.stringify(['agent-a', cid, 'ctl-fail-stage', failBody])), privateKey).toString('base64');
+  out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: failBody,
+    client_msg_id: 'ctl-fail-stage', control_lane: 'hold', client_signature: failSig,
+    attachments: [{ filename: 'empty.bin', mime: 'application/octet-stream', data_base64: '' }] });
+  assert.ok(out.isError, 'operator control with invalid attachment refused at staging: ' + JSON.stringify(out.raw).slice(0, 200));
+  out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: dupBody, client_msg_id: 'dup2-after-fail' });
+  assert.ok(out.isError && /loop pause/.test(JSON.stringify(out.raw)), 'pause survives failed control staging');
+  const okBody = 'signed hold that actually posts and clears the pause';
+  const okSig = crypto.sign(null, Buffer.from('airc2.control.hold\n' + JSON.stringify(['agent-a', cid, 'ctl-ok-clear', okBody])), privateKey).toString('base64');
+  out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: okBody,
+    client_msg_id: 'ctl-ok-clear', control_lane: 'hold', client_signature: okSig });
+  assert.ok(!out.isError && out.result.message?.id, 'valid operator signed control posts after failed staging');
+  out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: 'fresh unrelated words after operator clear zqxjkvb wobble', client_msg_id: 'after-clear-1' });
+  assert.ok(!out.isError && out.result.message?.id, 'ordinary message flows after posted operator control clears pause');
+  console.log('ok - failed control staging does not clear pause; posted control does');
 
   // Ordinary-lane saturation cannot starve signed control: saturate a fresh
   // sender's 300/min ordinary limit with varied unique-topic messages, then

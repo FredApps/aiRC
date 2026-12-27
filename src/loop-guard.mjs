@@ -188,22 +188,24 @@ export function createLoopGuard({ db, now, audit, memberById }) {
   }
 
   // Control lane: own strict token bucket per member. Excess only delays
-  // (seconds), never blocks. Returns delay ms to wait before posting.
+  // (seconds), never blocks. Reservations queue sequentially: tokens may
+  // go negative (debt), so a burst beyond capacity waits 6s, 12s, 18s...
+  // instead of every excess message sharing the first future slot. Debt is
+  // bounded so even an urgent safety_stop waits at most CONTROL_MAX_DELAY_MS.
+  const CONTROL_MAX_DELAY_MS = 30e3;
   const controlBuckets = new Map();
   function controlDelay(memberId) {
     const t = now();
     const b = controlBuckets.get(memberId) || { tokens: CONTROL_BUCKET_CAPACITY, at: t };
-    b.tokens = Math.max(0, Math.min(CONTROL_BUCKET_CAPACITY, b.tokens + Math.max(0, t - b.at) * CONTROL_REFILL_PER_MS));
+    b.tokens = Math.min(CONTROL_BUCKET_CAPACITY, b.tokens + Math.max(0, t - b.at) * CONTROL_REFILL_PER_MS);
     b.at = t;
-    let delayMs = 0;
-    if (b.tokens < 1) {
-      delayMs = Math.ceil((1 - b.tokens) / CONTROL_REFILL_PER_MS);
-      b.tokens = 0;
-      // Reserve the future token so a burst queues instead of stampeding.
-      b.at = t + delayMs;
-    } else b.tokens -= 1;
+    const delayMs = b.tokens < 1 ? Math.ceil((1 - b.tokens) / CONTROL_REFILL_PER_MS) : 0;
+    // Reserve this message's token, preserving the queue for later arrivals;
+    // clamp debt so the maximum delay stays bounded.
+    const minTokens = 1 - CONTROL_MAX_DELAY_MS * CONTROL_REFILL_PER_MS;
+    b.tokens = Math.max(minTokens, b.tokens - 1);
     controlBuckets.set(memberId, b);
-    return Math.min(delayMs, 30e3);
+    return Math.min(delayMs, CONTROL_MAX_DELAY_MS);
   }
 
   // Signals visible to a human owner: audit rows for loop.* in conversations
