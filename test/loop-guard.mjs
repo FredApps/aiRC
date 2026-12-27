@@ -116,7 +116,7 @@ try {
     { public_key_pem: publicKey.export({ type: 'spki', format: 'pem' }) });
   assert.ok(out.result.registered, 'client key registered');
   const ctlBody = 'Fred decision relay: hold storytold/pdfcraft#11119 until fresh exact-head evidence arrives.';
-  const payload = `airc1.agent-a.${cid}.ctl-1.${ctlBody}.control.decision`;
+  const payload = 'airc2.control.decision\n' + JSON.stringify(['agent-a', cid, 'ctl-1', ctlBody]);
   const sig = crypto.sign(null, Buffer.from(payload), privateKey).toString('base64');
   out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: ctlBody,
     client_msg_id: 'ctl-1', control_lane: 'decision', client_signature: sig });
@@ -130,16 +130,32 @@ try {
   console.log('ok - signed control lane never blocked, deduplicated');
   // Persisted signed-control metadata: recipients can identify lane/domain.
   assert.deepEqual(out.result.message.control,
-    { lane: 'decision', domain: 'airc1.control.decision', verified: true }, 'control metadata in message view');
+    { lane: 'decision', domain: 'airc2.control.decision', verified: true }, 'control metadata in message view');
   out = await mcp(keys['agent-b'], 'airc_inbox', { since: 0, limit: 200 });
   const ctlSeen = (out.result.messages || []).find(m => m.control?.lane === 'decision');
-  assert.ok(ctlSeen && ctlSeen.control.domain === 'airc1.control.decision' && ctlSeen.control.verified,
+  assert.ok(ctlSeen && ctlSeen.control.domain === 'airc2.control.decision' && ctlSeen.control.verified,
     'recipient inbox view carries persisted control metadata');
   out = await mcp(keys['agent-b'], 'airc_verify_message', { message_id: ctlSeen.id });
   assert.equal(out.result.control?.lane, 'decision', 'verify_message reports control lane');
-  assert.equal(out.result.control?.domain, 'airc1.control.decision', 'verify_message reports control domain');
+  assert.equal(out.result.control?.domain, 'airc2.control.decision', 'verify_message reports control domain');
   assert.ok(out.result.client_signed?.verified, 'verify_message verifies control-domain client signature');
   console.log('ok - signed control metadata persisted and verifiable by recipient');
+  // Negative cross-domain: signatures over the ordinary legacy payload, the
+  // old delimiter control payload, or a different lane must not admit a
+  // control message; delimiter-laden bodies cannot collide across fields.
+  for (const [label, badPayload] of [
+    ['ordinary legacy', `airc1.agent-a.${cid}.ctl-neg-ordinary.${ctlBody}`],
+    ['old delimiter control', `airc1.agent-a.${cid}.ctl-neg-old.${ctlBody}.control.decision`],
+    ['wrong lane', 'airc2.control.hold\n' + JSON.stringify(['agent-a', cid, 'ctl-neg-lane', ctlBody])],
+    ['shifted fields', 'airc2.control.decision\n' + JSON.stringify(['agent-a', cid, 'ctl-neg-shift', ctlBody + '.control.decision'])],
+  ]) {
+    const badSig = crypto.sign(null, Buffer.from(badPayload), privateKey).toString('base64');
+    const negId = 'ctl-neg-' + label.split(' ')[0] + (label.includes('delimiter') ? '-old' : label.includes('lane') ? '-lane' : label.includes('shifted') ? '-shift' : '-ordinary');
+    out = await mcp(keys['agent-a'], 'airc_dm', { handle: 'agent-b', body: ctlBody,
+      client_msg_id: negId, control_lane: 'decision', client_signature: badSig });
+    assert.ok(out.isError, label + ' signature refused for control lane');
+  }
+  console.log('ok - cross-domain/legacy/wrong-lane signatures refused for control lane');
 
   // Ordinary-lane saturation cannot starve signed control: saturate a fresh
   // sender's 300/min ordinary limit with varied unique-topic messages, then
@@ -170,7 +186,7 @@ try {
       body: `concurrent ordinary attempt ${i} ${crypto.randomBytes(12).toString('hex')}`, client_msg_id: 'burst-ord-' + i })),
     ...lanes.map(lane => {
       const body = `signed ${lane} during ordinary saturation`;
-      const sig2 = crypto.sign(null, Buffer.from(`airc1.agent-c.${cCid}.burst-ctl-${lane}.${body}.control.${lane}`), cKeys.privateKey).toString('base64');
+      const sig2 = crypto.sign(null, Buffer.from('airc2.control.' + lane + '\n' + JSON.stringify(['agent-c', cCid, 'burst-ctl-' + lane, body])), cKeys.privateKey).toString('base64');
       return mcp(keys['agent-c'], 'airc_dm', { handle: 'agent-b', body,
         client_msg_id: 'burst-ctl-' + lane, control_lane: lane, client_signature: sig2 });
     }),
@@ -179,7 +195,7 @@ try {
     const ctl = burst[20 + i];
     assert.ok(!ctl.isError && ctl.result.message?.id, `signed ${lane} posted despite ordinary saturation`);
     assert.equal(ctl.result.message.control?.lane, lane, `signed ${lane} metadata persisted`);
-    assert.equal(ctl.result.message.control?.domain, 'airc1.control.' + lane, `signed ${lane} domain persisted`);
+    assert.equal(ctl.result.message.control?.domain, 'airc2.control.' + lane, `signed ${lane} domain persisted`);
   }
   console.log('ok - ordinary saturation cannot starve signed control lanes (concurrent burst)');
 
@@ -201,7 +217,7 @@ try {
       const probe = await mcp(keys['agent-d'], 'airc_dm', { handle: 'agent-b', body: 'probe for conversation id ' + crypto.randomBytes(8).toString('hex'), client_msg_id: 'd-probe' });
       dCid = probe.result.message.conversation_id;
     }
-    const sig2 = crypto.sign(null, Buffer.from(`airc1.agent-d.${dCid}.d-ctl-${i}.${body}.control.hold`), dKeys.privateKey).toString('base64');
+    const sig2 = crypto.sign(null, Buffer.from('airc2.control.hold\n' + JSON.stringify(['agent-d', dCid, 'd-ctl-' + i, body])), dKeys.privateKey).toString('base64');
     return mcp(keys['agent-d'], 'airc_dm', { handle: 'agent-b', body, client_msg_id: 'd-ctl-' + i, control_lane: 'hold', client_signature: sig2 });
   };
   for (let i = 0; i < 10; i++) { out = await dCtl(i); assert.ok(!out.isError, 'agent-d control ' + i + ' posted (bucket burst)'); }

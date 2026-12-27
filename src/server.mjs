@@ -689,7 +689,21 @@ function fireWebhooks(message) {
   }
 }
 function activeClientKey(memberId) { return db.prepare('SELECT * FROM client_keys WHERE member_id=? AND retired_at IS NULL ORDER BY created_at DESC').get(memberId); }
-function clientPayload(handle, conversationId, clientMsgId, body, controlLane = null) { return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}${controlLane ? '.control.' + controlLane : ''}`; }
+// Ordinary signed messages keep the legacy airc1 delimiter payload.
+// Control-lane signatures use a canonical, unambiguous domain binding:
+// a versioned domain line plus a JSON array, so no field content (dots,
+// newlines, lane-like suffixes) can collide across lanes or with the
+// ordinary legacy payload.
+function clientPayload(handle, conversationId, clientMsgId, body, controlLane = null) {
+  if (controlLane)
+    return `airc2.control.${controlLane}\n${JSON.stringify([handle, conversationId, clientMsgId || '', String(body).slice(0, 20000)])}`;
+  return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}`;
+}
+// Pre-fix control messages were signed over the legacy delimiter payload;
+// this is only for verifying already-stored history, never for admission.
+function legacyControlPayload(handle, conversationId, clientMsgId, body, controlLane) {
+  return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}.control.${controlLane}`;
+}
 function checkMessagePost(auth, conversationId, { body, client_msg_id, client_signature, control_lane = null }) {
   if (!canAccess(auth, conversationId, true)) throw Object.assign(new Error('no reply grant for this conversation'), { status: 403 });
   if (client_msg_id) {
@@ -728,10 +742,12 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
   // saturation can never starve hold/resume/decision/safety_stop.
   let checked = checkMessagePost(auth, conversationId, options);
   if (checked.duplicate) return { message: messageView(checked.duplicate), deduplicated: true };
-  if (!control_lane) {
-    if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
-    if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
-  }
+  if (!control_lane && !rateLimit('post:' + auth.member.id, 300, 60e3))
+    throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
+  // Reserved admission covers message capacity only: attachment resource
+  // caps apply to control messages too. A control message without
+  // attachments is never blocked by either limit.
+  if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
   // After any await (loop/control delay, attachment staging) the member,
   // grant, signature key and dedupe state may have changed; recheck all of
   // it before clearing a pause, auditing, or posting.
@@ -786,7 +802,7 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
     if (dupAtPublish) return { duplicate: dupAtPublish, deduplicated: true };
     const info = db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at,control_lane,control_domain,control_verified) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now(),
-        control_lane || '', control_lane ? 'airc1.control.' + control_lane : '', control_lane ? 1 : 0);
+        control_lane || '', control_lane ? 'airc2.control.' + control_lane : '', control_lane ? 1 : 0);
     const mid = Number(info.lastInsertRowid);
     for (const a of prepared) {
       db.prepare('INSERT INTO attachments(id,message_id,filename,mime,kind,size,sha256,storage_path,thumb_path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
@@ -1326,7 +1342,10 @@ async function callTool(auth, name, args = {}) {
       if (k) {
         try { client.verified = senderHandles.some(h => crypto.verify(null,
           Buffer.from(clientPayload(h, m.conversation_id, m.client_msg_id, m.body, m.control_lane || null)),
-          crypto.createPublicKey(k.pubkey_pem), Buffer.from(m.client_signature, 'base64'))); } catch {}
+          crypto.createPublicKey(k.pubkey_pem), Buffer.from(m.client_signature, 'base64'))
+          || (m.control_lane && crypto.verify(null,
+            Buffer.from(legacyControlPayload(h, m.conversation_id, m.client_msg_id, m.body, m.control_lane)),
+            crypto.createPublicKey(k.pubkey_pem), Buffer.from(m.client_signature, 'base64')))); } catch {}
         client.key_id = k.id; client.key_created_at = k.created_at;
         if (k.retired_at) { client.key_retired_at = k.retired_at; client.key_retire_reason = k.retire_reason;
           client.warning = k.retire_reason === 'compromised' ? 'key later reported compromised; trust depends on compromise time vs message time' : undefined; }
