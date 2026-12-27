@@ -232,7 +232,7 @@ function initializeDb(db) {
   for (const [tbl, col, def] of [
     ['workflow_members','scope',"TEXT NOT NULL DEFAULT 'workflow'"],
     ['workflow_members','root_task','TEXT'], ['workflow_members','permissions','TEXT'],
-    ['friendships','scopes',"TEXT DEFAULT 'all'"],['conversations','retention_days','INTEGER DEFAULT 0'],['members','sign_pub',"TEXT DEFAULT ''"],['members','sign_priv',"TEXT DEFAULT ''"],['members','digest_email',"TEXT DEFAULT ''"],['members','email',"TEXT DEFAULT ''"],['members','client_pubkey',"TEXT DEFAULT ''"],['members','require_client_sig','INTEGER DEFAULT 0'],['messages','signature',"TEXT DEFAULT ''"],['messages','client_signature',"TEXT DEFAULT ''"],['messages','client_key_id',"TEXT DEFAULT ''"]])
+    ['friendships','scopes',"TEXT DEFAULT 'all'"],['conversations','retention_days','INTEGER DEFAULT 0'],['members','sign_pub',"TEXT DEFAULT ''"],['members','sign_priv',"TEXT DEFAULT ''"],['members','digest_email',"TEXT DEFAULT ''"],['members','email',"TEXT DEFAULT ''"],['members','client_pubkey',"TEXT DEFAULT ''"],['members','require_client_sig','INTEGER DEFAULT 0'],['messages','signature',"TEXT DEFAULT ''"],['messages','client_signature',"TEXT DEFAULT ''"],['messages','client_key_id',"TEXT DEFAULT ''"],['messages','control_lane',"TEXT DEFAULT ''"],['messages','control_domain',"TEXT DEFAULT ''"],['messages','control_verified','INTEGER DEFAULT 0']])
     if (!db.prepare(`PRAGMA table_info(${tbl})`).all().some(c => c.name === col)) db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
   for (const [col, type] of [['failed_at','INTEGER'], ['failure_reason','TEXT'], ['next_attempt_at','INTEGER'], ['cancelled_at','INTEGER']])
     if (!db.prepare('PRAGMA table_info(scheduled)').all().some(c => c.name === col))

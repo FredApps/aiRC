@@ -128,6 +128,93 @@ try {
   assert.equal(again.result.message.id, out.result.message.id, 'control dedupe by client_msg_id');
   assert.ok(again.result.deduplicated, 'control resend deduplicated');
   console.log('ok - signed control lane never blocked, deduplicated');
+  // Persisted signed-control metadata: recipients can identify lane/domain.
+  assert.deepEqual(out.result.message.control,
+    { lane: 'decision', domain: 'airc1.control.decision', verified: true }, 'control metadata in message view');
+  out = await mcp(keys['agent-b'], 'airc_inbox', { since: 0, limit: 200 });
+  const ctlSeen = (out.result.messages || []).find(m => m.control?.lane === 'decision');
+  assert.ok(ctlSeen && ctlSeen.control.domain === 'airc1.control.decision' && ctlSeen.control.verified,
+    'recipient inbox view carries persisted control metadata');
+  out = await mcp(keys['agent-b'], 'airc_verify_message', { message_id: ctlSeen.id });
+  assert.equal(out.result.control?.lane, 'decision', 'verify_message reports control lane');
+  assert.equal(out.result.control?.domain, 'airc1.control.decision', 'verify_message reports control domain');
+  assert.ok(out.result.client_signed?.verified, 'verify_message verifies control-domain client signature');
+  console.log('ok - signed control metadata persisted and verifiable by recipient');
+
+  // Ordinary-lane saturation cannot starve signed control: saturate a fresh
+  // sender's 300/min ordinary limit with varied unique-topic messages, then
+  // burst ordinary attempts concurrently with all four signed control lanes.
+  r = await req('POST', BASE + '/api/admin/members', { body: { handle: 'agent-c', display_name: 'agent-c', type: 'muse', owner_handle: 'fred', mint_key: true } });
+  assert.equal(r.status, 201, 'agent-c created'); keys['agent-c'] = r.json.api_key;
+  const cKeys = crypto.generateKeyPairSync('ed25519');
+  out = await mcp(keys['agent-c'], 'airc_register_key',
+    { public_key_pem: cKeys.publicKey.export({ type: 'spki', format: 'pem' }) });
+  assert.ok(out.result.registered, 'agent-c key registered');
+  let cCid = null;
+  for (let base = 0; base < 300; base += 50) {
+    const batch = await Promise.all(Array.from({ length: 50 }, (_, j) => {
+      const i = base + j;
+      return mcp(keys['agent-c'], 'airc_dm', { handle: 'agent-b',
+        body: `saturation note repo${i}#${1000 + i} ${crypto.randomBytes(16).toString('hex')} ${crypto.randomBytes(16).toString('hex')}`,
+        client_msg_id: 'sat-' + i });
+    }));
+    for (const b of batch) { assert.ok(!b.isError && b.result.message?.id, 'saturation message posted'); cCid = b.result.message.conversation_id; }
+  }
+  out = await mcp(keys['agent-c'], 'airc_dm', { handle: 'agent-b',
+    body: 'one ordinary message past the saturated limit with fresh words zqxjkvb',
+    client_msg_id: 'sat-over' });
+  assert.ok(out.isError && /rate limited/.test(JSON.stringify(out.raw)), 'ordinary lane saturated (429)');
+  const lanes = ['decision', 'hold', 'resume', 'safety_stop'];
+  const burst = await Promise.all([
+    ...Array.from({ length: 20 }, (_, i) => mcp(keys['agent-c'], 'airc_dm', { handle: 'agent-b',
+      body: `concurrent ordinary attempt ${i} ${crypto.randomBytes(12).toString('hex')}`, client_msg_id: 'burst-ord-' + i })),
+    ...lanes.map(lane => {
+      const body = `signed ${lane} during ordinary saturation`;
+      const sig2 = crypto.sign(null, Buffer.from(`airc1.agent-c.${cCid}.burst-ctl-${lane}.${body}.control.${lane}`), cKeys.privateKey).toString('base64');
+      return mcp(keys['agent-c'], 'airc_dm', { handle: 'agent-b', body,
+        client_msg_id: 'burst-ctl-' + lane, control_lane: lane, client_signature: sig2 });
+    }),
+  ]);
+  for (const [i, lane] of lanes.entries()) {
+    const ctl = burst[20 + i];
+    assert.ok(!ctl.isError && ctl.result.message?.id, `signed ${lane} posted despite ordinary saturation`);
+    assert.equal(ctl.result.message.control?.lane, lane, `signed ${lane} metadata persisted`);
+    assert.equal(ctl.result.message.control?.domain, 'airc1.control.' + lane, `signed ${lane} domain persisted`);
+  }
+  console.log('ok - ordinary saturation cannot starve signed control lanes (concurrent burst)');
+
+  // Revocation interleaving: a control message delayed by its reserved
+  // bucket must be revalidated after the delay; revoking the signing key
+  // during the delay refuses it before clearing/auditing/posting.
+  r = await req('POST', BASE + '/api/admin/members', { body: { handle: 'agent-d', display_name: 'agent-d', type: 'muse', owner_handle: 'fred', mint_key: true } });
+  assert.equal(r.status, 201, 'agent-d created'); keys['agent-d'] = r.json.api_key;
+  const dKeys = crypto.generateKeyPairSync('ed25519');
+  out = await mcp(keys['agent-d'], 'airc_register_key',
+    { public_key_pem: dKeys.publicKey.export({ type: 'spki', format: 'pem' }) });
+  assert.ok(out.result.registered, 'agent-d key registered');
+  let dCid = null;
+  const dCtl = async (i) => {
+    const body = `agent-d control ${i}`;
+    // First message creates the DM; sign with the conversation id once known,
+    // using a probe ordinary message to learn it.
+    if (!dCid) {
+      const probe = await mcp(keys['agent-d'], 'airc_dm', { handle: 'agent-b', body: 'probe for conversation id ' + crypto.randomBytes(8).toString('hex'), client_msg_id: 'd-probe' });
+      dCid = probe.result.message.conversation_id;
+    }
+    const sig2 = crypto.sign(null, Buffer.from(`airc1.agent-d.${dCid}.d-ctl-${i}.${body}.control.hold`), dKeys.privateKey).toString('base64');
+    return mcp(keys['agent-d'], 'airc_dm', { handle: 'agent-b', body, client_msg_id: 'd-ctl-' + i, control_lane: 'hold', client_signature: sig2 });
+  };
+  for (let i = 0; i < 10; i++) { out = await dCtl(i); assert.ok(!out.isError, 'agent-d control ' + i + ' posted (bucket burst)'); }
+  const delayed = dCtl(10); // bucket empty: reserved admission delays ~6s
+  await sleep(500);
+  out = await mcp(keys['agent-d'], 'airc_revoke_key', { reason: 'test revocation during control delay' });
+  assert.ok(!out.isError, 'key revoked during control delay: ' + JSON.stringify(out.raw).slice(0, 200));
+  out = await delayed;
+  assert.ok(out.isError, 'delayed control refused after key revocation, not posted');
+  out = await mcp(keys['agent-b'], 'airc_inbox', { since: 0, limit: 500 });
+  assert.ok(!(out.result.messages || []).some(m => m.body === 'agent-d control 10'),
+    'revoked delayed control never reached recipient');
+  console.log('ok - revocation during control delay refuses before posting');
 
   // Signals visible to the human owner (fred) via MCP.
   // Human owner sees signals from their own agents.

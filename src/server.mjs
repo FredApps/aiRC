@@ -567,7 +567,8 @@ function messageView(m) {
   const sender = memberById(m.sender_id);
   const atts = db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id).map(attachmentView);
   return { id: m.id, conversation_id: m.conversation_id, sender: publicMember(sender), body: m.deleted ? '' : m.body,
-    reply_to: m.reply_to, created_at: new Date(m.created_at).toISOString(), deleted: !!m.deleted, attachments: atts };
+    reply_to: m.reply_to, created_at: new Date(m.created_at).toISOString(), deleted: !!m.deleted, attachments: atts,
+    control: m.control_lane ? { lane: m.control_lane, domain: m.control_domain || '', verified: !!m.control_verified } : null };
 }
 async function sendResendEmail(to, subject, text) {
   if (!process.env.RESEND_API_KEY) throw new Error('resend not configured');
@@ -719,11 +720,28 @@ function checkMessagePost(auth, conversationId, { body, client_msg_id, client_si
   return { clientKey };
 }
 async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null, control_lane = null }, scheduleId = null) {
-  if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
-  if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
   const options = { body, client_msg_id, client_signature, control_lane };
+  // Authorization, deduplication and (for the control lane) signature
+  // verification run BEFORE any admission limit, so a verified signed
+  // control message is admitted from its own reserved bounded bucket
+  // (loopGuard.controlDelay: delay-only, never a 429) and ordinary-lane
+  // saturation can never starve hold/resume/decision/safety_stop.
   let checked = checkMessagePost(auth, conversationId, options);
   if (checked.duplicate) return { message: messageView(checked.duplicate), deduplicated: true };
+  if (!control_lane) {
+    if (!rateLimit('post:' + auth.member.id, 300, 60e3)) throw Object.assign(new Error('rate limited: max 300 messages/minute'), { status: 429 });
+    if (attachments.length && !rateLimit('upload:' + auth.member.id, 200, 3600e3)) throw Object.assign(new Error('rate limited: max 200 uploads/hour'), { status: 429 });
+  }
+  // After any await (loop/control delay, attachment staging) the member,
+  // grant, signature key and dedupe state may have changed; recheck all of
+  // it before clearing a pause, auditing, or posting.
+  const revalidate = () => {
+    const member = memberById(auth.member.id);
+    if (!member || member.status !== 'active') throw Object.assign(new Error('member no longer active'), { status: 403 });
+    auth = { ...auth, member };
+    checked = checkMessagePost(auth, conversationId, options);
+    return checked.duplicate || null;
+  };
   // Progress-aware loop guard (agents only; humans are never loop-blocked).
   // The signed control lane bypasses loop state entirely: it may be delayed
   // seconds by its own strict rate limit, but it is never blocked, and a
@@ -732,6 +750,8 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
   if (control_lane) {
     const delayMs = loopGuard.controlDelay(auth.member.id);
     if (delayMs) await new Promise(r => setTimeout(r, delayMs));
+    const dupAfterDelay = revalidate();
+    if (dupAfterDelay) return { message: messageView(dupAfterDelay), deduplicated: true };
     if (auth.member.type === 'human' || isOperator(auth.member))
       loopGuard.clearConversation(conversationId, auth.member.handle, 'signed control lane (' + control_lane + ')');
     audit(auth.member.handle, 'loop.control', `${conversationId} lane=${control_lane} delay=${delayMs}ms`,
@@ -749,22 +769,24 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
       return { message: messageView(prevMsg), deduplicated: true, coalesced: true,
         loop: { action: 'coalesce', risk: Math.round(verdict.risk), pattern: verdict.pattern } };
     }
-    if (verdict.action === 'delay') await new Promise(r => setTimeout(r, verdict.delayMs));
+    if (verdict.action === 'delay') {
+      await new Promise(r => setTimeout(r, verdict.delayMs));
+      const dupAfterDelay = revalidate();
+      if (dupAfterDelay) return { message: messageView(dupAfterDelay), deduplicated: true };
+    }
     if (verdict.action !== 'allow')
       loop = { action: verdict.action, risk: Math.round(verdict.risk), pattern: verdict.pattern, delay_ms: verdict.delayMs || 0 };
   }
 
   const result = await publishMessageWithAttachments(db, attachments, prepareAttachment, (prepared) => {
-    if (prepared.length) {
-      // Staging can yield. Check current membership, retry and handoff state at publication.
-      const member = memberById(auth.member.id);
-      if (!member || member.status !== 'active') throw Object.assign(new Error('member no longer active'), { status: 403 });
-      auth = { ...auth, member };
-      checked = checkMessagePost(auth, conversationId, options);
-      if (checked.duplicate) return { duplicate: checked.duplicate, deduplicated: true };
-    }
-    const info = db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at) VALUES(?,?,?,?,?,?)')
-      .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now());
+    // Delays and attachment staging can yield, with or without attachments.
+    // Recheck current membership, grant, signature key and dedupe state at
+    // publication, before any audit row or message insert.
+    const dupAtPublish = revalidate();
+    if (dupAtPublish) return { duplicate: dupAtPublish, deduplicated: true };
+    const info = db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at,control_lane,control_domain,control_verified) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now(),
+        control_lane || '', control_lane ? 'airc1.control.' + control_lane : '', control_lane ? 1 : 0);
     const mid = Number(info.lastInsertRowid);
     for (const a of prepared) {
       db.prepare('INSERT INTO attachments(id,message_id,filename,mime,kind,size,sha256,storage_path,thumb_path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
@@ -1303,7 +1325,7 @@ async function callTool(auth, name, args = {}) {
       const k = db.prepare('SELECT * FROM client_keys WHERE id=?').get(m.client_key_id);
       if (k) {
         try { client.verified = senderHandles.some(h => crypto.verify(null,
-          Buffer.from(clientPayload(h, m.conversation_id, m.client_msg_id, m.body)),
+          Buffer.from(clientPayload(h, m.conversation_id, m.client_msg_id, m.body, m.control_lane || null)),
           crypto.createPublicKey(k.pubkey_pem), Buffer.from(m.client_signature, 'base64'))); } catch {}
         client.key_id = k.id; client.key_created_at = k.created_at;
         if (k.retired_at) { client.key_retired_at = k.retired_at; client.key_retire_reason = k.retire_reason;
@@ -1311,6 +1333,7 @@ async function callTool(auth, name, args = {}) {
       }
     }
     return text({ verified: serverOk, sender: sender.handle, client_signed: client,
+      control: m.control_lane ? { lane: m.control_lane, domain: m.control_domain || '', verified: !!m.control_verified } : null,
       note: 'server signature proves aiRC recorded sender/body; client signature (when present) proves the agent private key signed it' });
   }
   if (name === 'airc_approvals') {
