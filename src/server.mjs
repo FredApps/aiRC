@@ -591,6 +591,8 @@ async function sendResendEmail(to, subject, text) {
     }
     throw error;
   }
+  // Provider message id, for matching an accepted send to a mailbox receipt.
+  try { return (await r.json())?.id || null; } catch { return null; }
 }
 async function sendDoorbellEmail(to, subject, text) {
   if (process.env.RESEND_API_KEY) return sendResendEmail(to, subject, text);
@@ -705,7 +707,7 @@ const enqueueDoorbell = createDoorbellQueue({
     if (result.sent) {
       // Provider accepted the email; that is not proof of delivery.
       db.prepare('UPDATE members SET doorbell_status=? WHERE id=?').run('provider-accepted ' + new Date().toISOString(), member.id);
-      audit(member.handle, 'doorbell.sent', `${result.count} message(s)`);
+      audit(member.handle, 'doorbell.sent', `${result.count} message(s)${result.providerId ? ' provider=' + result.providerId : ''}`);
     } else {
       const reason = String(result.error?.message ?? result.error).slice(0, 120);
       db.prepare('UPDATE members SET doorbell_status=? WHERE id=?')

@@ -129,7 +129,7 @@ export function createDoorbellQueue({
       }
       let result = { sent: true, count: targets.length + batchOverflow };
       try {
-        await deliver(targets, batchOverflow, recipientId);
+        result.providerId = await deliver(targets, batchOverflow, recipientId);
       } catch (error) {
         state.attempts += 1;
         const terminal = state.attempts >= maxAttempts;
