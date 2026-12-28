@@ -2446,7 +2446,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         return send(res, 200, result, NO_STORE);
       }
       const result = workflows.act(auth.member, body);
-      if (['member', 'mcpGrant', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign'].includes(body.action))
+      if (['member', 'mcpGrant', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign', 'delete'].includes(body.action))
         audit(auth.member.handle, 'workflow.' + body.action, '', { target: body.workflow,
           metadata: { agent: body.agent, handle: body.handle, role: body.role, task: body.task,
             scope: body.scope, root: body.root, create: body.create } });

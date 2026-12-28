@@ -229,6 +229,20 @@ export function createWorkflows({ db, areFriends, memberById }) {
       if (!allowed) fail(403, 'Insufficient workflow permissions');
     }
 
+    if (action === 'delete') {
+      // Owner-only (the non-owner gate above already refused everyone else).
+      // Remove every row the workflow owns, tasks included, in FK order.
+      sql(`DELETE FROM workflow_offers WHERE task_id IN
+        (SELECT task_id FROM workflow_tasks WHERE workflow_id=?)`).run(w.id);
+      sql('DELETE FROM workflow_mcp_grants WHERE workflow_id=?').run(w.id);
+      sql('DELETE FROM workflow_agents WHERE workflow_id=?').run(w.id);
+      sql('DELETE FROM workflow_members WHERE workflow_id=?').run(w.id);
+      sql('DELETE FROM workflow_tasks WHERE workflow_id=?').run(w.id);
+      for (const tid of tasks.keys()) sql('DELETE FROM tasks WHERE id=?').run(tid);
+      sql('DELETE FROM workflows WHERE id=?').run(w.id);
+      return { deleted: w.id };
+    }
+
     if (action === 'member') {
       if (!['collaborator','viewer','remove'].includes(body.role)) fail(400, 'Invalid role');
       const m = byHandle(body.handle);

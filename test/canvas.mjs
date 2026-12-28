@@ -267,3 +267,22 @@ test('machine reporting cannot access MCP or Canvas and remains private to the o
   assert.deepEqual(events.map(e => e.action), ['bridge.pair','bridge.rotate','bridge.revoke']);
   assert.doesNotMatch(JSON.stringify(events), /airc_bridge_|Private laptop|claude-sonnet/);
 });
+
+test('owner can delete a workflow; collaborators cannot; page offers help and delete', async t => {
+  const { base, anna, bob, canvas } = await fixture(t);
+  const page = await (await fetch(base + '/canvas', { headers: anna })).text();
+  assert.ok(page.includes('id="cvHelp"'), 'help button present');
+  assert.ok(page.includes('id="cvDelete"'), 'delete button present');
+  assert.ok(page.includes('Canvas help'), 'help dialog content present');
+  const { id: workflow } = await canvas(anna, { action: 'create', title: 'Disposable' });
+  const act = (user, action, fields, status) => canvas(user, { workflow, action, ...fields }, status);
+  const { id: task } = await act(anna, 'task', { title: 'Doomed' });
+  await act(anna, 'member', { handle: 'bob', role: 'collaborator' });
+  await act(bob, 'delete', {}, 403);
+  assert.equal((await canvas(anna)).workflows.length, 1, 'collaborator delete refused, workflow intact');
+  const result = await act(anna, 'delete', {});
+  assert.equal(result.deleted, workflow);
+  assert.deepEqual((await canvas(anna)).workflows, [], 'owner delete removes workflow');
+  assert.deepEqual((await canvas(bob)).workflows, [], 'deleted workflow gone for collaborators too');
+  await act(anna, 'delete', {}, 404);
+});
