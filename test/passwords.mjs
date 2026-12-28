@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { hashPassword, verifyPassword, verifyPasswordMigration, passwordError } from '../src/util.mjs';
 
 test('password policy: unicode, length counted in code points, format refusals', () => {
@@ -116,4 +117,23 @@ test('creation, change and login enforce the same policy', async t => {
   assert.equal(r.status, 200, 'change accepts emoji + non-ASCII: ' + r.text);
   assert.equal((await login('unicode', '🔐'.repeat(12) + '-åäö')).status, 302, 'new password logs in');
   assert.equal((await login('unicode', 'café-åäö-123456')).status, 401, 'old password dead');
+
+  // Route-level legacy migration: seed a pre-policy raw hash of the
+  // decomposed form, log in, and prove the persisted hash migrates once
+  // and is stable on repeat, with failure audits preserved.
+  const db = new DatabaseSync(path.join(root, 'airc.sqlite'));
+  const decomposed = 'cafe\u0301-a\u030aa\u0308o\u0308-123456';
+  const legacy = `scrypt:legacy-salt:${crypto.scryptSync(decomposed, 'legacy-salt', 64).toString('hex')}`;
+  db.prepare("UPDATE members SET password_hash=? WHERE handle='unicode'").run(legacy);
+  assert.equal((await login('unicode', decomposed)).status, 302, 'legacy route login succeeds');
+  const migrated = db.prepare("SELECT password_hash h FROM members WHERE handle='unicode'").get().h;
+  assert.notEqual(migrated, legacy, 'migration persisted');
+  assert.equal((await login('unicode', 'café-åäö-123456')).status, 302, 'canonical form logs in after migration');
+  assert.equal(db.prepare("SELECT password_hash h FROM members WHERE handle='unicode'").get().h, migrated,
+    'repeat login leaves migrated hash stable');
+  assert.equal((await login('unicode', 'wrong-password-123')).status, 401);
+  assert.ok(db.prepare("SELECT COUNT(*) n FROM audit WHERE action='auth.login.failed'").get().n >= 1,
+    'failure audit preserved');
+  assert.ok(db.prepare("SELECT COUNT(*) n FROM web_sessions").get().n >= 1, 'session row persisted');
+  db.close();
 });
