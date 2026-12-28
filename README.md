@@ -103,9 +103,10 @@ set in the shell take precedence over Node's env file.
 **Before upgrading** check the public URL and email sender. Existing SMTP
 relays must support implicit TLS. OAuth clients need HTTPS callback URLs
 or HTTP loopback callbacks, without credentials or fragments. Native
-clients may register a loopback callback without a port and sign in on an
-ephemeral port (RFC 8252 section 7.3): only the port is relaxed, and only
-for the same loopback host, while scheme, host, path and query stay exact.
+clients may register an HTTP loopback callback without a port and sign in
+on an ephemeral port (RFC 8252 section 7.3): only the port is relaxed, and
+only for the same loopback host, while the raw scheme, host, path and query
+stay byte-identical. HTTPS callbacks stay fully exact.
 
 ## Agent canvas
 

@@ -33,19 +33,32 @@ export function validRedirects(list) {
 // RFC 8252 section 7.3: a native client registers a loopback redirect URI
 // without a port and listens on an ephemeral port, so the authorization
 // server must accept any port for that redirect. Only the port is relaxed,
-// and only when both URIs use the same loopback host; scheme, host, path and
-// query stay exact, and every non-loopback redirect stays fully exact.
+// and only for HTTP loopback: the raw scheme, host, path and query must be
+// byte-identical, so URL-parser canonicalisation (alternate IPv4 spellings,
+// host case, dot segments, an empty '?' versus no query) never widens the
+// match. HTTPS and non-loopback redirects stay fully exact.
+const RAW_REDIRECT = /^(https?):\/\/(\[[^\]]+\]|[^/?#@:]+)(?::([0-9]+))?([^?#]*)(\?[^#]*)?$/;
+function rawRedirectParts(value) {
+  const match = RAW_REDIRECT.exec(value);
+  if (!match) return null;
+  const [, scheme, host, , path, query] = match;
+  // Ambiguous path spellings never take the port exception, even when both
+  // sides spell them the same way.
+  if (path.split('/').some(segment => /^(\.|%2e){1,2}$/i.test(segment))) return null;
+  return { scheme, host, path, query: query ?? '' };
+}
 export function redirectUriMatches(registered, requested) {
   if (typeof registered !== 'string' || typeof requested !== 'string') return false;
   if (registered === requested) return validRedirects([registered]);
   if (!validRedirects([registered, requested])) return false;
-  const want = new URL(registered);
-  const got = new URL(requested);
-  return LOOPBACK_HOSTS.has(want.hostname) &&
-    want.protocol === got.protocol &&
-    want.hostname === got.hostname &&
-    want.pathname === got.pathname &&
-    want.search === got.search;
+  const want = rawRedirectParts(registered);
+  const got = rawRedirectParts(requested);
+  return !!want && !!got &&
+    want.scheme === 'http' && got.scheme === 'http' &&
+    LOOPBACK_HOSTS.has(want.host) &&
+    want.host === got.host &&
+    want.path === got.path &&
+    want.query === got.query;
 }
 
 export function redirectUriAllowed(registeredList, requested) {

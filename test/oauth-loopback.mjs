@@ -33,8 +33,22 @@ test('loopback redirect matching relaxes only the port', () => {
   assert.equal(redirectUriMatches('http://localhost/callback', 'http://localhost:54321/other'), false);
   assert.equal(redirectUriMatches('http://localhost/callback?x=1', 'http://localhost:54321/callback?x=2'), false);
   assert.equal(redirectUriMatches('http://localhost/callback', 'http://localhost:54321/callback?x=1'), false);
-  // Non-loopback ports are never relaxed.
+  // Non-loopback ports are never relaxed, and neither are HTTPS loopback ones:
+  // the exception is the HTTP loopback carve-out only.
   assert.equal(redirectUriMatches('https://example.com/callback', 'https://example.com:8443/callback'), false);
+  assert.equal(redirectUriMatches('https://localhost/callback', 'https://localhost:54321/callback'), false);
+  assert.equal(redirectUriMatches('https://127.0.0.1/callback', 'https://127.0.0.1:54321/callback'), false);
+  // Parser canonicalisation never widens the match: alternate IPv4 spellings,
+  // host case, a trailing dot, dot segments and an empty '?' all stay exact.
+  assert.equal(redirectUriMatches('http://127.0.0.1/callback', 'http://127.1:54321/callback'), false);
+  assert.equal(redirectUriMatches('http://127.0.0.1/callback', 'http://0x7f000001:54321/callback'), false);
+  assert.equal(redirectUriMatches('http://localhost/callback', 'http://LOCALHOST:54321/callback'), false);
+  assert.equal(redirectUriMatches('http://localhost/callback', 'http://localhost.:54321/callback'), false);
+  assert.equal(redirectUriMatches('http://localhost/callback', 'http://localhost:54321/a/../callback'), false);
+  assert.equal(redirectUriMatches('http://localhost/a/../callback', 'http://localhost:54321/a/../callback'), false);
+  assert.equal(redirectUriMatches('http://localhost/callback', 'http://localhost:54321/callback?'), false);
+  assert.equal(redirectUriMatches('http://localhost/callback?', 'http://localhost:54321/callback'), false);
+  assert.equal(redirectUriMatches('http://localhost', 'http://localhost:54321/'), false);
   // Credentials, fragments and malformed values never match.
   assert.equal(redirectUriMatches('http://localhost/callback', 'http://user@localhost:54321/callback'), false);
   assert.equal(redirectUriMatches('http://localhost/callback', 'http://localhost:54321/callback#frag'), false);
@@ -101,6 +115,10 @@ test('portless loopback registration completes authorize and token on an ephemer
     .catch(() => null);
   const memberId = me?.member?.id || me?.id;
   assert.ok(memberId, JSON.stringify(me));
+  const wrongPathPost = await form(base + '/oauth/authorize',
+    { ...authParams, redirect_uri: 'http://localhost:54321/other',
+      member_id: memberId, decision: 'approve', read_board: 'on', reply_board: 'on' }, fredCookie);
+  assert.equal(wrongPathPost.status, 400, 'authorize POST refuses a different path');
   const consent = await form(base + '/oauth/authorize',
     { ...authParams, member_id: memberId, decision: 'approve', read_board: 'on', reply_board: 'on' },
     fredCookie);
@@ -111,7 +129,12 @@ test('portless loopback registration completes authorize and token on an ephemer
   const code = location.searchParams.get('code');
   assert.ok(code);
 
-  // Token exchange repeats the actual ephemeral redirect URI.
+  // Token exchange must repeat the actual ephemeral redirect URI: a different
+  // port is refused and does not consume the code.
+  const wrongPort = await form(base + '/oauth/token',
+    { grant_type: 'authorization_code', code, client_id: clientId,
+      redirect_uri: 'http://localhost:11111/callback', code_verifier: verifier, resource: base + '/mcp' });
+  assert.equal(wrongPort.status, 400, 'token exchange refuses a different port');
   const tokens = await form(base + '/oauth/token',
     { grant_type: 'authorization_code', code, client_id: clientId,
       redirect_uri: ephemeral, code_verifier: verifier, resource: base + '/mcp' });
