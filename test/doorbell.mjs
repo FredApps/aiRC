@@ -399,3 +399,74 @@ test('retained-target success consumes the discarded range, new arrivals keep th
   assert.deepEqual(deliveries.at(-1), [2], 'retained target carried the wake');
   assert.equal(rows.has('dot'), false, 'discarded range consumed, no orphan row');
 });
+
+test('bounded scan continuation reaches later eligible pages across restarts', async () => {
+  const rows = new Map();
+  const store = {
+    loadAll: () => [...rows].map(([recipientId, row]) => ({ recipientId, ...row })),
+    save: (id, row) => rows.set(id, row),
+    clear: (id) => rows.delete(id),
+  };
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const permitted = new Set([1, 2500]);
+  const make = () => createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2, store,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    resolveRecipient: () => null,
+    scanEligible: (member, min, max) => {
+      // Ten 200-id pages per pass, eligible only on a later page.
+      const end = Math.min(max, min + 1999);
+      const out = [];
+      for (let id = min; id <= end; id++) if (permitted.has(id)) out.push({ member, message: id });
+      return { targets: out, nextMin: end + 1, exhausted: end >= max };
+    },
+    deliver: async (targets) => deliveries.push(targets.map(t => t.message)),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  let enqueue = make();
+  enqueue('dot', 'dm', 1);
+  await new Promise(r => setImmediate(r));
+  for (let i = 2; i <= 2600; i++) enqueue('dot', 'dm', i);
+  for (let i = 2; i <= 2600; i++) if (i !== 2500) permitted.delete(i);
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  // Restart mid-continuation: durable range-only row must resume scanning.
+  timers.clear();
+  enqueue = make();
+  for (let step = 0; step < 5 && deliveries.length < 2; step++) {
+    time += 20;
+    for (const [h, t] of [...timers]) if (t.deadline <= time) { timers.delete(h); t.fn(); }
+    await new Promise(r => setImmediate(r));
+  }
+  assert.deepEqual(deliveries.at(-1), [2500], 'later-page eligible wake delivered after restart');
+});
+
+test('empty deleted tail scan is exhausted, not a no-progress loop', async () => {
+  let time = 0; const timers = new Map(); const deliveries = []; let scans = 0;
+  const permitted = new Set([1]);
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    resolveRecipient: () => null,
+    scanEligible: (member, min, max) => {
+      scans += 1;
+      return { targets: [], nextMin: min, exhausted: false }; // broken no-progress cursor
+    },
+    deliver: async (targets) => deliveries.push(targets.map(t => t.message)),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'dm', 1);
+  await new Promise(r => setImmediate(r));
+  for (let i = 2; i <= 130; i++) enqueue('dot', 'dm', i);
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  time += 60_000;
+  for (const [h, t] of [...timers]) if (t.deadline <= time) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.equal(scans, 1, 'no repeated no-progress scans');
+  assert.equal(deliveries.length, 1);
+});

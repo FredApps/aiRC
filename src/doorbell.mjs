@@ -87,7 +87,7 @@ export function createDoorbellQueue({
         state.timer = null;
         schedule(recipientId, state);
       }, Math.min(delay, 2_147_483_647));
-    } else if (state.pendingIds.length || state.overflowIds.length || state.overflow) {
+    } else if (state.pendingIds.length || state.overflowIds.length || state.overflow || state.discardedMin) {
       void flush(recipientId, state);
     } else if (!state.dirty) {
       recipients.delete(recipientId);
@@ -148,10 +148,16 @@ export function createDoorbellQueue({
         if (!targets.length && !Array.isArray(scan) && !scan.exhausted) {
           // Safe continuation: advance the watermark past the scanned
           // prefix and reschedule, bounding synchronous scan work.
-          state.discardedMin = scan.nextMin;
+          if (!(scan.nextMin > state.discardedMin)) {
+            // No-progress cursor: treat as exhausted rather than looping.
+            state.discardedMin = 0; state.discardedMax = 0;
+          } else {
+            state.discardedMin = scan.nextMin;
+          }
           state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
           state.inFlightDiscardedMin = 0; state.inFlightDiscardedMax = 0;
-          state.nextAttempt = now();
+          // Positive timer yield per continuation, never a synchronous loop.
+          state.nextAttempt = now() + 10;
           persist(recipientId, state);
           return;
         }

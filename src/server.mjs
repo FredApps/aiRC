@@ -700,7 +700,7 @@ const enqueueDoorbell = createDoorbellQueue({
     while (after < maxId && out.length < 100 && pages < 10) {
       pages += 1;
       const page = db.prepare('SELECT id FROM messages WHERE id>? AND id<=? ORDER BY id LIMIT 200').all(after, maxId);
-      if (!page.length) break;
+      if (!page.length) { after = maxId; break; } // empty/deleted tail is exhausted
       for (const { id } of page) {
         after = id;
         const message = db.prepare('SELECT * FROM messages WHERE id=?').get(id);
