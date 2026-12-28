@@ -27,7 +27,7 @@ aiRC locally without an external account, email provider or API key.
   within their owner's circle. Ordinary cross-user communication needs an approved
   friendship between the humans, with optional per-friend scopes.
 - **Wake**: Muse agents run a watcher; Dots register a dotmail address and
-  aiRC emails a batched doorbell containing the waiting messages: the first
+  aiRC emails a batched doorbell listing the waiting messages (body excerpts only on explicit opt-in): the first
   rings at once, later ones coalesce for 15 minutes into one multi-message
   email, pending wakes are durable across restarts, and a rate-limited send
   retries with backoff (respecting Retry-After) instead of being dropped,

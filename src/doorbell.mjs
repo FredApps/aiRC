@@ -15,7 +15,7 @@
 // final pending wake is therefore never dropped by coalescing or by a
 // transient provider limit.
 export const DOORBELL_COOLDOWN_MS = 15 * 60_000;
-export const DOORBELL_MAX_PENDING = 100;
+export const DOORBELL_MAX_PENDING = 1000;
 export const DOORBELL_MAX_ATTEMPTS = 8;
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_CAP_MS = 30 * 60_000;
@@ -28,22 +28,26 @@ export function createDoorbellQueue({
   random = Math.random,
   cooldown = DOORBELL_COOLDOWN_MS,
   maxAttempts = DOORBELL_MAX_ATTEMPTS,
+  maxPending = DOORBELL_MAX_PENDING,
 }) {
   const recipients = new Map();
 
   function persist(recipientId, state) {
     if (!store) return;
     try {
-      if (!state.pendingIds.length && !state.overflow) store.clear(recipientId);
+      const ids = [...new Set([...(state.inFlightIds || []), ...state.pendingIds])];
+      const overflow = (state.inFlightOverflow || 0) + state.overflow;
+      if (!ids.length && !overflow && !state.terminalState) store.clear(recipientId);
       else store.save(recipientId, {
-        messageIds: [...state.pendingIds], overflow: state.overflow,
+        messageIds: ids, overflow,
         attempts: state.attempts, nextAttempt: state.nextAttempt,
+        state: state.terminalState || 'pending', lastError: state.lastError || '',
       });
     } catch (error) { onError(error); }
   }
 
   function schedule(recipientId, state) {
-    if (state.inFlight || state.timer) return;
+    if (state.inFlight || state.timer || state.terminalState) return;
     const delay = state.nextAttempt - now();
     if (!state.pendingIds.length && !state.overflow && delay <= 0) { recipients.delete(recipientId); return; }
     if (delay > 0) {
@@ -60,8 +64,9 @@ export function createDoorbellQueue({
 
   function backoffMs(attempts, error) {
     const retryAfter = Number(error?.retryAfterMs);
+    // A provider Retry-After is a minimum delay, never capped below it.
     const base = Number.isFinite(retryAfter) && retryAfter > 0
-      ? Math.min(retryAfter, BACKOFF_CAP_MS)
+      ? retryAfter
       : Math.min(BACKOFF_BASE_MS * 2 ** (attempts - 1), BACKOFF_CAP_MS);
     return base + Math.floor(random() * Math.min(30_000, base / 4));
   }
@@ -72,43 +77,61 @@ export function createDoorbellQueue({
     state.pendingIds = [];
     state.overflow = 0;
     state.inFlight = true;
+    state.inFlightIds = batchIds;
+    state.inFlightOverflow = batchOverflow;
+    // Durable before the provider call: a crash mid-send resumes the whole
+    // batch (at-least-once) instead of losing the original wake.
+    persist(recipientId, state);
     try {
       const targets = [];
       for (const messageId of batchIds) {
         const target = resolve(recipientId, messageId);
         if (target) targets.push(target);
       }
-      if (!targets.length) {
+      if (!targets.length && !batchOverflow) {
         // Everything pending was read, deleted or revoked meanwhile.
         state.attempts = 0;
+        state.inFlightIds = []; state.inFlightOverflow = 0;
         persist(recipientId, state);
         return;
       }
       let result = { sent: true, count: targets.length + batchOverflow };
       try {
-        await deliver(targets, batchOverflow);
+        await deliver(targets, batchOverflow, recipientId);
       } catch (error) {
         state.attempts += 1;
         const terminal = state.attempts >= maxAttempts;
         result = { sent: false, error, count: targets.length + batchOverflow,
           attempts: state.attempts, terminal };
+        state.lastError = String(error?.message ?? error).slice(0, 200);
         if (terminal) {
-          state.attempts = 0;
+          // Dead-letter durably before reporting, so a crash cannot lose
+          // both the wake and the terminal record.
+          state.terminalState = 'terminal';
+          state.pendingIds = [...batchIds, ...state.pendingIds];
+          state.overflow += batchOverflow;
           state.nextAttempt = now() + cooldown;
         } else {
           // Keep the whole batch pending; newer arrivals join it.
-          state.pendingIds = [...batchIds, ...state.pendingIds].slice(0, DOORBELL_MAX_PENDING);
+          state.pendingIds = [...batchIds, ...state.pendingIds];
           state.overflow += batchOverflow;
           state.nextAttempt = now() + backoffMs(state.attempts, error);
         }
       }
       if (result.sent) {
         state.attempts = 0;
+        state.lastError = '';
         state.nextAttempt = now() + cooldown;
       }
+      state.inFlightIds = []; state.inFlightOverflow = 0;
       persist(recipientId, state);
       // Reporting failures must not cause a successfully sent email to retry.
-      report(targets, result);
+      report(targets, result, recipientId);
+      if (result.terminal) {
+        state.terminalState = 'terminal-reported';
+        state.attempts = 0;
+        persist(recipientId, state);
+      }
     } catch (error) {
       onError(error);
     } finally {
@@ -120,7 +143,7 @@ export function createDoorbellQueue({
   function stateFor(recipientId) {
     let state = recipients.get(recipientId);
     if (!state) {
-      state = { pendingIds: [], overflow: 0, attempts: 0, nextAttempt: now(),
+      state = { pendingIds: [], overflow: 0, attempts: 0, nextAttempt: now(), inFlightIds: [], inFlightOverflow: 0, terminalState: '', lastError: '',
         inFlight: false, timer: null };
       recipients.set(recipientId, state);
     }
@@ -132,10 +155,25 @@ export function createDoorbellQueue({
     try {
       for (const row of store.loadAll()) {
         const state = stateFor(row.recipientId);
-        state.pendingIds = [...row.messageIds].slice(0, DOORBELL_MAX_PENDING);
+        state.pendingIds = [...row.messageIds];
         state.overflow = row.overflow || 0;
         state.attempts = row.attempts || 0;
         state.nextAttempt = row.nextAttempt || now();
+        state.lastError = row.lastError || '';
+        if (row.state === 'terminal' || row.state === 'terminal-reported') {
+          state.terminalState = row.state;
+          if (row.state === 'terminal') {
+            // Crashed between dead-lettering and reporting: report now.
+            const targets = state.pendingIds.map(id => resolve(row.recipientId, id)).filter(Boolean);
+            if (targets.length) report(targets, { sent: false, terminal: true,
+              attempts: state.attempts, count: targets.length + state.overflow,
+              error: new Error(state.lastError || 'doorbell terminal failure') });
+            state.terminalState = 'terminal-reported';
+            state.attempts = 0;
+            persist(row.recipientId, state);
+          }
+          continue;
+        }
         schedule(row.recipientId, state);
       }
     } catch (error) { onError(error); }
@@ -143,8 +181,15 @@ export function createDoorbellQueue({
 
   return (recipientId, conversationId, messageId) => {
     const state = stateFor(recipientId);
-    if (!state.pendingIds.includes(messageId)) {
-      if (state.pendingIds.length < DOORBELL_MAX_PENDING) state.pendingIds.push(messageId);
+    if (state.terminalState) {
+      // A new arrival revives the dead-lettered batch for one more cycle;
+      // eligibility is rechecked at send time as usual.
+      state.terminalState = '';
+      state.attempts = 0;
+      state.nextAttempt = Math.min(state.nextAttempt, now());
+    }
+    if (!state.pendingIds.includes(messageId) && !(state.inFlightIds || []).includes(messageId)) {
+      if (state.pendingIds.length + (state.inFlightIds || []).length < maxPending) state.pendingIds.push(messageId);
       else state.overflow += 1;
     }
     persist(recipientId, state);

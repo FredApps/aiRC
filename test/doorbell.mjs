@@ -141,3 +141,83 @@ test('arrivals while a send is in flight join the next batch without overlapping
   await f.advance(delay);
   assert.deepEqual(f.deliveries.at(-1), ['dot', [2], 0, 2 * delay + 1]);
 });
+
+test('in-flight batch stays durable during the provider send (crash resumes it)', async () => {
+  const rows = new Map();
+  const store = {
+    loadAll: () => [...rows].map(([recipientId, row]) => ({ recipientId, ...row })),
+    save: (id, row) => rows.set(id, row),
+    clear: (id) => rows.delete(id),
+  };
+  let release;
+  const f = fixture(() => new Promise(resolve => { release = resolve; }), () => {}, store);
+  f.push('dot', 'room', 1);
+  await f.advance(0);
+  f.push('dot', 'room', 2);
+  assert.deepEqual(rows.get('dot').messageIds, [1, 2],
+    'in-flight and newer pending IDs persist together');
+  release();
+  await f.advance(0);
+  assert.deepEqual(rows.get('dot').messageIds, [2]);
+});
+
+test('overflow beyond the pending cap still wakes when retained IDs become ineligible', async () => {
+  const rows = new Map();
+  const store = {
+    loadAll: () => [...rows].map(([recipientId, row]) => ({ recipientId, ...row })),
+    save: (id, row) => rows.set(id, row),
+    clear: (id) => rows.delete(id),
+  };
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const permitted = new Set([1, 2, 3]);
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, store, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    deliver: async (targets, overflow) => deliveries.push([targets.map(t => t.message), overflow, time]),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'room', 1);
+  await new Promise(r => setImmediate(r));
+  enqueue('dot', 'room', 2);
+  enqueue('dot', 'room', 3);
+  enqueue('dot', 'room', 4); // overflow: only the count is retained
+  permitted.delete(2); permitted.delete(3); // retained IDs read/revoked; overflow still unread
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(deliveries.at(-1), [[], 1, delay + 1],
+    'generic overflow wake fires instead of clearing silently');
+});
+
+test('a long provider Retry-After is respected as a minimum, never capped below it', async () => {
+  let calls = 0;
+  const f = fixture(async () => {
+    calls += 1;
+    if (calls === 1) { const e = new Error('resend 429'); e.retryAfterMs = 2 * 60 * 60_000; throw e; }
+  });
+  f.push('dot', 'room', 1);
+  await f.advance(0);
+  await f.advance(31 * 60_000);
+  assert.equal(calls, 1, 'no send before the provider-requested delay');
+  await f.advance(2 * 60 * 60_000);
+  assert.equal(calls, 2);
+});
+
+test('terminal failure is dead-lettered durably before it is reported', async () => {
+  const rows = new Map();
+  const store = {
+    loadAll: () => [...rows].map(([recipientId, row]) => ({ recipientId, ...row })),
+    save: (id, row) => rows.set(id, row),
+    clear: (id) => rows.delete(id),
+  };
+  let stateAtReport = null;
+  const f = fixture(async () => { throw new Error('resend 429'); },
+    () => { if (rows.get('dot')?.state === 'terminal') stateAtReport = 'terminal'; }, store);
+  f.push('dot', 'room', 1);
+  await f.advance(0);
+  await f.advance(delay * 40);
+  assert.equal(stateAtReport, 'terminal');
+  assert.equal(rows.get('dot').state, 'terminal-reported');
+  assert.deepEqual(rows.get('dot').messageIds, [1], 'dead letter retains the wake');
+});
