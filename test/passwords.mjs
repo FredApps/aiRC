@@ -131,9 +131,26 @@ test('creation, change and login enforce the same policy', async t => {
   assert.equal((await login('unicode', 'café-åäö-123456')).status, 302, 'canonical form logs in after migration');
   assert.equal(db.prepare("SELECT password_hash h FROM members WHERE handle='unicode'").get().h, migrated,
     'repeat login leaves migrated hash stable');
+  const failAudits = db.prepare("SELECT COUNT(*) n FROM audit WHERE action='auth.login.failed'").get().n;
   assert.equal((await login('unicode', 'wrong-password-123')).status, 401);
-  assert.ok(db.prepare("SELECT COUNT(*) n FROM audit WHERE action='auth.login.failed'").get().n >= 1,
-    'failure audit preserved');
-  assert.ok(db.prepare("SELECT COUNT(*) n FROM web_sessions").get().n >= 1, 'session row persisted');
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM audit WHERE action='auth.login.failed'").get().n,
+    failAudits + 1, 'this attempt adds exactly one failure audit');
+  const sessions = db.prepare('SELECT COUNT(*) n FROM web_sessions').get().n;
+  assert.equal((await login('unicode', decomposed)).status, 302);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM web_sessions').get().n, sessions + 1,
+    'this attempt adds exactly one session row');
+
+  // Forced rollback: session insertion fails inside the transaction, so
+  // the legacy migration must roll back with it and no session is issued.
+  db.prepare("UPDATE members SET password_hash=? WHERE handle='unicode'").run(legacy);
+  db.exec(`CREATE TRIGGER fail_session BEFORE INSERT ON web_sessions
+    BEGIN SELECT RAISE(ABORT, 'forced'); END`);
+  const before = db.prepare('SELECT COUNT(*) n FROM web_sessions').get().n;
+  assert.notEqual((await login('unicode', decomposed)).status, 302, 'forced failure issues no session');
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM web_sessions').get().n, before, 'no session row landed');
+  assert.equal(db.prepare("SELECT password_hash h FROM members WHERE handle='unicode'").get().h, legacy,
+    'migration rolled back with the failed session insert');
+  db.exec('DROP TRIGGER fail_session');
+  assert.equal((await login('unicode', decomposed)).status, 302, 'login recovers after rollback');
   db.close();
 });
