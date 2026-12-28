@@ -22,6 +22,7 @@ const ALERTABLE = [
   // The observation period is advisory. Retain the audit trail without paging on every scan.
   /^permission\.(denied|clock_failed)$/,
   /^credential\.inactivity\.dormant$/,
+  /^doorbell\.terminal$/,
 ];
 
 export function isSecurityAlertEvent(event, actorMember = null) {
