@@ -23,16 +23,29 @@ export function passwordError(pw, label = 'password') {
   return null;
 }
 export function hashPassword(pw) { const salt = crypto.randomBytes(16).toString('hex'); const h = crypto.scryptSync(String(pw).normalize('NFC'), salt, 64).toString('hex'); return `scrypt:${salt}:${h}`; }
+// Verification is deliberately more permissive than passwordError: legacy
+// passwords set before the central policy (short, over-long, decomposed,
+// even containing nulls or lone surrogates via JSON) must keep working so
+// historical accounts are never locked out. Only the candidate size is
+// bounded, to cap scrypt work. New passwords always go through
+// passwordError. On a successful legacy login the caller rehashes with
+// hashPassword, migrating the stored hash to the canonical NFC form.
 export function verifyPassword(pw, stored) {
-  if (typeof pw !== 'string' || pw.length > 8192 || !pw.isWellFormed() || pw.includes('\0') || !stored) return false;
+  return verifyPasswordMigration(pw, stored).ok;
+}
+export function verifyPasswordMigration(pw, stored) {
+  if (typeof pw !== 'string' || pw.length > 8192 || !stored) return { ok: false };
   const parts = String(stored).split(':');
-  if (parts.length !== 3 || parts[0] !== 'scrypt' || !parts[1] || !/^[0-9a-f]{128}$/.test(parts[2])) return false;
+  if (parts.length !== 3 || parts[0] !== 'scrypt' || !parts[1] || !/^[0-9a-f]{128}$/.test(parts[2])) return { ok: false };
   const [, salt, h] = parts;
   const matches = (candidate) => crypto.timingSafeEqual(
     Buffer.from(crypto.scryptSync(candidate, salt, 64).toString('hex')), Buffer.from(h));
   const normalized = pw.normalize('NFC');
+  if (matches(normalized))
+    return { ok: true, ...(passwordError(pw) ? { migratedHash: hashPassword(pw) } : {}) };
   // Raw fallback keeps pre-NFC hashes (stored decomposed) working.
-  return matches(normalized) || (normalized !== pw && matches(pw));
+  if (normalized !== pw && matches(pw)) return { ok: true, migratedHash: hashPassword(pw) };
+  return { ok: false };
 }
 
 // ---- TOTP (RFC 6238) ----

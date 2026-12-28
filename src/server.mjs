@@ -19,7 +19,7 @@ import { openDb } from './db.mjs';
 import { createScheduledDelivery, refuseScheduledDelivery, listScheduledMessages, cancelScheduledMessage } from './scheduled.mjs';
 import { purgeExpiredMessages } from './retention.mjs';
 import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
-import { now, id, makeSha, esc, hashPassword, verifyPassword, passwordError, b32encode, totpOk } from './util.mjs';
+import { now, id, makeSha, esc, hashPassword, verifyPassword, verifyPasswordMigration, passwordError, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
 import { pruneTyping, TYPING_WINDOW_MS } from './wake-state.mjs';
@@ -322,8 +322,8 @@ function ensureConversation(cid, kind, name, topic = '') {
 if (!db.prepare('SELECT 1 FROM members LIMIT 1').get()) {
   const handle = process.env.ADMIN_HANDLE || 'admin';
   const password = process.env.ADMIN_PASSWORD;
-  if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(handle) || !password || password.trim().length < 12)
-    throw new Error('First start requires a valid ADMIN_HANDLE and ADMIN_PASSWORD of at least 12 characters');
+  if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(handle) || passwordError(password, 'ADMIN_PASSWORD'))
+    throw new Error('First start requires a valid ADMIN_HANDLE and an ADMIN_PASSWORD of 12 to 256 characters');
   ensureMember(handle, process.env.ADMIN_NAME || handle, 'human', { role: 'admin', password });
 }
 ensureMfaGrace();
@@ -1737,7 +1737,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const generic = () => send(res, 200, page('Forgot password', '<h1>Check your email</h1><p>If that account has a verified recovery email, a set-password link is on its way. No verified recovery email? Ask an operator for help.</p>'), 'text/html');
       if (!rateLimit('forgot:' + req.socket.remoteAddress, 5, 3600e3)) return generic();
       const f = await readForm(req);
-      const handle = String(f.handle || '').toLowerCase().slice(0, 60);
+      const handle = String(f.handle || '').trim().toLowerCase().slice(0, 60);
       const m = db.prepare("SELECT * FROM members WHERE handle=? AND type='human' AND status='active'").get(handle);
       if (m?.recovery_email && m.recovery_email_verified_at && rateLimit('forgot-handle:' + handle, 3, 3600e3))
         await issueRecovery(m, { actor: 'system', via: 'forgot' });
@@ -1755,7 +1755,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const handle = String(f.handle || '').trim().toLowerCase().slice(0, 60);
       const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
       let recoveryUsed = false;
-      const passwordOk = m && m.status === 'active' && verifyPassword(f.password || '', m.password_hash);
+      const passwordCheck = m && m.status === 'active' ? verifyPasswordMigration(f.password || '', m.password_hash) : { ok: false };
+      const passwordOk = passwordCheck.ok;
       let secondFactorOk = !m?.totp_secret;
       if (passwordOk && m.totp_secret) {
         secondFactorOk = totpOk(m.totp_secret, f.totp);
@@ -1770,6 +1771,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
+      if (passwordCheck.migratedHash)
+        db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(passwordCheck.migratedHash, m.id);
       if (recoveryUsed)
         db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
       ensureMfaGrace(m);
@@ -2141,8 +2144,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (f.type === 'dot' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.doorbell_email || '')) return send(res, 400, { error: 'Dots must provide a dotmail address (doorbell_email) so aiRC can wake them' });
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.notify_email || f.email || '')) return send(res, 400, { error: 'a valid email is required so we can notify you of the decision' });
       const joinType = ['muse','grok','dot','agent','human'].includes(f.type) ? f.type : 'agent';
-      const joinPassword = f.owner_password || f.password || '';
-      if (joinPassword) { const e = passwordError(joinPassword, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
+      const joinPassword = [f.owner_password, f.password].find(v => v != null && v !== '') ?? '';
+      if (joinPassword != null && joinPassword !== '') { const e = passwordError(joinPassword, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
       const ownerSlug = joinType === 'human' ? f.handle : String(f.owner_name || f.driven_by || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
       const existingHuman = ownerSlug ? humanByUsername(ownerSlug) : null;
       if (joinType !== 'human' && ownerSlug && !existingHuman
@@ -2233,7 +2236,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         const existingOwner = humanByUsername(slug);
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else {
-          if (f.owner_password) { const e = passwordError(f.owner_password, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
+          if (f.owner_password != null && f.owner_password !== '') { const e = passwordError(f.owner_password, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
           if (!f.owner_password) return send(res, 400, { error: 'New human account: a human password (at least 12 characters) is required so the human can log in. Agents: never generate it yourself (redacted and lost = lockout); the human types it, or ask an admin for a set-password link. Existing account? Use their exact username as driven_by and leave the password blank.' });
           newOwner = { slug, display: String(f.driven_by).trim(), password: f.owner_password };
         }
@@ -3004,7 +3007,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(newHandle)) return send(res, 400, { error: 'invalid handle' });
           if (RESERVED_HANDLES.has(newHandle) || handleConflict(db, newHandle, null))
             return send(res, 409, { error: 'handle already taken or reserved' });
-          if (f.password) { const e = passwordError(f.password); if (e) return send(res, 400, { error: e }); }
+          if (f.password != null && f.password !== '') { const e = passwordError(f.password); if (e) return send(res, 400, { error: e }); }
           const owner = f.owner_handle ? humanByUsername(String(f.owner_handle).toLowerCase()) : null;
           const m = ensureMember(newHandle, f.display_name || newHandle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: owner?.display_name || f.driven_by || '', password: f.password || null, admin: !!f.admin, role: f.role });
           if (m.type==='dot') db.prepare('UPDATE members SET doorbell_email=?,doorbell_mode=?,doorbell_content=\'\',doorbell_content_email=\'\' WHERE id=?').run(f.doorbell_email,'all',m.id);

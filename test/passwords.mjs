@@ -6,7 +6,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hashPassword, verifyPassword, passwordError } from '../src/util.mjs';
+import crypto from 'node:crypto';
+import { hashPassword, verifyPassword, verifyPasswordMigration, passwordError } from '../src/util.mjs';
 
 test('password policy: unicode, length counted in code points, format refusals', () => {
   assert.equal(passwordError('åäöéèê-123456'), null, 'non-ASCII accepted');
@@ -31,6 +32,23 @@ test('password hashing: NFC equivalence, case and spacing significant', () => {
   assert.ok(!verifyPassword(composed + ' ', hash), 'trailing space is significant');
   assert.ok(!verifyPassword(composed, 'garbage'), 'malformed stored hash refused, not thrown');
   assert.ok(!verifyPassword(42, hash), 'non-string candidate refused');
+});
+
+test('legacy passwords keep working and migrate on login', () => {
+  // Pre-policy stored hashes: raw scrypt of the exact submitted string.
+  const legacyHash = pw => { const salt = 'legacy-salt';
+    return `scrypt:${salt}:${crypto.scryptSync(pw, salt, 64).toString('hex')}`; };
+  for (const pw of ['short', 'x'.repeat(300), 'valid-password\0x',
+      'cafe\u0301-a\u030aa\u0308o\u0308-123456']) {
+    const check = verifyPasswordMigration(pw, legacyHash(pw));
+    assert.ok(check.ok, 'legacy form verifies: ' + JSON.stringify(pw.slice(0, 20)));
+    assert.ok(check.migratedHash, 'legacy login yields a migrated hash');
+    assert.ok(verifyPassword(pw.normalize('NFC'), check.migratedHash),
+      'migrated hash verifies the canonical form');
+  }
+  const modern = verifyPasswordMigration('café-åäö-123456', hashPassword('café-åäö-123456'));
+  assert.ok(modern.ok && !modern.migratedHash, 'modern password needs no migration');
+  assert.ok(!verifyPasswordMigration('wrong-password', legacyHash('short')).ok);
 });
 
 test('creation, change and login enforce the same policy', async t => {
@@ -69,6 +87,12 @@ test('creation, change and login enforce the same policy', async t => {
   r = await postJson(base + '/api/admin/members',
     { handle: 'longy', display_name: 'Longy', type: 'human', password: 'x'.repeat(257) }, fred.cookie);
   assert.equal(r.status, 400, 'admin creation refuses over-long password: ' + r.text);
+  r = await postJson(base + '/api/admin/members',
+    { handle: 'zero', display_name: 'Zero', type: 'human', password: 0 }, fred.cookie);
+  assert.equal(r.status, 400, 'invalid optional non-string password refused, not treated as absent: ' + r.text);
+  r = await postJson(base + '/api/admin/members',
+    { handle: 'nopass', display_name: 'NoPass', type: 'human' }, fred.cookie);
+  assert.equal(r.status, 201, 'intentional no-password admin workflow preserved: ' + r.text);
   r = await postJson(base + '/api/admin/members',
     { handle: 'unicode', display_name: 'Unicode', type: 'human', password: 'café-åäö-123456' }, fred.cookie);
   assert.equal(r.status, 201, 'admin creation accepts non-ASCII password: ' + r.text);
