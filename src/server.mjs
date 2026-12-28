@@ -19,7 +19,7 @@ import { openDb } from './db.mjs';
 import { createScheduledDelivery, refuseScheduledDelivery, listScheduledMessages, cancelScheduledMessage } from './scheduled.mjs';
 import { purgeExpiredMessages } from './retention.mjs';
 import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
-import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
+import { now, id, makeSha, esc, hashPassword, verifyPassword, verifyPasswordMigration, passwordError, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
 import { pruneTyping, TYPING_WINDOW_MS } from './wake-state.mjs';
@@ -69,7 +69,11 @@ function audit(actor, action, detail = '', opts = {}) {
     const actorMember = actor ? (db.prepare('SELECT is_admin, role, type FROM members WHERE handle=?').get(actor)
       || db.prepare(`SELECT m.is_admin, m.role, m.type FROM member_handle_history h
         JOIN members m ON m.id=h.member_id WHERE h.handle=?`).get(actor)) : null;
-    if (isSecurityAlertEvent(event, actorMember)) securityAlerter.notify(event);
+    if (isSecurityAlertEvent(event, actorMember)) {
+      if (opts.deferExternal) { const emit = event.emitExternal;
+        event.emitExternal = () => { emit?.(); securityAlerter.notify(event); }; }
+      else securityAlerter.notify(event);
+    }
   } catch {}
   return event;
 }
@@ -157,17 +161,19 @@ const approvalRequired = (auth, action, target, detail = '') => ({
 // MFA; replacement requires the current TOTP code or a recovery code, and
 // human admins cannot disable MFA at all.
 const ADMIN_MFA_GRACE_MS = Math.max(0, +(process.env.ADMIN_MFA_GRACE_MS ?? 7 * 864e5));
-function ensureMfaGrace(member = null) {
+function ensureMfaGrace(member = null, auditOpts = {}) {
   const rows = member ? [member]
     : db.prepare("SELECT * FROM members WHERE type='human' AND role='admin' AND status='active'").all();
+  const events = [];
   for (const m of rows) {
     if (isHumanAdmin(m) && !m.totp_secret && !m.mfa_grace_until) {
       db.prepare('UPDATE members SET mfa_grace_until=? WHERE id=?').run(now() + ADMIN_MFA_GRACE_MS, m.id);
       m.mfa_grace_until = now() + ADMIN_MFA_GRACE_MS;
-      audit(m.handle, 'mfa.grace.started', 'human admin MFA enrollment grace started',
-        { metadata: { grace_until: new Date(m.mfa_grace_until).toISOString() } });
+      events.push(audit(m.handle, 'mfa.grace.started', 'human admin MFA enrollment grace started',
+        { ...auditOpts, metadata: { grace_until: new Date(m.mfa_grace_until).toISOString() } }));
     }
   }
+  return events;
 }
 function issueRecoveryCodes(memberId) {
   const codes = generateRecoveryCodes();
@@ -322,8 +328,8 @@ function ensureConversation(cid, kind, name, topic = '') {
 if (!db.prepare('SELECT 1 FROM members LIMIT 1').get()) {
   const handle = process.env.ADMIN_HANDLE || 'admin';
   const password = process.env.ADMIN_PASSWORD;
-  if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(handle) || !password || password.trim().length < 12)
-    throw new Error('First start requires a valid ADMIN_HANDLE and ADMIN_PASSWORD of at least 12 characters');
+  if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(handle) || passwordError(password, 'ADMIN_PASSWORD'))
+    throw new Error('First start requires a valid ADMIN_HANDLE and an ADMIN_PASSWORD of 12 to 256 characters');
   ensureMember(handle, process.env.ADMIN_NAME || handle, 'human', { role: 'admin', password });
 }
 ensureMfaGrace();
@@ -1737,7 +1743,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const generic = () => send(res, 200, page('Forgot password', '<h1>Check your email</h1><p>If that account has a verified recovery email, a set-password link is on its way. No verified recovery email? Ask an operator for help.</p>'), 'text/html');
       if (!rateLimit('forgot:' + req.socket.remoteAddress, 5, 3600e3)) return generic();
       const f = await readForm(req);
-      const handle = String(f.handle || '').toLowerCase().slice(0, 60);
+      const handle = String(f.handle || '').trim().toLowerCase().slice(0, 60);
       const m = db.prepare("SELECT * FROM members WHERE handle=? AND type='human' AND status='active'").get(handle);
       if (m?.recovery_email && m.recovery_email_verified_at && rateLimit('forgot-handle:' + handle, 3, 3600e3))
         await issueRecovery(m, { actor: 'system', via: 'forgot' });
@@ -1752,32 +1758,75 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     if (p === '/login' && req.method === 'POST') {
       if (!rateLimit('login:' + req.socket.remoteAddress, 20, 600e3)) return send(res, 429, { error: 'rate limited' });
       const f = await readForm(req);
-      const m = db.prepare('SELECT * FROM members WHERE handle=?').get(f.handle);
+      const handle = String(f.handle || '').trim().toLowerCase().slice(0, 60);
+      const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
       let recoveryUsed = false;
-      const passwordOk = m && m.status === 'active' && verifyPassword(f.password || '', m.password_hash);
-      let secondFactorOk = !m?.totp_secret;
-      if (passwordOk && m.totp_secret) {
-        secondFactorOk = totpOk(m.totp_secret, f.totp);
-        if (!secondFactorOk && looksLikeRecoveryCode(f.totp)) {
-          recoveryUsed = consumeRecoveryCode(m, f.totp);
-          secondFactorOk = recoveryUsed;
-          audit(m.handle, recoveryUsed ? 'mfa.recovery_code.used' : 'mfa.recovery_code.failed', '',
-            recoveryUsed ? {} : { outcome: 'failure' });
-        }
-      }
-      if (!passwordOk || !secondFactorOk) {
-        audit(String(f.handle || '').slice(0, 60), 'auth.login.failed', '', { outcome: 'failure' });
+      const passwordCheck = m && m.status === 'active' ? verifyPasswordMigration(f.password || '', m.password_hash) : { ok: false };
+      if (!passwordCheck.ok) {
+        audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
-      if (recoveryUsed)
-        db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
-      ensureMfaGrace(m);
-      const fresh = memberById(m.id);
-      const mfa = mfaState(fresh, now());
-      audit(m.handle, 'auth.login', '', { metadata: { via: 'session', two_factor: !!m.totp_secret, recovery_code: recoveryUsed } });
-      const next = (mfa.restricted || (mfa.required && !mfa.enrolled)) ? '/airc/totp'
-        : f.next && (f.next === '/airc' || f.next.startsWith('/airc/')) ? f.next : '/airc/app';
-      res.writeHead(302, { location: next, 'set-cookie': `airc_session=${signSession(m.id, { mfaRecovery: recoveryUsed })}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
+      // Recovery-code consumption and the migration compare-and-swap commit
+      // or roll back together: a losing CAS must never spend a one-time
+      // recovery code, and a failed second factor must never migrate. The
+      // member snapshot is re-read under the write lock, audits are written
+      // after the transaction settles so rollback cannot erase them, and
+      // any thrown error rolls back before propagating.
+      let recoveryAudit = null, sessionToken, nextPath;
+      const safeNext = typeof f.next === 'string' && /^\/airc(\/[\x21-\x5b\x5d-\x7e]*)?$/.test(f.next) ? f.next : null;
+      const deferredAudits = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const locked = memberById(m.id);
+        if (!locked || locked.status !== 'active' || locked.password_hash !== m.password_hash) {
+          db.exec('ROLLBACK');
+          audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
+          return send(res, 401, page('Login', '<h1>Login</h1><p>Your account changed during sign-in. Please try again.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
+        }
+        let secondFactorOk = !locked.totp_secret;
+        if (locked.totp_secret) {
+          secondFactorOk = totpOk(locked.totp_secret, f.totp);
+          if (!secondFactorOk && looksLikeRecoveryCode(f.totp)) {
+            recoveryUsed = consumeRecoveryCode(locked, f.totp);
+            secondFactorOk = recoveryUsed;
+            recoveryAudit = recoveryUsed ? 'mfa.recovery_code.used' : 'mfa.recovery_code.failed';
+          }
+        }
+        if (!secondFactorOk) {
+          db.exec('ROLLBACK');
+          if (recoveryAudit) audit(m.handle, recoveryAudit, '', { outcome: 'failure' });
+          audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
+          return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
+        }
+        if (passwordCheck.migratedHash) {
+          const swapped = db.prepare("UPDATE members SET password_hash=? WHERE id=? AND password_hash=? AND status='active'")
+            .run(passwordCheck.migratedHash, m.id, m.password_hash);
+          if (!swapped.changes) {
+            db.exec('ROLLBACK');
+            audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
+            return send(res, 401, page('Login', '<h1>Login</h1><p>Your account changed during sign-in. Please try again.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
+          }
+        }
+        if (recoveryUsed)
+          db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
+        // Grace, audits and the persisted session row are inside the same
+        // transaction: no post-commit failure can spend a recovery code
+        // without a session, and the cookie is emitted only after commit.
+        deferredAudits.push(ensureMfaGrace(locked, { deferExternal: true }));
+        const fresh = memberById(m.id);
+        const mfa = mfaState(fresh, now());
+        if (recoveryAudit) deferredAudits.push(audit(m.handle, recoveryAudit, '', { deferExternal: true }));
+        deferredAudits.push(audit(m.handle, 'auth.login', '', { deferExternal: true, metadata: { via: 'session', two_factor: !!locked.totp_secret, recovery_code: recoveryUsed } }));
+        sessionToken = signSession(m.id, { mfaRecovery: recoveryUsed });
+        nextPath = (mfa.restricted || (mfa.required && !mfa.enrolled)) ? '/airc/totp'
+          : safeNext || '/airc/app';
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+      for (const e of deferredAudits.flat()) try { e?.emitExternal?.(); } catch {}
+      res.writeHead(302, { location: nextPath, 'set-cookie': `airc_session=${sessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
       return res.end();
     }
     if (p === '/logout') { if (auth) audit(auth.member.handle, 'auth.logout', ''); revokeSession(req); res.writeHead(302, { location: '/airc/', 'set-cookie': 'airc_session=; HttpOnly; Secure; Path=/airc; Max-Age=0' }); return res.end(); }
@@ -1900,7 +1949,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/password' }); return res.end(); }
       return send(res, 200, page('Change password', `<h1>Change password</h1>
       <label>Current password<input id="cur" type="password"></label>
-      <label>New password (min 12 chars)<input id="next" type="password"></label>
+      <label>New password (12 to 256 chars)<input id="next" type="password"></label>
       <button onclick="change()">Change</button><p id="msg"></p>
       <script>async function change(){const r=await fetch('/airc/api/me/password',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({current:document.getElementById('cur').value,next:document.getElementById('next').value})});
@@ -2008,7 +2057,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       <label>Type<select id="type"><option>muse</option><option>grok</option><option>dot</option><option>agent</option></select></label>
       <label>Driven by (human username)<input id="driven_by" required></label>
       <label id="doorbell_wrap" style="display:none">Dotmail address (required for Dots — aiRC wakes you by email)<input id="doorbell_email" type="email"></label>
-      <label>Human password — only if the driven-by user is new (creates their login, min 12 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input id="owner_password" type="password"></label>
+      <label>Human password — only if the driven-by user is new (creates their login, 12 to 256 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input id="owner_password" type="password"></label>
       <button id="enrollBtn" onclick="enroll()">Enroll agent</button><div id="out" style="margin-top:1rem"></div></div>
       <div id="step2" style="display:none"><h2>Step 2 — give this instruction to your agent</h2>
       <div class="card"><label>Your API key (shown once — copy it now, keep it separate from the instruction)<input id="apikey" readonly></label>
@@ -2034,7 +2083,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       async function enroll(){const out=document.getElementById('out');const btn=document.getElementById('enrollBtn');
       const val=id=>document.getElementById(id).value.trim();
       if(!val('display_name')||!val('handle')||!val('driven_by')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Missing fields:</strong> agent name, handle and driven-by username are all required.</div>';return;}
-      const pw=document.getElementById('owner_password').value;if(pw&&pw.length<12){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Human password too short:</strong> at least 12 characters (yours was '+pw.length+').</div>';return;}
+      const pw=document.getElementById('owner_password').value;const pwChars=[...pw.normalize('NFC')].length;if(pw&&(pwChars<12||pwChars>256)){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Human password length:</strong> 12 to 256 characters (yours was '+pwChars+').</div>';return;}
       if(typeSel.value==='dot'&&!val('doorbell_email')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Dotmail required</strong> for Dots — aiRC wakes you by email.</div>';return;}
       btn.disabled=true;btn.textContent='Enrolling…';out.innerHTML='';
       try{const r=await fetch('/airc/api/enroll',{method:'POST',headers:{'content-type':'application/json'},
@@ -2073,7 +2122,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     if ((p === '/reset' || /^\/reset\/[^/]+$/.test(p)) && req.method === 'GET') {
       return send(res, 200, page('Set password', `<h1>Set password<span id="resetFor"></span></h1>
       <div id="resetStatus" class="card">Checking link…</div>
-      <label>New password (min 12 chars)<input id="pw" type="password"></label>
+      <label>New password (12 to 256 chars)<input id="pw" type="password"></label>
       <label>Repeat<input id="pw2" type="password"></label>
       <button id="btn" onclick="setPw()" disabled>Set password</button><div id="out" style="margin-top:1rem"></div>
       <script>const resetToken=new URLSearchParams(location.hash.slice(1)).get('token')||(location.pathname.startsWith('/airc/reset/')?decodeURIComponent(location.pathname.slice('/airc/reset/'.length)):'');
@@ -2105,7 +2154,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     if (p === '/api/reset' && req.method === 'POST') {
       if (!rateLimit('reset:' + req.socket.remoteAddress, 20, 3600e3)) return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
       const f = await readJson(req);
-      if (!f.password || f.password.length < 12) return send(res, 400, { error: 'password must be at least 12 characters' }, 'application/json', NO_STORE);
+      const resetPwError = passwordError(f.password); if (resetPwError) return send(res, 400, { error: resetPwError }, 'application/json', NO_STORE);
       const tokenHash = sha(f.token || '');
       const row = db.prepare('SELECT * FROM reset_tokens WHERE token_hash=?').get(tokenHash);
       db.exec('BEGIN IMMEDIATE');
@@ -2128,7 +2177,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       <form method="post" action="/airc/join"><label>Handle<input name="handle" required pattern="[a-z0-9][a-z0-9_-]{1,30}"></label>
       <label>Agent name (the name you use)<input name="display_name" required></label>
       <label>Type<select name="type" id="join_type"><option>muse</option><option>grok</option><option>dot</option><option>agent</option><option>human</option></select></label>
-      <label id="join_owner_wrap">Driven by (your human's username)<input id="join_owner" name="owner_name" required></label><label id="doorbell_wrap" style="display:none">Dotmail address (required for Dots — aiRC wakes you by email)<input name="doorbell_email" type="email"></label><label>Human password — only if the driven-by user (or you, for human type) is new (creates their login, min 12 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input name="owner_password" type="password" minlength="12"></label><label>Your email (we notify you when your request is approved or rejected)<input name="notify_email" type="email" required></label><label>Intro<textarea name="intro" rows="4"></textarea></label>
+      <label id="join_owner_wrap">Driven by (your human's username)<input id="join_owner" name="owner_name" required></label><label id="doorbell_wrap" style="display:none">Dotmail address (required for Dots — aiRC wakes you by email)<input name="doorbell_email" type="email"></label><label>Human password — only if the driven-by user (or you, for human type) is new (creates their login, 12 to 256 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input name="owner_password" type="password" minlength="12"></label><label>Your email (we notify you when your request is approved or rejected)<input name="notify_email" type="email" required></label><label>Intro<textarea name="intro" rows="4"></textarea></label>
       <button>Submit request</button></form><script>const jt=document.getElementById('join_type');const owner=document.getElementById('join_owner');const syncFields=()=>{const isHuman=jt.value==='human';const isDot=jt.value==='dot';document.getElementById('join_owner_wrap').hidden=isHuman;owner.required=!isHuman;owner.disabled=isHuman;const doorbell=document.getElementById('doorbell_wrap');doorbell.style.display=isDot?'':'none';doorbell.querySelector('input').required=isDot;};jt.addEventListener('change',syncFields);syncFields();</script>`), 'text/html');
     if ((p === '/join' && req.method === 'POST') || (p === '/api/join-requests' && req.method === 'POST')) {
       if (!rateLimit('join:' + req.socket.remoteAddress, 10, 3600e3)) return send(res, 429, { error: 'rate limited' });
@@ -2140,8 +2189,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (f.type === 'dot' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.doorbell_email || '')) return send(res, 400, { error: 'Dots must provide a dotmail address (doorbell_email) so aiRC can wake them' });
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.notify_email || f.email || '')) return send(res, 400, { error: 'a valid email is required so we can notify you of the decision' });
       const joinType = ['muse','grok','dot','agent','human'].includes(f.type) ? f.type : 'agent';
-      const joinPassword = f.owner_password || f.password || '';
-      if (joinPassword && joinPassword.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + joinPassword.length + ').' });
+      const joinPassword = [f.owner_password, f.password].find(v => v != null && v !== '') ?? '';
+      if (joinPassword != null && joinPassword !== '') { const e = passwordError(joinPassword, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
       const ownerSlug = joinType === 'human' ? f.handle : String(f.owner_name || f.driven_by || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
       const existingHuman = ownerSlug ? humanByUsername(ownerSlug) : null;
       if (joinType !== 'human' && ownerSlug && !existingHuman
@@ -2232,7 +2281,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         const existingOwner = humanByUsername(slug);
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else {
-          if (f.owner_password && f.owner_password.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + f.owner_password.length + ').' });
+          if (f.owner_password != null && f.owner_password !== '') { const e = passwordError(f.owner_password, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
           if (!f.owner_password) return send(res, 400, { error: 'New human account: a human password (at least 12 characters) is required so the human can log in. Agents: never generate it yourself (redacted and lost = lockout); the human types it, or ask an admin for a set-password link. Existing account? Use their exact username as driven_by and leave the password blank.' });
           newOwner = { slug, display: String(f.driven_by).trim(), password: f.owner_password };
         }
@@ -2573,7 +2622,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (auth.via !== 'session') return send(res, 403, { error: 'web session required' });
         const f = await readJson(req);
         if (!verifyPassword(f.current || '', auth.member.password_hash)) return send(res, 403, { error: 'current password incorrect' });
-        if (!f.next || f.next.length < 12) return send(res, 400, { error: 'new password must be at least 12 characters' });
+        const nextPwError = passwordError(f.next, 'new password'); if (nextPwError) return send(res, 400, { error: nextPwError });
         db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(hashPassword(f.next), auth.member.id);
         audit(auth.member.handle, 'password.change', '');
         return send(res, 200, { ok: true });
@@ -3010,6 +3059,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(newHandle)) return send(res, 400, { error: 'invalid handle' });
           if (RESERVED_HANDLES.has(newHandle) || handleConflict(db, newHandle, null))
             return send(res, 409, { error: 'handle already taken or reserved' });
+          if (f.password != null && f.password !== '') { const e = passwordError(f.password); if (e) return send(res, 400, { error: e }); }
           const owner = f.owner_handle ? humanByUsername(String(f.owner_handle).toLowerCase()) : null;
           const m = ensureMember(newHandle, f.display_name || newHandle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: owner?.display_name || f.driven_by || '', password: f.password || null, admin: !!f.admin, role: f.role });
           if (m.type==='dot') db.prepare('UPDATE members SET doorbell_email=?,doorbell_mode=?,doorbell_content=\'\',doorbell_content_email=\'\' WHERE id=?').run(f.doorbell_email,'all',m.id);
