@@ -1756,43 +1756,57 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
       let recoveryUsed = false;
       const passwordCheck = m && m.status === 'active' ? verifyPasswordMigration(f.password || '', m.password_hash) : { ok: false };
-      const passwordOk = passwordCheck.ok;
-      let secondFactorOk = !m?.totp_secret;
-      // Recovery-code consumption and the migration compare-and-swap commit
-      // or roll back together: a losing CAS must never spend a one-time
-      // recovery code, and a failed second factor must never migrate.
-      if (passwordOk) db.exec('BEGIN IMMEDIATE');
-      if (passwordOk && m.totp_secret) {
-        secondFactorOk = totpOk(m.totp_secret, f.totp);
-        if (!secondFactorOk && looksLikeRecoveryCode(f.totp)) {
-          recoveryUsed = consumeRecoveryCode(m, f.totp);
-          secondFactorOk = recoveryUsed;
-          audit(m.handle, recoveryUsed ? 'mfa.recovery_code.used' : 'mfa.recovery_code.failed', '',
-            recoveryUsed ? {} : { outcome: 'failure' });
-        }
-      }
-      if (!passwordOk || !secondFactorOk) {
-        if (passwordOk) db.exec('ROLLBACK');
+      if (!passwordCheck.ok) {
         audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
-      if (passwordCheck.migratedHash) {
-        // Compare-and-swap on the old hash for an active member, inside
-        // the same transaction as any recovery-code consumption.
-        const swapped = db.prepare("UPDATE members SET password_hash=? WHERE id=? AND password_hash=? AND status='active'")
-          .run(passwordCheck.migratedHash, m.id, m.password_hash);
-        if (!swapped.changes) {
-          // Fail closed: a concurrent reset/change/deactivation landed
-          // first, so this attempt's factor and recovery state may be
-          // stale. No session; the user retries complete authentication.
+      // Recovery-code consumption and the migration compare-and-swap commit
+      // or roll back together: a losing CAS must never spend a one-time
+      // recovery code, and a failed second factor must never migrate. The
+      // member snapshot is re-read under the write lock, audits are written
+      // after the transaction settles so rollback cannot erase them, and
+      // any thrown error rolls back before propagating.
+      let recoveryAudit = null;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const locked = memberById(m.id);
+        if (!locked || locked.status !== 'active' || locked.password_hash !== m.password_hash) {
           db.exec('ROLLBACK');
           audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
           return send(res, 401, page('Login', '<h1>Login</h1><p>Your account changed during sign-in. Please try again.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
         }
+        let secondFactorOk = !locked.totp_secret;
+        if (locked.totp_secret) {
+          secondFactorOk = totpOk(locked.totp_secret, f.totp);
+          if (!secondFactorOk && looksLikeRecoveryCode(f.totp)) {
+            recoveryUsed = consumeRecoveryCode(locked, f.totp);
+            secondFactorOk = recoveryUsed;
+            recoveryAudit = recoveryUsed ? 'mfa.recovery_code.used' : 'mfa.recovery_code.failed';
+          }
+        }
+        if (!secondFactorOk) {
+          db.exec('ROLLBACK');
+          if (recoveryAudit) audit(m.handle, recoveryAudit, '', { outcome: 'failure' });
+          audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
+          return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
+        }
+        if (passwordCheck.migratedHash) {
+          const swapped = db.prepare("UPDATE members SET password_hash=? WHERE id=? AND password_hash=? AND status='active'")
+            .run(passwordCheck.migratedHash, m.id, m.password_hash);
+          if (!swapped.changes) {
+            db.exec('ROLLBACK');
+            audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
+            return send(res, 401, page('Login', '<h1>Login</h1><p>Your account changed during sign-in. Please try again.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
+          }
+        }
+        if (recoveryUsed)
+          db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw e;
       }
-      if (recoveryUsed)
-        db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
-      db.exec('COMMIT');
+      if (recoveryAudit) audit(m.handle, recoveryAudit, '');
       ensureMfaGrace(m);
       const fresh = memberById(m.id);
       const mfa = mfaState(fresh, now());
