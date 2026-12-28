@@ -41,8 +41,11 @@ export function verifyPasswordMigration(pw, stored) {
   const matches = (candidate) => crypto.timingSafeEqual(
     Buffer.from(crypto.scryptSync(candidate, salt, 64).toString('hex')), Buffer.from(h));
   const normalized = pw.normalize('NFC');
-  if (matches(normalized))
-    return { ok: true, ...(passwordError(pw) ? { migratedHash: hashPassword(pw) } : {}) };
+  // A canonical match needs no migration even when the password itself is
+  // outside the new setting policy (e.g. a legacy short password): the
+  // stored hash is already canonical, and rehashing would churn it on
+  // every login. Only a raw-fallback match migrates, exactly once.
+  if (matches(normalized)) return { ok: true };
   // Raw fallback keeps pre-NFC hashes (stored decomposed) working.
   if (normalized !== pw && matches(pw)) return { ok: true, migratedHash: hashPassword(pw) };
   return { ok: false };

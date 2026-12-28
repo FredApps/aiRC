@@ -1772,7 +1772,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
       if (passwordCheck.migratedHash)
-        db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(passwordCheck.migratedHash, m.id);
+        db.prepare('UPDATE members SET password_hash=? WHERE id=? AND password_hash=?').run(passwordCheck.migratedHash, m.id, m.password_hash);
       if (recoveryUsed)
         db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
       ensureMfaGrace(m);

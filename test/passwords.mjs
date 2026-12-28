@@ -42,10 +42,17 @@ test('legacy passwords keep working and migrate on login', () => {
       'cafe\u0301-a\u030aa\u0308o\u0308-123456']) {
     const check = verifyPasswordMigration(pw, legacyHash(pw));
     assert.ok(check.ok, 'legacy form verifies: ' + JSON.stringify(pw.slice(0, 20)));
-    assert.ok(check.migratedHash, 'legacy login yields a migrated hash');
-    assert.ok(verifyPassword(pw.normalize('NFC'), check.migratedHash),
-      'migrated hash verifies the canonical form');
+    if (check.migratedHash)
+      assert.ok(verifyPassword(pw.normalize('NFC'), check.migratedHash),
+        'migrated hash verifies the canonical form');
   }
+  const shortCanonical = verifyPasswordMigration('short', legacyHash('short'));
+  assert.ok(shortCanonical.ok && !shortCanonical.migratedHash,
+    'canonical legacy match is stable, no rehash churn on repeat logins');
+  const decomposed = 'cafe\u0301-a\u030aa\u0308o\u0308-123456';
+  const migrated = verifyPasswordMigration(decomposed, legacyHash(decomposed)).migratedHash;
+  assert.ok(migrated && !verifyPasswordMigration(decomposed, migrated).migratedHash,
+    'raw-fallback migration happens once, then the hash is stable');
   const modern = verifyPasswordMigration('café-åäö-123456', hashPassword('café-åäö-123456'));
   assert.ok(modern.ok && !modern.migratedHash, 'modern password needs no migration');
   assert.ok(!verifyPasswordMigration('wrong-password', legacyHash('short')).ok);
