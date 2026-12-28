@@ -32,7 +32,7 @@ import { openPushChat } from './browser-push.mjs';
 import { createManuals } from './manuals.mjs';
 import { TOOLS, WORKFLOW_TOOLS, WRITE_TOOLS, UPLOAD_TOOLS } from './tools.mjs';
 import { createHelp } from './help.mjs';
-import { safeFetchPublic, validRedirects } from './ssrf.mjs';
+import { safeFetchPublic, validRedirects, redirectUriAllowed } from './ssrf.mjs';
 import { createDoorbellQueue } from './doorbell.mjs';
 import { cursorRepairTarget, resolveSince } from './inbox-cursor.mjs';
 import { send, readBody, readJson, readForm, rateLimit, page, attachmentDisposition, messageAttachments } from './http-util.mjs';
@@ -2209,7 +2209,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     if (p === '/oauth/authorize' && req.method === 'GET') {
       const q = Object.fromEntries(url.searchParams);
       const client = await resolveClient(q.client_id || '');
-      if (!client || !client.redirect_uris.includes(q.redirect_uri)) return send(res, 400, page('Authorize', '<h1>Invalid client or redirect URI</h1>'), 'text/html');
+      if (!client || !redirectUriAllowed(client.redirect_uris, q.redirect_uri)) return send(res, 400, page('Authorize', '<h1>Invalid client or redirect URI</h1>'), 'text/html');
       if (q.response_type !== 'code' || q.code_challenge_method !== 'S256' || !q.code_challenge)
         return send(res, 400, page('Authorize', '<h1>Only authorization-code + PKCE S256 is supported</h1>'), 'text/html');
       if (!auth || auth.via !== 'session') {
@@ -2241,7 +2241,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
       const f = await readForm(req);
       const client = await resolveClient(f.client_id || '');
-      if (!client || !client.redirect_uris.includes(f.redirect_uri)) return send(res, 400, { error: 'invalid client/redirect' });
+      if (!client || !redirectUriAllowed(client.redirect_uris, f.redirect_uri)) return send(res, 400, { error: 'invalid client/redirect' });
       const redir = new URL(f.redirect_uri);
       if (f.state) redir.searchParams.set('state', f.state);
       redir.searchParams.set('iss', BASE);
