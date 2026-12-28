@@ -290,3 +290,49 @@ test('mentions-mode overflow identities are rechecked, not blanket-rejected', as
   await new Promise(r => setImmediate(r));
   assert.deepEqual(deliveries.at(-1), [[4], 0], 'valid overflow DM still wakes a mentions-mode Dot');
 });
+
+test('evicted overflow identity is recovered by discarded-range scan', async () => {
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const permitted = new Set([1]);
+  for (let i = 2; i <= 130; i++) permitted.add(i);
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    resolveRecipient: () => null,
+    scanEligible: (member, min, max) => {
+      const out = [];
+      for (let id = min; id <= max; id++) if (permitted.has(id)) out.push({ member, message: id });
+      return out;
+    },
+    deliver: async (targets) => deliveries.push(targets.map(t => t.message)),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'dm', 1);
+  await new Promise(r => setImmediate(r));
+  for (let i = 2; i <= 130; i++) enqueue('dot', 'dm', i);
+  // Everything retained becomes read/revoked; evicted id 5 is sole unread.
+  for (let i = 2; i <= 130; i++) if (i !== 5) permitted.delete(i);
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(deliveries.at(-1), [5], 'final wake recovered from discarded range');
+});
+
+test('stale persist-retry timer cannot clear a newer generation row', async () => {
+  const rows = new Map();
+  let failClear = true;
+  const store = {
+    loadAll: () => [],
+    save: (id, row) => rows.set(id, row),
+    clear: (id) => { if (failClear) throw new Error('clear failed'); rows.delete(id); },
+  };
+  const f = fixture(async () => {}, () => {}, store);
+  f.push('dot', 'room', 1);
+  await f.advance(0); // sent; clear fails, persist retry scheduled
+  failClear = false;
+  f.push('dot', 'room', 2); // newer generation row
+  assert.deepEqual(rows.get('dot').messageIds, [2]);
+  await f.advance(120_000); // old retry timer fires during cooldown
+  assert.deepEqual(rows.get('dot')?.messageIds, [2], 'newer row untouched by stale timer');
+});

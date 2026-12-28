@@ -666,21 +666,48 @@ const enqueueDoorbell = createDoorbellQueue({
   now,
   store: {
     loadAll() {
-      return db.prepare('SELECT * FROM doorbell_pending').all().map(row => ({
-        recipientId: row.member_id, messageIds: JSON.parse(row.message_ids),
-        overflow: row.overflow, overflowIds: JSON.parse(row.overflow_ids || '[]'), attempts: row.attempts, nextAttempt: row.next_attempt_at,
-        state: row.state, lastError: row.last_error,
-      }));
+      const rows = [];
+      for (const row of db.prepare('SELECT * FROM doorbell_pending').all()) {
+        try {
+          rows.push({
+            recipientId: row.member_id, messageIds: JSON.parse(row.message_ids),
+            overflow: row.overflow, overflowIds: JSON.parse(row.overflow_ids || '[]'),
+            discardedMin: row.discarded_min || 0, discardedMax: row.discarded_max || 0,
+            attempts: row.attempts, nextAttempt: row.next_attempt_at,
+            state: row.state, lastError: row.last_error,
+          });
+        } catch { /* one malformed row must not stop other recipients */ }
+      }
+      return rows;
     },
     save(memberId, state) {
-      db.prepare(`INSERT INTO doorbell_pending(member_id,message_ids,overflow,attempts,next_attempt_at,updated_at,state,last_error,overflow_ids)
-        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET message_ids=excluded.message_ids,
+      db.prepare(`INSERT INTO doorbell_pending(member_id,message_ids,overflow,attempts,next_attempt_at,updated_at,state,last_error,overflow_ids,discarded_min,discarded_max)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET message_ids=excluded.message_ids,
         overflow=excluded.overflow, attempts=excluded.attempts,
         next_attempt_at=excluded.next_attempt_at, updated_at=excluded.updated_at,
-        state=excluded.state, last_error=excluded.last_error, overflow_ids=excluded.overflow_ids`)
-        .run(memberId, JSON.stringify(state.messageIds), state.overflow, state.attempts, state.nextAttempt, now(), state.state, state.lastError, JSON.stringify(state.overflowIds || []));
+        state=excluded.state, last_error=excluded.last_error, overflow_ids=excluded.overflow_ids, discarded_min=excluded.discarded_min, discarded_max=excluded.discarded_max`)
+        .run(memberId, JSON.stringify(state.messageIds), state.overflow, state.attempts, state.nextAttempt, now(), state.state, state.lastError, JSON.stringify(state.overflowIds || []), state.discardedMin || 0, state.discardedMax || 0);
     },
     clear(memberId) { db.prepare('DELETE FROM doorbell_pending WHERE member_id=?').run(memberId); },
+  },
+  scanEligible(memberId, minId, maxId) {
+    const member = memberById(memberId);
+    if (member?.status !== 'active' || !member.doorbell_email) return [];
+    const out = [];
+    let after = minId - 1;
+    while (after < maxId && out.length < 100) {
+      const page = db.prepare('SELECT id FROM messages WHERE id>? AND id<=? ORDER BY id LIMIT 200').all(after, maxId);
+      if (!page.length) break;
+      for (const { id } of page) {
+        after = id;
+        const message = db.prepare('SELECT * FROM messages WHERE id=?').get(id);
+        const target = doorbellEligible(member, message, doorbellKind(message?.conversation_id))
+          ? { member, message } : null;
+        if (target) out.push(target);
+        if (out.length >= 100) break;
+      }
+    }
+    return out;
   },
   resolveRecipient(memberId) {
     const member = memberById(memberId);
