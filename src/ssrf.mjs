@@ -18,14 +18,39 @@ export function publicAddress(address) {
   return isIP(address) === 6 && globalV6.check(address, 'ipv6') && !excluded.check(address, 'ipv6');
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 export function validRedirects(list) {
   return Array.isArray(list) && list.length > 0 && list.every(value => {
     if (typeof value !== 'string' || /[\s\\#]/.test(value) || !URL.canParse(value)) return false;
     const url = new URL(value);
     if (url.username || url.password) return false;
     return url.protocol === 'https:' || (url.protocol === 'http:' &&
-      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname));
+      LOOPBACK_HOSTS.has(url.hostname));
   });
+}
+
+// RFC 8252 section 7.3: a native client registers a loopback redirect URI
+// without a port and listens on an ephemeral port, so the authorization
+// server must accept any port for that redirect. Only the port is relaxed,
+// and only when both URIs use the same loopback host; scheme, host, path and
+// query stay exact, and every non-loopback redirect stays fully exact.
+export function redirectUriMatches(registered, requested) {
+  if (typeof registered !== 'string' || typeof requested !== 'string') return false;
+  if (registered === requested) return validRedirects([registered]);
+  if (!validRedirects([registered, requested])) return false;
+  const want = new URL(registered);
+  const got = new URL(requested);
+  return LOOPBACK_HOSTS.has(want.hostname) &&
+    want.protocol === got.protocol &&
+    want.hostname === got.hostname &&
+    want.pathname === got.pathname &&
+    want.search === got.search;
+}
+
+export function redirectUriAllowed(registeredList, requested) {
+  return Array.isArray(registeredList) &&
+    registeredList.some(registered => redirectUriMatches(registered, requested));
 }
 
 export async function assertPublicHttps(value, lookup = dns.lookup) {
