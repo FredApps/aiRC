@@ -1771,8 +1771,22 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
-      if (passwordCheck.migratedHash)
-        db.prepare('UPDATE members SET password_hash=? WHERE id=? AND password_hash=?').run(passwordCheck.migratedHash, m.id, m.password_hash);
+      if (passwordCheck.migratedHash) {
+        // Compare-and-swap on the old hash for an active member. Losing the
+        // race means a concurrent reset/change/deactivation landed first:
+        // re-verify against the fresh record, and issue no session unless
+        // the presented password still matches it.
+        const swapped = db.prepare("UPDATE members SET password_hash=? WHERE id=? AND password_hash=? AND status='active'")
+          .run(passwordCheck.migratedHash, m.id, m.password_hash);
+        if (!swapped.changes) {
+          const freshMember = memberById(m.id);
+          if (!freshMember || freshMember.status !== 'active' ||
+              !verifyPassword(f.password || '', freshMember.password_hash)) {
+            audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
+            return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
+          }
+        }
+      }
       if (recoveryUsed)
         db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
       ensureMfaGrace(m);
