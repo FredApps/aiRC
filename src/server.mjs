@@ -1766,7 +1766,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       // member snapshot is re-read under the write lock, audits are written
       // after the transaction settles so rollback cannot erase them, and
       // any thrown error rolls back before propagating.
-      let recoveryAudit = null;
+      let recoveryAudit = null, sessionToken, nextPath;
       db.exec('BEGIN IMMEDIATE');
       try {
         const locked = memberById(m.id);
@@ -1801,19 +1801,23 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         }
         if (recoveryUsed)
           db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
+        // Grace, audits and the persisted session row are inside the same
+        // transaction: no post-commit failure can spend a recovery code
+        // without a session, and the cookie is emitted only after commit.
+        ensureMfaGrace(locked);
+        const fresh = memberById(m.id);
+        const mfa = mfaState(fresh, now());
+        if (recoveryAudit) audit(m.handle, recoveryAudit, '');
+        audit(m.handle, 'auth.login', '', { metadata: { via: 'session', two_factor: !!locked.totp_secret, recovery_code: recoveryUsed } });
+        sessionToken = signSession(m.id, { mfaRecovery: recoveryUsed });
+        nextPath = (mfa.restricted || (mfa.required && !mfa.enrolled)) ? '/airc/totp'
+          : f.next && (f.next === '/airc' || f.next.startsWith('/airc/')) ? f.next : '/airc/app';
         db.exec('COMMIT');
       } catch (e) {
         try { db.exec('ROLLBACK'); } catch {}
         throw e;
       }
-      if (recoveryAudit) audit(m.handle, recoveryAudit, '');
-      ensureMfaGrace(m);
-      const fresh = memberById(m.id);
-      const mfa = mfaState(fresh, now());
-      audit(m.handle, 'auth.login', '', { metadata: { via: 'session', two_factor: !!m.totp_secret, recovery_code: recoveryUsed } });
-      const next = (mfa.restricted || (mfa.required && !mfa.enrolled)) ? '/airc/totp'
-        : f.next && (f.next === '/airc' || f.next.startsWith('/airc/')) ? f.next : '/airc/app';
-      res.writeHead(302, { location: next, 'set-cookie': `airc_session=${signSession(m.id, { mfaRecovery: recoveryUsed })}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
+      res.writeHead(302, { location: nextPath, 'set-cookie': `airc_session=${sessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
       return res.end();
     }
     if (p === '/logout') { if (auth) audit(auth.member.handle, 'auth.logout', ''); revokeSession(req); res.writeHead(302, { location: '/airc/', 'set-cookie': 'airc_session=; HttpOnly; Secure; Path=/airc; Max-Age=0' }); return res.end(); }
