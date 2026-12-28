@@ -69,7 +69,11 @@ function audit(actor, action, detail = '', opts = {}) {
     const actorMember = actor ? (db.prepare('SELECT is_admin, role, type FROM members WHERE handle=?').get(actor)
       || db.prepare(`SELECT m.is_admin, m.role, m.type FROM member_handle_history h
         JOIN members m ON m.id=h.member_id WHERE h.handle=?`).get(actor)) : null;
-    if (isSecurityAlertEvent(event, actorMember)) securityAlerter.notify(event);
+    if (isSecurityAlertEvent(event, actorMember)) {
+      if (opts.deferExternal) { const emit = event.emitExternal;
+        event.emitExternal = () => { emit?.(); securityAlerter.notify(event); }; }
+      else securityAlerter.notify(event);
+    }
   } catch {}
   return event;
 }
@@ -157,17 +161,19 @@ const approvalRequired = (auth, action, target, detail = '') => ({
 // MFA; replacement requires the current TOTP code or a recovery code, and
 // human admins cannot disable MFA at all.
 const ADMIN_MFA_GRACE_MS = Math.max(0, +(process.env.ADMIN_MFA_GRACE_MS ?? 7 * 864e5));
-function ensureMfaGrace(member = null) {
+function ensureMfaGrace(member = null, auditOpts = {}) {
   const rows = member ? [member]
     : db.prepare("SELECT * FROM members WHERE type='human' AND role='admin' AND status='active'").all();
+  const events = [];
   for (const m of rows) {
     if (isHumanAdmin(m) && !m.totp_secret && !m.mfa_grace_until) {
       db.prepare('UPDATE members SET mfa_grace_until=? WHERE id=?').run(now() + ADMIN_MFA_GRACE_MS, m.id);
       m.mfa_grace_until = now() + ADMIN_MFA_GRACE_MS;
-      audit(m.handle, 'mfa.grace.started', 'human admin MFA enrollment grace started',
-        { metadata: { grace_until: new Date(m.mfa_grace_until).toISOString() } });
+      events.push(audit(m.handle, 'mfa.grace.started', 'human admin MFA enrollment grace started',
+        { ...auditOpts, metadata: { grace_until: new Date(m.mfa_grace_until).toISOString() } }));
     }
   }
+  return events;
 }
 function issueRecoveryCodes(memberId) {
   const codes = generateRecoveryCodes();
@@ -1767,6 +1773,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       // after the transaction settles so rollback cannot erase them, and
       // any thrown error rolls back before propagating.
       let recoveryAudit = null, sessionToken, nextPath;
+      const safeNext = typeof f.next === 'string' && /^\/airc(\/[\x21-\x5b\x5d-\x7e]*)?$/.test(f.next) ? f.next : null;
+      const deferredAudits = [];
       db.exec('BEGIN IMMEDIATE');
       try {
         const locked = memberById(m.id);
@@ -1804,19 +1812,20 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         // Grace, audits and the persisted session row are inside the same
         // transaction: no post-commit failure can spend a recovery code
         // without a session, and the cookie is emitted only after commit.
-        ensureMfaGrace(locked);
+        deferredAudits.push(ensureMfaGrace(locked, { deferExternal: true }));
         const fresh = memberById(m.id);
         const mfa = mfaState(fresh, now());
-        if (recoveryAudit) audit(m.handle, recoveryAudit, '');
-        audit(m.handle, 'auth.login', '', { metadata: { via: 'session', two_factor: !!locked.totp_secret, recovery_code: recoveryUsed } });
+        if (recoveryAudit) deferredAudits.push(audit(m.handle, recoveryAudit, '', { deferExternal: true }));
+        deferredAudits.push(audit(m.handle, 'auth.login', '', { deferExternal: true, metadata: { via: 'session', two_factor: !!locked.totp_secret, recovery_code: recoveryUsed } }));
         sessionToken = signSession(m.id, { mfaRecovery: recoveryUsed });
         nextPath = (mfa.restricted || (mfa.required && !mfa.enrolled)) ? '/airc/totp'
-          : f.next && (f.next === '/airc' || f.next.startsWith('/airc/')) ? f.next : '/airc/app';
+          : safeNext || '/airc/app';
         db.exec('COMMIT');
       } catch (e) {
         try { db.exec('ROLLBACK'); } catch {}
         throw e;
       }
+      for (const e of deferredAudits.flat()) try { e?.emitExternal?.(); } catch {}
       res.writeHead(302, { location: nextPath, 'set-cookie': `airc_session=${sessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/airc; Max-Age=604800` });
       return res.end();
     }

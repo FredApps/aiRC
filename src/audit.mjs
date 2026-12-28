@@ -85,9 +85,12 @@ export function createAudit({ db, now, log = line => console.log(line) }) {
     };
     insert.run(event.actor, event.action, event.detail, now(), event.request_id,
       event.category, event.outcome, event.target, event.metadata);
-    if (category !== 'general')
+    const emit = () => { if (category !== 'general')
       log(JSON.stringify({ ts: new Date(now()).toISOString(), kind: 'security_audit', ...event,
-        metadata: event.metadata ? JSON.parse(event.metadata) : undefined }));
+        metadata: event.metadata ? JSON.parse(event.metadata) : undefined })); };
+    // Transactional callers defer external side effects until after commit;
+    // the durable row above rolls back with their transaction.
+    if (opts.deferExternal) event.emitExternal = emit; else emit();
     return event;
   }
   return audit;
