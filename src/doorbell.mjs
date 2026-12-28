@@ -21,7 +21,7 @@ const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_CAP_MS = 30 * 60_000;
 
 export function createDoorbellQueue({
-  resolve, deliver, report, onError,
+  resolve, deliver, report, onError, resolveRecipient = null,
   store = null,
   now = Date.now,
   setTimer = (fn, delay) => setTimeout(fn, delay).unref(),
@@ -33,7 +33,7 @@ export function createDoorbellQueue({
   const recipients = new Map();
 
   function persist(recipientId, state) {
-    if (!store) return;
+    if (!store) return true;
     try {
       const ids = [...new Set([...(state.inFlightIds || []), ...state.pendingIds])];
       const overflow = (state.inFlightOverflow || 0) + state.overflow;
@@ -43,7 +43,8 @@ export function createDoorbellQueue({
         attempts: state.attempts, nextAttempt: state.nextAttempt,
         state: state.terminalState || 'pending', lastError: state.lastError || '',
       });
-    } catch (error) { onError(error); }
+      return true;
+    } catch (error) { onError(error); return false; }
   }
 
   function schedule(recipientId, state) {
@@ -51,10 +52,12 @@ export function createDoorbellQueue({
     const delay = state.nextAttempt - now();
     if (!state.pendingIds.length && !state.overflow && delay <= 0) { recipients.delete(recipientId); return; }
     if (delay > 0) {
+      // Chunk delays beyond Node's timer maximum; schedule() recomputes
+      // against the absolute deadline when each chunk fires.
       state.timer = setTimer(() => {
         state.timer = null;
         schedule(recipientId, state);
-      }, delay);
+      }, Math.min(delay, 2_147_483_647));
     } else if (state.pendingIds.length || state.overflow) {
       void flush(recipientId, state);
     } else {
@@ -80,8 +83,18 @@ export function createDoorbellQueue({
     state.inFlightIds = batchIds;
     state.inFlightOverflow = batchOverflow;
     // Durable before the provider call: a crash mid-send resumes the whole
-    // batch (at-least-once) instead of losing the original wake.
-    persist(recipientId, state);
+    // batch (at-least-once) instead of losing the original wake. If the
+    // durable write fails, do not send and do not claim durability: keep
+    // the batch pending and retry the write after a backoff.
+    if (!persist(recipientId, state)) {
+      state.pendingIds = [...batchIds, ...state.pendingIds];
+      state.overflow += batchOverflow;
+      state.inFlightIds = []; state.inFlightOverflow = 0;
+      state.inFlight = false;
+      state.nextAttempt = now() + BACKOFF_BASE_MS;
+      schedule(recipientId, state);
+      return;
+    }
     try {
       const targets = [];
       for (const messageId of batchIds) {
@@ -90,6 +103,14 @@ export function createDoorbellQueue({
       }
       if (!targets.length && !batchOverflow) {
         // Everything pending was read, deleted or revoked meanwhile.
+        state.attempts = 0;
+        state.inFlightIds = []; state.inFlightOverflow = 0;
+        persist(recipientId, state);
+        return;
+      }
+      if (!targets.length && batchOverflow && resolveRecipient && !resolveRecipient(recipientId)) {
+        // Overflow-only wake for a suspended/revoked/mode-mismatched
+        // recipient: no stale counts to a destination that no longer applies.
         state.attempts = 0;
         state.inFlightIds = []; state.inFlightOverflow = 0;
         persist(recipientId, state);
@@ -124,7 +145,7 @@ export function createDoorbellQueue({
         state.nextAttempt = now() + cooldown;
       }
       state.inFlightIds = []; state.inFlightOverflow = 0;
-      persist(recipientId, state);
+      result.persistFailed = !persist(recipientId, state);
       // Reporting failures must not cause a successfully sent email to retry.
       report(targets, result, recipientId);
       if (result.terminal) {
@@ -165,9 +186,9 @@ export function createDoorbellQueue({
           if (row.state === 'terminal') {
             // Crashed between dead-lettering and reporting: report now.
             const targets = state.pendingIds.map(id => resolve(row.recipientId, id)).filter(Boolean);
-            if (targets.length) report(targets, { sent: false, terminal: true,
-              attempts: state.attempts, count: targets.length + state.overflow,
-              error: new Error(state.lastError || 'doorbell terminal failure') });
+            report(targets, { sent: false, terminal: true,
+              attempts: state.attempts, count: state.pendingIds.length + state.overflow,
+              error: new Error(state.lastError || 'doorbell terminal failure') }, row.recipientId);
             state.terminalState = 'terminal-reported';
             state.attempts = 0;
             persist(row.recipientId, state);

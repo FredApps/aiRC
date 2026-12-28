@@ -221,3 +221,51 @@ test('terminal failure is dead-lettered durably before it is reported', async ()
   assert.equal(rows.get('dot').state, 'terminal-reported');
   assert.deepEqual(rows.get('dot').messageIds, [1], 'dead letter retains the wake');
 });
+
+test('overflow-only wake is suppressed when the recipient no longer applies', async () => {
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const permitted = new Set([1, 2, 3]);
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    resolveRecipient: () => null, // suspended / revoked / mentions-mode
+    deliver: async (targets, overflow) => deliveries.push([targets.length, overflow]),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'room', 1);
+  await new Promise(r => setImmediate(r));
+  enqueue('dot', 'room', 2); enqueue('dot', 'room', 3); enqueue('dot', 'room', 4);
+  permitted.delete(2); permitted.delete(3);
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(deliveries, [[1, 0]], 'no stale overflow count sent');
+});
+
+test('a durable-write failure blocks the send instead of claiming durability', async () => {
+  const store = {
+    loadAll: () => [],
+    save: () => { throw new Error('disk full'); },
+    clear: () => {},
+  };
+  const f = fixture(async () => {}, () => {}, store);
+  f.push('dot', 'room', 1);
+  await f.advance(0);
+  assert.equal(f.deliveries.length, 0, 'no send without a durable pending row');
+  assert.ok(f.errors.length >= 1);
+});
+
+test('delays beyond the Node timer maximum are chunked against the absolute deadline', async () => {
+  let calls = 0;
+  const f = fixture(async () => {
+    calls += 1;
+    if (calls === 1) { const e = new Error('resend 429'); e.retryAfterMs = 40 * 24 * 60 * 60_000; throw e; }
+  });
+  f.push('dot', 'room', 1);
+  await f.advance(0);
+  await f.advance(2_147_483_647);
+  assert.equal(calls, 1, 'chunk boundary does not send early');
+  await f.advance(40 * 24 * 60 * 60_000);
+  assert.equal(calls, 2);
+});
