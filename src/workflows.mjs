@@ -181,7 +181,7 @@ export function createWorkflows({ db, areFriends, memberById }) {
         }
         workflows.push({
           id: w.id, title: w.title, owner: owner.handle, ...mine.details, members,
-          revision: revisionOf(w, tasks),
+          revision: me.id === owner.id ? revisionOf(w, tasks) : null,
           ...(me.id === owner.id && {
             mcpGrants: [...mcpGrants.values()].map(({ agent, scope, root, create }) => ({ agent, scope, root, create })),
           }),
@@ -199,18 +199,24 @@ export function createWorkflows({ db, areFriends, memberById }) {
     });
   }
 
-  // Inventory fingerprint the delete confirmation binds to: any task,
-  // status, assignment, sharing or grant change makes it stale.
+  // Owner-only opaque inventory fingerprint the delete confirmation binds
+  // to, over the full deletion-relevant state in canonical structured
+  // form: title, every task (title, status, assignment, owner,
+  // dependencies), sharing scope/root/permissions, contributed agents,
+  // MCP grants, and offers. Never exposed to collaborators or viewers,
+  // so it cannot fingerprint inventory they cannot see.
   function revisionOf(w, tasks) {
-    const parts = [w.title,
-      ...[...tasks.values()].map(t => [t.id, t.title, t.status, t.agent_id].join(':')),
-      ...sql('SELECT member_id,role FROM workflow_members WHERE workflow_id=? ORDER BY member_id').all(w.id)
-        .map(r => r.member_id + ':' + r.role),
-      ...sql('SELECT agent_id FROM workflow_agents WHERE workflow_id=? ORDER BY agent_id').all(w.id)
-        .map(r => 'agent:' + r.agent_id),
-      ...sql('SELECT agent_id FROM workflow_mcp_grants WHERE workflow_id=? ORDER BY agent_id').all(w.id)
-        .map(r => 'grant:' + r.agent_id)];
-    return crypto.createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 32);
+    const state = {
+      title: w.title, owner: w.owner_id,
+      tasks: [...tasks.values()].map(t => [t.id, t.title, t.status, t.agent_id, t.agent_owner_id, t.deps]),
+      members: sql('SELECT member_id,role,scope,root_task,permissions FROM workflow_members WHERE workflow_id=? ORDER BY member_id').all(w.id),
+      agents: sql('SELECT agent_id,owner_id FROM workflow_agents WHERE workflow_id=? ORDER BY agent_id').all(w.id),
+      grants: sql('SELECT agent_id,owner_id,scope,root_task,can_create FROM workflow_mcp_grants WHERE workflow_id=? ORDER BY agent_id').all(w.id),
+      offers: sql(`SELECT o.task_id,o.agent_id,o.owner_id FROM workflow_offers o
+        JOIN workflow_tasks wt ON wt.task_id=o.task_id WHERE wt.workflow_id=?
+        ORDER BY o.task_id,o.agent_id`).all(w.id),
+    };
+    return crypto.createHash('sha256').update(JSON.stringify(state)).digest('hex').slice(0, 32);
   }
 
   function createWorkflow(ownerId, title) {

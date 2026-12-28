@@ -293,3 +293,21 @@ test('owner can delete a workflow; collaborators cannot; page offers help and de
   assert.deepEqual((await canvas(bob)).workflows, [], 'deleted workflow gone for collaborators too');
   await act(anna, 'delete', { confirmRevision: revision }, 404);
 });
+
+test('deleting with active work needs explicit acknowledgement', async t => {
+  const { anna, bob, canvas, mcp } = await fixture(t);
+  const { id: workflow } = await canvas(anna, { action: 'create', title: 'Active' });
+  const act = (user, action, fields, status) => canvas(user, { workflow, action, ...fields }, status);
+  await act(anna, 'member', { handle: 'bob', role: 'collaborator' });
+  await act(bob, 'contribute', { agent: 'agent' });
+  const { id: task } = await act(anna, 'task', { title: 'Running', agent: 'agent' });
+  await mcp('airc_task_update', { id: task, status: 'working' });
+  const revision = (await canvas(anna)).workflows[0].revision;
+  assert.ok(revision, 'owner receives an opaque revision');
+  assert.equal((await canvas(bob)).workflows[0].revision, null,
+    'collaborator never receives the inventory fingerprint');
+  await act(anna, 'delete', { confirmRevision: revision }, 409);
+  assert.equal((await canvas(anna)).workflows.length, 1, 'active deletion refused without acknowledgement');
+  const result = await act(anna, 'delete', { confirmRevision: revision, acknowledgeActive: true });
+  assert.equal(result.deleted, workflow, 'acknowledged active deletion proceeds');
+});
