@@ -1779,12 +1779,11 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         const swapped = db.prepare("UPDATE members SET password_hash=? WHERE id=? AND password_hash=? AND status='active'")
           .run(passwordCheck.migratedHash, m.id, m.password_hash);
         if (!swapped.changes) {
-          const freshMember = memberById(m.id);
-          if (!freshMember || freshMember.status !== 'active' ||
-              !verifyPassword(f.password || '', freshMember.password_hash)) {
-            audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
-            return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
-          }
+          // Fail closed: a concurrent reset/change/deactivation landed
+          // first, so this attempt's factor and recovery state may be
+          // stale. No session; the user retries complete authentication.
+          audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
+          return send(res, 401, page('Login', '<h1>Login</h1><p>Your account changed during sign-in. Please try again.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
         }
       }
       if (recoveryUsed)
