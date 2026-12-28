@@ -1752,7 +1752,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     if (p === '/login' && req.method === 'POST') {
       if (!rateLimit('login:' + req.socket.remoteAddress, 20, 600e3)) return send(res, 429, { error: 'rate limited' });
       const f = await readForm(req);
-      const m = db.prepare('SELECT * FROM members WHERE handle=?').get(f.handle);
+      const handle = String(f.handle || '').trim().toLowerCase().slice(0, 60);
+      const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
       let recoveryUsed = false;
       const passwordOk = m && m.status === 'active' && verifyPassword(f.password || '', m.password_hash);
       let secondFactorOk = !m?.totp_secret;
@@ -1766,7 +1767,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         }
       }
       if (!passwordOk || !secondFactorOk) {
-        audit(String(f.handle || '').slice(0, 60), 'auth.login.failed', '', { outcome: 'failure' });
+        audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
       if (recoveryUsed)
