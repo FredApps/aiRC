@@ -42,7 +42,8 @@ export function createDoorbellQueue({
       if (!ids.length && !overflowIds.length && !overflow && !state.discardedMin && !state.terminalState) store.clear(recipientId);
       else store.save(recipientId, {
         messageIds: ids, overflowIds, overflow,
-        discardedMin: state.discardedMin || 0, discardedMax: state.discardedMax || 0,
+        discardedMin: state.inFlightDiscardedMin ? Math.min(state.inFlightDiscardedMin, state.discardedMin || state.inFlightDiscardedMin) : (state.discardedMin || 0),
+        discardedMax: Math.max(state.inFlightDiscardedMax || 0, state.discardedMax || 0),
         attempts: state.attempts, nextAttempt: state.nextAttempt,
         state: state.terminalState || 'pending', lastError: state.lastError || '',
       });
@@ -110,6 +111,8 @@ export function createDoorbellQueue({
     state.overflow = 0;
     state.overflowIds = [];
     state.inFlight = true;
+    state.inFlightDiscardedMin = state.discardedMin;
+    state.inFlightDiscardedMax = state.discardedMax;
     state.inFlightIds = batchIds;
     state.inFlightOverflow = batchOverflow;
     state.inFlightOverflowIds = batchOverflowIds;
@@ -122,6 +125,7 @@ export function createDoorbellQueue({
       state.overflow += batchOverflow;
       mergeOverflowIds(state, batchOverflowIds);
       state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
+      state.inFlightDiscardedMin = 0; state.inFlightDiscardedMax = 0;
       state.inFlight = false;
       state.nextAttempt = now() + BACKOFF_BASE_MS;
       schedule(recipientId, state);
@@ -134,12 +138,24 @@ export function createDoorbellQueue({
         if (target) targets.push(target);
       }
       if (!targets.length && state.discardedMin && scanEligible) {
-        // Evicted overflow identities: paginated scan of the discarded
-        // range for anything still eligible, so the final wake survives.
-        for (const target of scanEligible(recipientId, state.discardedMin, state.discardedMax)) {
-          if (target) targets.push(target);
+        // Evicted overflow identities: bounded paginated scan of the
+        // discarded range for anything still eligible. The range is
+        // consumed only after provider acceptance or an exhaustive
+        // no-eligible resolution, never merely because the scan found one.
+        const scan = scanEligible(recipientId, state.discardedMin, state.discardedMax);
+        const found = Array.isArray(scan) ? scan : scan.targets;
+        for (const target of found) if (target) targets.push(target);
+        if (!targets.length && !Array.isArray(scan) && !scan.exhausted) {
+          // Safe continuation: advance the watermark past the scanned
+          // prefix and reschedule, bounding synchronous scan work.
+          state.discardedMin = scan.nextMin;
+          state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
+          state.inFlightDiscardedMin = 0; state.inFlightDiscardedMax = 0;
+          state.nextAttempt = now();
+          persist(recipientId, state);
+          return;
         }
-        if (targets.length) { state.discardedMin = 0; state.discardedMax = 0; }
+        if (!targets.length) { state.discardedMin = 0; state.discardedMax = 0; }
       }
       if (!targets.length && !batchOverflow && !state.discardedMin) {
         // Everything pending was read, deleted or revoked meanwhile.
@@ -185,9 +201,21 @@ export function createDoorbellQueue({
       if (result.sent) {
         state.attempts = 0;
         state.lastError = '';
+        // Provider acceptance consumes the snapshotted discarded range,
+        // including when a retained target carried the wake.
+        if (state.inFlightDiscardedMin && state.discardedMin === state.inFlightDiscardedMin) {
+          if (state.discardedMax > state.inFlightDiscardedMax) {
+            // New evictions arrived during the send; keep only their range.
+            state.discardedMin = state.inFlightDiscardedMax + 1;
+          } else {
+            state.discardedMin = 0;
+            state.discardedMax = 0;
+          }
+        }
         state.nextAttempt = now() + cooldown;
       }
       state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
+      state.inFlightDiscardedMin = 0; state.inFlightDiscardedMax = 0;
       result.persistFailed = !persist(recipientId, state);
       if (result.persistFailed) schedulePersistRetry(recipientId, state);
       // Reporting failures must not cause a successfully sent email to retry.
@@ -208,7 +236,7 @@ export function createDoorbellQueue({
   function stateFor(recipientId) {
     let state = recipients.get(recipientId);
     if (!state) {
-      state = { pendingIds: [], overflow: 0, attempts: 0, nextAttempt: now(), inFlightIds: [], inFlightOverflow: 0, inFlightOverflowIds: [], overflowIds: [], discardedMin: 0, discardedMax: 0, generation: 0, dirty: false, persistTimer: null, terminalState: '', lastError: '',
+      state = { pendingIds: [], overflow: 0, attempts: 0, nextAttempt: now(), inFlightIds: [], inFlightOverflow: 0, inFlightOverflowIds: [], overflowIds: [], discardedMin: 0, discardedMax: 0, inFlightDiscardedMin: 0, inFlightDiscardedMax: 0, generation: 0, dirty: false, persistTimer: null, terminalState: '', lastError: '',
         inFlight: false, timer: null };
       recipients.set(recipientId, state);
     }

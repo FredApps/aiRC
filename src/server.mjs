@@ -692,10 +692,13 @@ const enqueueDoorbell = createDoorbellQueue({
   },
   scanEligible(memberId, minId, maxId) {
     const member = memberById(memberId);
-    if (member?.status !== 'active' || !member.doorbell_email) return [];
+    if (member?.status !== 'active' || !member.doorbell_email)
+      return { targets: [], nextMin: maxId + 1, exhausted: true };
     const out = [];
     let after = minId - 1;
-    while (after < maxId && out.length < 100) {
+    let pages = 0;
+    while (after < maxId && out.length < 100 && pages < 10) {
+      pages += 1;
       const page = db.prepare('SELECT id FROM messages WHERE id>? AND id<=? ORDER BY id LIMIT 200').all(after, maxId);
       if (!page.length) break;
       for (const { id } of page) {
@@ -707,7 +710,7 @@ const enqueueDoorbell = createDoorbellQueue({
         if (out.length >= 100) break;
       }
     }
-    return out;
+    return { targets: out, nextMin: after + 1, exhausted: after >= maxId || out.length >= 100 };
   },
   resolveRecipient(memberId) {
     const member = memberById(memberId);

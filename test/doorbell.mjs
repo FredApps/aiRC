@@ -336,3 +336,66 @@ test('stale persist-retry timer cannot clear a newer generation row', async () =
   await f.advance(120_000); // old retry timer fires during cooldown
   assert.deepEqual(rows.get('dot')?.messageIds, [2], 'newer row untouched by stale timer');
 });
+
+test('scan-only eligible wake survives a 429 and lands on retry', async () => {
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const permitted = new Set([1, 5]);
+  let calls = 0;
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    resolveRecipient: () => null,
+    scanEligible: (member, min, max) => {
+      const out = [];
+      for (let id = min; id <= max; id++) if (permitted.has(id)) out.push({ member, message: id });
+      return { targets: out, nextMin: max + 1, exhausted: true };
+    },
+    deliver: async (targets) => {
+      calls += 1;
+      deliveries.push(targets.map(t => t.message));
+      if (calls === 2) { const e = new Error('resend 429'); e.retryAfterMs = 5000; throw e; }
+    },
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'dm', 1);
+  await new Promise(r => setImmediate(r));
+  for (let i = 2; i <= 130; i++) enqueue('dot', 'dm', i);
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(deliveries.at(-1), [5], 'scan found sole evicted eligible');
+  time += 5000;
+  for (const [h, t] of [...timers]) if (t.deadline <= time) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(deliveries.at(-1), [5], 'retry still carries the scanned wake');
+  assert.equal(calls, 3);
+});
+
+test('retained-target success consumes the discarded range, new arrivals keep theirs', async () => {
+  const rows = new Map();
+  const store = {
+    loadAll: () => [...rows].map(([recipientId, row]) => ({ recipientId, ...row })),
+    save: (id, row) => rows.set(id, row),
+    clear: (id) => rows.delete(id),
+  };
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const permitted = new Set([1, 2]);
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2, store,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    resolveRecipient: () => null,
+    scanEligible: () => ({ targets: [], nextMin: 0, exhausted: true }),
+    deliver: async (targets) => deliveries.push(targets.map(t => t.message)),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'dm', 1);
+  await new Promise(r => setImmediate(r));
+  for (let i = 2; i <= 130; i++) enqueue('dot', 'dm', i);
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(deliveries.at(-1), [2], 'retained target carried the wake');
+  assert.equal(rows.has('dot'), false, 'discarded range consumed, no orphan row');
+});
