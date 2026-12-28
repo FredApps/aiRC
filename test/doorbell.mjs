@@ -169,7 +169,7 @@ test('overflow beyond the pending cap still wakes when retained IDs become ineli
     clear: (id) => rows.delete(id),
   };
   let time = 0; const timers = new Map(); const deliveries = [];
-  const permitted = new Set([1, 2, 3]);
+  const permitted = new Set([1, 2, 3, 4]);
   const enqueue = createDoorbellQueue({
     now: () => time, random: () => 0, store, maxPending: 2,
     setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
@@ -186,8 +186,8 @@ test('overflow beyond the pending cap still wakes when retained IDs become ineli
   time = delay + 1;
   for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
   await new Promise(r => setImmediate(r));
-  assert.deepEqual(deliveries.at(-1), [[], 1, delay + 1],
-    'generic overflow wake fires instead of clearing silently');
+  assert.deepEqual(deliveries.at(-1), [[4], 0, delay + 1],
+    'retained overflow identity wakes instead of clearing silently');
 });
 
 test('a long provider Retry-After is respected as a minimum, never capped below it', async () => {
@@ -268,4 +268,25 @@ test('delays beyond the Node timer maximum are chunked against the absolute dead
   assert.equal(calls, 1, 'chunk boundary does not send early');
   await f.advance(40 * 24 * 60 * 60_000);
   assert.equal(calls, 2);
+});
+
+test('mentions-mode overflow identities are rechecked, not blanket-rejected', async () => {
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const permitted = new Set([1, 2, 3, 4]);
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => permitted.has(message) ? { member, message } : null,
+    resolveRecipient: () => null, // mentions-mode: anonymous overflow alone must not ring
+    deliver: async (targets, overflow) => deliveries.push([targets.map(t => t.message), overflow]),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'dm', 1);
+  await new Promise(r => setImmediate(r));
+  enqueue('dot', 'dm', 2); enqueue('dot', 'dm', 3); enqueue('dot', 'dm', 4);
+  permitted.delete(2); permitted.delete(3); // retained read; overflow identity 4 still unread
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(deliveries.at(-1), [[4], 0], 'valid overflow DM still wakes a mentions-mode Dot');
 });

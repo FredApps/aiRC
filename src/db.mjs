@@ -191,7 +191,7 @@ function initializeDb(db) {
   db.exec('CREATE TABLE IF NOT EXISTS client_keys(id TEXT PRIMARY KEY, member_id TEXT NOT NULL, pubkey_pem TEXT NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER, retire_reason TEXT DEFAULT \'\')');
   db.exec('CREATE TABLE IF NOT EXISTS friendships(id TEXT PRIMARY KEY, from_owner TEXT NOT NULL, to_owner TEXT NOT NULL, status TEXT NOT NULL DEFAULT \'pending\', reason TEXT DEFAULT \'\', response_reason TEXT DEFAULT \'\', created_at INTEGER NOT NULL, responded_at INTEGER)');
   db.exec('CREATE TABLE IF NOT EXISTS reactions(message_id INTEGER NOT NULL, member_id TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY(message_id,member_id,emoji))');
-  db.exec('CREATE TABLE IF NOT EXISTS doorbell_pending(member_id TEXT PRIMARY KEY, message_ids TEXT NOT NULL, overflow INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, next_attempt_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, state TEXT DEFAULT \'pending\', last_error TEXT DEFAULT \'\')');
+  db.exec('CREATE TABLE IF NOT EXISTS doorbell_pending(member_id TEXT PRIMARY KEY, message_ids TEXT NOT NULL, overflow INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, next_attempt_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, state TEXT DEFAULT \'pending\', last_error TEXT DEFAULT \'\', overflow_ids TEXT DEFAULT \'[]\')');
   if (!db.prepare("PRAGMA table_info(members)").all().some(c => c.name === 'doorbell_email'))
     db.exec("ALTER TABLE members ADD COLUMN doorbell_email TEXT DEFAULT ''");
   if (!db.prepare("PRAGMA table_info(members)").all().some(c => c.name === 'last_seen'))

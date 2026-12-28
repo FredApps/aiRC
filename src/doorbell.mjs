@@ -16,6 +16,7 @@
 // transient provider limit.
 export const DOORBELL_COOLDOWN_MS = 15 * 60_000;
 export const DOORBELL_MAX_PENDING = 1000;
+export const DOORBELL_MAX_OVERFLOW_IDS = 100;
 export const DOORBELL_MAX_ATTEMPTS = 8;
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_CAP_MS = 30 * 60_000;
@@ -36,10 +37,11 @@ export function createDoorbellQueue({
     if (!store) return true;
     try {
       const ids = [...new Set([...(state.inFlightIds || []), ...state.pendingIds])];
+      const overflowIds = [...new Set([...(state.inFlightOverflowIds || []), ...state.overflowIds])];
       const overflow = (state.inFlightOverflow || 0) + state.overflow;
-      if (!ids.length && !overflow && !state.terminalState) store.clear(recipientId);
+      if (!ids.length && !overflowIds.length && !overflow && !state.terminalState) store.clear(recipientId);
       else store.save(recipientId, {
-        messageIds: ids, overflow,
+        messageIds: ids, overflowIds, overflow,
         attempts: state.attempts, nextAttempt: state.nextAttempt,
         state: state.terminalState || 'pending', lastError: state.lastError || '',
       });
@@ -47,10 +49,15 @@ export function createDoorbellQueue({
     } catch (error) { onError(error); return false; }
   }
 
+  function schedulePersistRetry(recipientId, state) {
+    setTimer(() => { if (!persist(recipientId, state)) schedulePersistRetry(recipientId, state); },
+      BACKOFF_BASE_MS);
+  }
+
   function schedule(recipientId, state) {
     if (state.inFlight || state.timer || state.terminalState) return;
     const delay = state.nextAttempt - now();
-    if (!state.pendingIds.length && !state.overflow && delay <= 0) { recipients.delete(recipientId); return; }
+    if (!state.pendingIds.length && !state.overflowIds.length && !state.overflow && delay <= 0) { recipients.delete(recipientId); return; }
     if (delay > 0) {
       // Chunk delays beyond Node's timer maximum; schedule() recomputes
       // against the absolute deadline when each chunk fires.
@@ -58,7 +65,7 @@ export function createDoorbellQueue({
         state.timer = null;
         schedule(recipientId, state);
       }, Math.min(delay, 2_147_483_647));
-    } else if (state.pendingIds.length || state.overflow) {
+    } else if (state.pendingIds.length || state.overflowIds.length || state.overflow) {
       void flush(recipientId, state);
     } else {
       recipients.delete(recipientId);
@@ -77,11 +84,14 @@ export function createDoorbellQueue({
   async function flush(recipientId, state) {
     const batchIds = state.pendingIds;
     const batchOverflow = state.overflow;
+    const batchOverflowIds = state.overflowIds;
     state.pendingIds = [];
     state.overflow = 0;
+    state.overflowIds = [];
     state.inFlight = true;
     state.inFlightIds = batchIds;
     state.inFlightOverflow = batchOverflow;
+    state.inFlightOverflowIds = batchOverflowIds;
     // Durable before the provider call: a crash mid-send resumes the whole
     // batch (at-least-once) instead of losing the original wake. If the
     // durable write fails, do not send and do not claim durability: keep
@@ -89,7 +99,8 @@ export function createDoorbellQueue({
     if (!persist(recipientId, state)) {
       state.pendingIds = [...batchIds, ...state.pendingIds];
       state.overflow += batchOverflow;
-      state.inFlightIds = []; state.inFlightOverflow = 0;
+      state.overflowIds = [...batchOverflowIds, ...state.overflowIds];
+      state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
       state.inFlight = false;
       state.nextAttempt = now() + BACKOFF_BASE_MS;
       schedule(recipientId, state);
@@ -97,14 +108,14 @@ export function createDoorbellQueue({
     }
     try {
       const targets = [];
-      for (const messageId of batchIds) {
+      for (const messageId of [...batchIds, ...batchOverflowIds]) {
         const target = resolve(recipientId, messageId);
         if (target) targets.push(target);
       }
       if (!targets.length && !batchOverflow) {
         // Everything pending was read, deleted or revoked meanwhile.
         state.attempts = 0;
-        state.inFlightIds = []; state.inFlightOverflow = 0;
+        state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
         persist(recipientId, state);
         return;
       }
@@ -112,7 +123,7 @@ export function createDoorbellQueue({
         // Overflow-only wake for a suspended/revoked/mode-mismatched
         // recipient: no stale counts to a destination that no longer applies.
         state.attempts = 0;
-        state.inFlightIds = []; state.inFlightOverflow = 0;
+        state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
         persist(recipientId, state);
         return;
       }
@@ -131,11 +142,13 @@ export function createDoorbellQueue({
           state.terminalState = 'terminal';
           state.pendingIds = [...batchIds, ...state.pendingIds];
           state.overflow += batchOverflow;
+          state.overflowIds = [...batchOverflowIds, ...state.overflowIds];
           state.nextAttempt = now() + cooldown;
         } else {
           // Keep the whole batch pending; newer arrivals join it.
           state.pendingIds = [...batchIds, ...state.pendingIds];
           state.overflow += batchOverflow;
+          state.overflowIds = [...batchOverflowIds, ...state.overflowIds];
           state.nextAttempt = now() + backoffMs(state.attempts, error);
         }
       }
@@ -144,14 +157,15 @@ export function createDoorbellQueue({
         state.lastError = '';
         state.nextAttempt = now() + cooldown;
       }
-      state.inFlightIds = []; state.inFlightOverflow = 0;
+      state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
       result.persistFailed = !persist(recipientId, state);
+      if (result.persistFailed) schedulePersistRetry(recipientId, state);
       // Reporting failures must not cause a successfully sent email to retry.
       report(targets, result, recipientId);
       if (result.terminal) {
         state.terminalState = 'terminal-reported';
         state.attempts = 0;
-        persist(recipientId, state);
+        if (!persist(recipientId, state)) schedulePersistRetry(recipientId, state);
       }
     } catch (error) {
       onError(error);
@@ -164,7 +178,7 @@ export function createDoorbellQueue({
   function stateFor(recipientId) {
     let state = recipients.get(recipientId);
     if (!state) {
-      state = { pendingIds: [], overflow: 0, attempts: 0, nextAttempt: now(), inFlightIds: [], inFlightOverflow: 0, terminalState: '', lastError: '',
+      state = { pendingIds: [], overflow: 0, attempts: 0, nextAttempt: now(), inFlightIds: [], inFlightOverflow: 0, inFlightOverflowIds: [], overflowIds: [], terminalState: '', lastError: '',
         inFlight: false, timer: null };
       recipients.set(recipientId, state);
     }
@@ -175,8 +189,10 @@ export function createDoorbellQueue({
   if (store) {
     try {
       for (const row of store.loadAll()) {
+       try {
         const state = stateFor(row.recipientId);
         state.pendingIds = [...row.messageIds];
+        state.overflowIds = [...(row.overflowIds || [])];
         state.overflow = row.overflow || 0;
         state.attempts = row.attempts || 0;
         state.nextAttempt = row.nextAttempt || now();
@@ -196,6 +212,7 @@ export function createDoorbellQueue({
           continue;
         }
         schedule(row.recipientId, state);
+       } catch (error) { onError(error); }
       }
     } catch (error) { onError(error); }
   }
@@ -211,7 +228,15 @@ export function createDoorbellQueue({
     }
     if (!state.pendingIds.includes(messageId) && !(state.inFlightIds || []).includes(messageId)) {
       if (state.pendingIds.length + (state.inFlightIds || []).length < maxPending) state.pendingIds.push(messageId);
-      else state.overflow += 1;
+      else {
+        // Retain the latest overflow identities so eligibility (mode,
+        // unread, access) can be rechecked for them at send time.
+        state.overflowIds.push(messageId);
+        if (state.overflowIds.length > DOORBELL_MAX_OVERFLOW_IDS) {
+          state.overflowIds.shift();
+          state.overflow += 1;
+        }
+      }
     }
     persist(recipientId, state);
     schedule(recipientId, state);
