@@ -311,3 +311,17 @@ test('deleting with active work needs explicit acknowledgement', async t => {
   const result = await act(anna, 'delete', { confirmRevision: revision, acknowledgeActive: true });
   assert.equal(result.deleted, workflow, 'acknowledged active deletion proceeds');
 });
+
+test('workflow deletion rolls back when its audit record fails', async t => {
+  const { db, anna, canvas } = await fixture(t);
+  const { id: workflow } = await canvas(anna, { action: 'create', title: 'Guarded' });
+  const revision = (await canvas(anna)).workflows[0].revision;
+  db.exec(`CREATE TRIGGER fail_delete_audit BEFORE INSERT ON audit
+    WHEN NEW.action='workflow.delete' BEGIN SELECT RAISE(ABORT, 'forced'); END`);
+  await canvas(anna, { workflow, action: 'delete', confirmRevision: revision }, 500);
+  assert.equal((await canvas(anna)).workflows.length, 1,
+    'deletion rolled back with its failed audit record');
+  db.exec('DROP TRIGGER fail_delete_audit');
+  const result = await canvas(anna, { workflow, action: 'delete', confirmRevision: revision });
+  assert.equal(result.deleted, workflow, 'deletion succeeds once audit can land');
+});
