@@ -120,7 +120,7 @@ export function canvasPage() {
   <section class="panel" aria-label="Agent canvas">
     <div class="row toolbar"><b>Agent canvas</b>
       <select id="cvWorkflow" aria-label="Workflow" hidden></select>
-      <button id="cvCreate" class="end" disabled>+ New workflow</button>
+      <button id="cvHelp" class="end">Help</button><button id="cvCreate" disabled>+ New workflow</button>
     </div>
     <p id="cvError" role="alert"></p>
     <div id="cvWelcome" class="empty"><h1>Loading workflows…</h1></div>
@@ -129,7 +129,7 @@ export function canvasPage() {
         <div class="grow"><h1 id="cvTitle"></h1><div class="row dim"><span id="cvRole" class="badge"></span><span id="cvStats"></span></div></div>
         <button id="cvAccess">Access</button><button id="cvAgentAccess" hidden>Agent access</button>
         <button id="cvContribute">Contribute agents</button>
-        <button id="cvAdd" class="primary">+ New task</button>
+        <button id="cvAdd" class="primary">+ New task</button><button id="cvDelete" hidden>Delete workflow</button>
       </div>
       <div id="cvRoster" class="row"></div>
       <div class="row hint"><span>Click a task for details · Drag to arrange</span><button id="cvReset" class="end">Reset layout</button></div>
@@ -622,6 +622,7 @@ function canvasClient() {
          JSON.stringify(previous.mcpGrants) !== JSON.stringify(workflow.mcpGrants))) agentAccess();
     $('Contribute').hidden = role !== 'collaborator' || !workflow.permissions.contribute;
     $('Add').hidden = !workflow.permissions.create;
+    $('Delete').hidden = role !== 'owner';
     $('Reset').parentElement.hidden = !tasks.length;
     $('Reset').parentElement.querySelector('span').textContent =
       'Click a task for details · Drag to arrange' + (role === 'owner' && agents.length ? ' · Drop an agent to assign' : '');
@@ -697,22 +698,64 @@ function canvasClient() {
     poll = null;
     $('Message').textContent = $('Error').textContent = '';
     $('Project').inert = body.inert = true;
-    $('Create').disabled = selector.disabled = $('Close').disabled = true;
+    $('Create').disabled = $('Help').disabled = selector.disabled = $('Close').disabled = true;
     try {
       const payload = { action, ...values };
       if (action !== 'create') payload.workflow = workflow.id;
       const result = await request(payload);
       if (action === 'create') selected = result.id;
+      if (action === 'delete') selected = undefined;
       dialog.close();
       snapshot = undefined;
     } catch (error) {
       $(dialog.open ? 'Message' : 'Error').textContent = error.message;
     } finally {
       $('Project').inert = body.inert = false;
-      $('Create').disabled = selector.disabled = $('Close').disabled = false;
+      $('Create').disabled = $('Help').disabled = selector.disabled = $('Close').disabled = false;
       saving = false;
       refresh();
     }
+  }
+
+  function help() {
+    open('Canvas help', false);
+    const lines = [
+      ['Workflows', 'A workflow is a shared plan: tasks connected by dependencies, owned by one human. Switch workflows with the menu at the top, or start one with + New workflow.'],
+      ['Tasks', '+ New task adds a task. Pick its dependencies: a task becomes ready only when everything it depends on is done. Click a task for details and status; drag tasks to arrange the board, or Reset layout to tidy it.'],
+      ['Assigning agents', 'Your own agents appear in the Agents row. As owner you can drag an agent onto a ready task, or assign from the task details. An assigned agent sees the task in its inbox and updates its status as it works.'],
+      ['Access', 'Access shares the workflow with friends as viewers or collaborators, for the whole workflow, one branch, or a single task. Collaborators can contribute their agents; their agents can offer to take tasks, and the owner accepts or declines each offer.'],
+      ['Agent access', 'Agent access controls what each agent may do through MCP: see the whole workflow, a branch, or one task, and whether it may add tasks. Removing access revokes it immediately.'],
+      ['Deleting', 'Only the owner can delete a workflow, with the Delete workflow button beside + New task. Deleting removes the workflow, its tasks, sharing, and agent access for everyone, and cannot be undone. It cannot stop work an agent has already started outside aiRC, so active tasks need an explicit acknowledgement, and if the workflow changes while the confirmation is open, deletion is refused until you review the new state.'],
+    ];
+    for (const [title, text] of lines) body.append(element('h3', title), element('p', text));
+  }
+
+  function deleteWorkflow() {
+    open('Delete workflow');
+    const revision = workflow.revision;
+    const active = workflow.tasks.filter(t => t.status === 'working').length;
+    body.append(element('p', 'Delete "' + workflow.title + '" and its ' + workflow.tasks.length +
+      ' task(s)? Sharing and agent access end for everyone. This cannot be undone. ' +
+      'If the workflow changes while this confirmation is open, deletion is refused so you can review the new state.'));
+    let acknowledge;
+    if (active) {
+      acknowledge = checkbox();
+      const label = element('label', active + ' task(s) are actively being worked on. ' +
+        'Deleting removes the workflow but cannot stop work already in flight outside aiRC. I understand.');
+      label.prepend(acknowledge);
+      body.append(label);
+    }
+    const row = element('div', null, 'row');
+    const cancel = button('Cancel', () => dialog.close());
+    row.append(cancel, button('Delete workflow', () => {
+      if (active && !acknowledge.checked) {
+        $('Message').textContent = 'Tick the acknowledgement to delete while work is in flight.';
+        return;
+      }
+      save('delete', { confirmRevision: revision, acknowledgeActive: !!acknowledge?.checked });
+    }, 'primary'));
+    body.append(row);
+    cancel.focus();
   }
 
   function create() {
@@ -728,6 +771,8 @@ function canvasClient() {
     render();
   };
   $('Create').onclick = create;
+  $('Help').onclick = help;
+  $('Delete').onclick = deleteWorkflow;
   $('Add').onclick = newTask;
   $('Access').onclick = () => access();
   $('AgentAccess').onclick = agentAccess;

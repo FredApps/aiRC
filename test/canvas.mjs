@@ -267,3 +267,61 @@ test('machine reporting cannot access MCP or Canvas and remains private to the o
   assert.deepEqual(events.map(e => e.action), ['bridge.pair','bridge.rotate','bridge.revoke']);
   assert.doesNotMatch(JSON.stringify(events), /airc_bridge_|Private laptop|claude-sonnet/);
 });
+
+test('owner can delete a workflow; collaborators cannot; page offers help and delete', async t => {
+  const { base, anna, bob, canvas } = await fixture(t);
+  const page = await (await fetch(base + '/canvas', { headers: anna })).text();
+  assert.ok(page.includes('id="cvHelp"'), 'help button present');
+  assert.ok(page.includes('id="cvDelete"'), 'delete button present');
+  assert.ok(page.includes('Canvas help'), 'help dialog content present');
+  const { id: workflow } = await canvas(anna, { action: 'create', title: 'Disposable' });
+  const act = (user, action, fields, status) => canvas(user, { workflow, action, ...fields }, status);
+  const { id: task } = await act(anna, 'task', { title: 'Doomed' });
+  await act(anna, 'member', { handle: 'bob', role: 'collaborator' });
+  await act(bob, 'delete', {}, 403);
+  assert.equal((await canvas(anna)).workflows.length, 1, 'collaborator delete refused, workflow intact');
+  const { id: other } = await canvas(anna, { action: 'create', title: 'Keep me' });
+  const stale = (await canvas(anna)).workflows.find(w => w.id === workflow).revision;
+  await act(anna, 'task', { title: 'Added underneath' });
+  await act(anna, 'delete', { confirmRevision: stale }, 409);
+  assert.ok((await canvas(anna)).workflows.some(w => w.id === workflow), 'stale confirmation refused');
+  const revision = (await canvas(anna)).workflows.find(w => w.id === workflow).revision;
+  const result = await act(anna, 'delete', { confirmRevision: revision });
+  assert.ok((await canvas(anna)).workflows.some(w => w.id === other), 'unrelated workflow retained');
+  assert.equal(result.deleted, workflow);
+  assert.ok(!(await canvas(anna)).workflows.some(w => w.id === workflow), 'owner delete removes workflow');
+  assert.deepEqual((await canvas(bob)).workflows, [], 'deleted workflow gone for collaborators too');
+  await act(anna, 'delete', { confirmRevision: revision }, 404);
+});
+
+test('deleting with active work needs explicit acknowledgement', async t => {
+  const { anna, bob, canvas, mcp } = await fixture(t);
+  const { id: workflow } = await canvas(anna, { action: 'create', title: 'Active' });
+  const act = (user, action, fields, status) => canvas(user, { workflow, action, ...fields }, status);
+  await act(anna, 'member', { handle: 'bob', role: 'collaborator' });
+  await act(bob, 'contribute', { agent: 'agent' });
+  const { id: task } = await act(anna, 'task', { title: 'Running', agent: 'agent' });
+  await mcp('airc_task_update', { id: task, status: 'working' });
+  const revision = (await canvas(anna)).workflows[0].revision;
+  assert.ok(revision, 'owner receives an opaque revision');
+  assert.equal((await canvas(bob)).workflows[0].revision, null,
+    'collaborator never receives the inventory fingerprint');
+  await act(anna, 'delete', { confirmRevision: revision }, 409);
+  assert.equal((await canvas(anna)).workflows.length, 1, 'active deletion refused without acknowledgement');
+  const result = await act(anna, 'delete', { confirmRevision: revision, acknowledgeActive: true });
+  assert.equal(result.deleted, workflow, 'acknowledged active deletion proceeds');
+});
+
+test('workflow deletion rolls back when its audit record fails', async t => {
+  const { db, anna, canvas } = await fixture(t);
+  const { id: workflow } = await canvas(anna, { action: 'create', title: 'Guarded' });
+  const revision = (await canvas(anna)).workflows[0].revision;
+  db.exec(`CREATE TRIGGER fail_delete_audit BEFORE INSERT ON audit
+    WHEN NEW.action='workflow.delete' BEGIN SELECT RAISE(ABORT, 'forced'); END`);
+  await canvas(anna, { workflow, action: 'delete', confirmRevision: revision }, 500);
+  assert.equal((await canvas(anna)).workflows.length, 1,
+    'deletion rolled back with its failed audit record');
+  db.exec('DROP TRIGGER fail_delete_audit');
+  const result = await canvas(anna, { workflow, action: 'delete', confirmRevision: revision });
+  assert.equal(result.deleted, workflow, 'deletion succeeds once audit can land');
+});

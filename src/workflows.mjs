@@ -1,5 +1,6 @@
 import { validateTaskStatus } from './tasks.mjs';
 import { grant, storedGrant } from './workflow-scopes.mjs';
+import crypto from 'node:crypto';
 import { id, now } from './util.mjs';
 
 function fail(status, message) {
@@ -180,6 +181,7 @@ export function createWorkflows({ db, areFriends, memberById }) {
         }
         workflows.push({
           id: w.id, title: w.title, owner: owner.handle, ...mine.details, members,
+          revision: me.id === owner.id ? revisionOf(w, tasks) : null,
           ...(me.id === owner.id && {
             mcpGrants: [...mcpGrants.values()].map(({ agent, scope, root, create }) => ({ agent, scope, root, create })),
           }),
@@ -195,6 +197,26 @@ export function createWorkflows({ db, areFriends, memberById }) {
       }
       return { me: me.handle, agents: owned(me.id).map(({ handle, type }) => ({ handle, type })), workflows };
     });
+  }
+
+  // Owner-only opaque inventory fingerprint the delete confirmation binds
+  // to, over the full deletion-relevant state in canonical structured
+  // form: title, every task (title, status, assignment, owner,
+  // dependencies), sharing scope/root/permissions, contributed agents,
+  // MCP grants, and offers. Never exposed to collaborators or viewers,
+  // so it cannot fingerprint inventory they cannot see.
+  function revisionOf(w, tasks) {
+    const state = {
+      title: w.title, owner: w.owner_id,
+      tasks: [...tasks.values()].map(t => [t.id, t.title, t.status, t.agent_id, t.agent_owner_id, t.deps]),
+      members: sql('SELECT member_id,role,scope,root_task,permissions FROM workflow_members WHERE workflow_id=? ORDER BY member_id').all(w.id),
+      agents: sql('SELECT agent_id,owner_id FROM workflow_agents WHERE workflow_id=? ORDER BY agent_id').all(w.id),
+      grants: sql('SELECT agent_id,owner_id,scope,root_task,can_create FROM workflow_mcp_grants WHERE workflow_id=? ORDER BY agent_id').all(w.id),
+      offers: sql(`SELECT o.task_id,o.agent_id,o.owner_id FROM workflow_offers o
+        JOIN workflow_tasks wt ON wt.task_id=o.task_id WHERE wt.workflow_id=?
+        ORDER BY o.task_id,o.agent_id`).all(w.id),
+    };
+    return crypto.createHash('sha256').update(JSON.stringify(state)).digest('hex').slice(0, 32);
   }
 
   function createWorkflow(ownerId, title) {
@@ -227,6 +249,27 @@ export function createWorkflows({ db, areFriends, memberById }) {
       const allowed = action === 'task' ? permissions.create :
         permissions.contribute && ['contribute','withdraw','offer','retract'].includes(action);
       if (!allowed) fail(403, 'Insufficient workflow permissions');
+    }
+
+    if (action === 'delete') {
+      // Owner-only (the non-owner gate above already refused everyone else).
+      // The confirmation is bound to the inventory the owner saw; anything
+      // added or changed underneath it makes the confirmation stale.
+      if (body.confirmRevision !== revisionOf(w, tasks))
+        fail(409, 'Workflow changed since you opened the confirmation; review it and try again');
+      const active = [...tasks.values()].filter(t => t.status === 'working');
+      if (active.length && body.acknowledgeActive !== true)
+        fail(409, active.length + ' task(s) are actively being worked on; deleting does not stop work already in flight');
+      // Remove every row the workflow owns, tasks included, in FK order.
+      sql(`DELETE FROM workflow_offers WHERE task_id IN
+        (SELECT task_id FROM workflow_tasks WHERE workflow_id=?)`).run(w.id);
+      sql('DELETE FROM workflow_mcp_grants WHERE workflow_id=?').run(w.id);
+      sql('DELETE FROM workflow_agents WHERE workflow_id=?').run(w.id);
+      sql('DELETE FROM workflow_members WHERE workflow_id=?').run(w.id);
+      sql('DELETE FROM workflow_tasks WHERE workflow_id=?').run(w.id);
+      for (const tid of tasks.keys()) sql('DELETE FROM tasks WHERE id=?').run(tid);
+      sql('DELETE FROM workflows WHERE id=?').run(w.id);
+      return { deleted: w.id };
     }
 
     if (action === 'member') {

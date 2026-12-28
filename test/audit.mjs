@@ -69,7 +69,7 @@ test('server echoes/propagates request id and audits auth + admin + credential e
     { 'x-request-id': 'trace-login-fail-1' });
   assert.equal(r.status, 401);
   assert.equal(r.headers.get('x-request-id'), 'trace-login-fail-1');
-  r = await form(base + '/login', { handle: 'fred', password: 'test-admin-password' },
+  r = await form(base + '/login', { handle: ' FRED ', password: 'test-admin-password' },
     { 'x-request-id': 'trace-login-ok-1' });
   assert.equal(r.status, 302);
   assert.equal(r.headers.get('x-request-id'), 'trace-login-ok-1');
