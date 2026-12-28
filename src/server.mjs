@@ -1758,6 +1758,10 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const passwordCheck = m && m.status === 'active' ? verifyPasswordMigration(f.password || '', m.password_hash) : { ok: false };
       const passwordOk = passwordCheck.ok;
       let secondFactorOk = !m?.totp_secret;
+      // Recovery-code consumption and the migration compare-and-swap commit
+      // or roll back together: a losing CAS must never spend a one-time
+      // recovery code, and a failed second factor must never migrate.
+      if (passwordOk) db.exec('BEGIN IMMEDIATE');
       if (passwordOk && m.totp_secret) {
         secondFactorOk = totpOk(m.totp_secret, f.totp);
         if (!secondFactorOk && looksLikeRecoveryCode(f.totp)) {
@@ -1768,26 +1772,27 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         }
       }
       if (!passwordOk || !secondFactorOk) {
+        if (passwordOk) db.exec('ROLLBACK');
         audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
         return send(res, 401, page('Login', '<h1>Login</h1><p>Invalid handle, password, or authenticator code.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
       }
       if (passwordCheck.migratedHash) {
-        // Compare-and-swap on the old hash for an active member. Losing the
-        // race means a concurrent reset/change/deactivation landed first:
-        // re-verify against the fresh record, and issue no session unless
-        // the presented password still matches it.
+        // Compare-and-swap on the old hash for an active member, inside
+        // the same transaction as any recovery-code consumption.
         const swapped = db.prepare("UPDATE members SET password_hash=? WHERE id=? AND password_hash=? AND status='active'")
           .run(passwordCheck.migratedHash, m.id, m.password_hash);
         if (!swapped.changes) {
           // Fail closed: a concurrent reset/change/deactivation landed
           // first, so this attempt's factor and recovery state may be
           // stale. No session; the user retries complete authentication.
+          db.exec('ROLLBACK');
           audit(handle, 'auth.login.failed', '', { outcome: 'failure' });
           return send(res, 401, page('Login', '<h1>Login</h1><p>Your account changed during sign-in. Please try again.</p><p><a href="/airc/login">Try again</a></p>'), 'text/html');
         }
       }
       if (recoveryUsed)
         db.prepare('UPDATE members SET mfa_reenroll_required=1 WHERE id=?').run(m.id);
+      db.exec('COMMIT');
       ensureMfaGrace(m);
       const fresh = memberById(m.id);
       const mfa = mfaState(fresh, now());
