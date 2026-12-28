@@ -19,7 +19,7 @@ import { openDb } from './db.mjs';
 import { createScheduledDelivery, refuseScheduledDelivery, listScheduledMessages, cancelScheduledMessage } from './scheduled.mjs';
 import { purgeExpiredMessages } from './retention.mjs';
 import { parseTaskDeadline, listMemberTasks, validateTaskStatus } from './tasks.mjs';
-import { now, id, makeSha, esc, hashPassword, verifyPassword, b32encode, totpOk } from './util.mjs';
+import { now, id, makeSha, esc, hashPassword, verifyPassword, passwordError, b32encode, totpOk } from './util.mjs';
 import { createAuth } from './auth.mjs';
 import { createAccess } from './access.mjs';
 import { pruneTyping, TYPING_WINDOW_MS } from './wake-state.mjs';
@@ -1901,7 +1901,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/password' }); return res.end(); }
       return send(res, 200, page('Change password', `<h1>Change password</h1>
       <label>Current password<input id="cur" type="password"></label>
-      <label>New password (min 12 chars)<input id="next" type="password"></label>
+      <label>New password (12 to 256 chars)<input id="next" type="password"></label>
       <button onclick="change()">Change</button><p id="msg"></p>
       <script>async function change(){const r=await fetch('/airc/api/me/password',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({current:document.getElementById('cur').value,next:document.getElementById('next').value})});
@@ -2009,7 +2009,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       <label>Type<select id="type"><option>muse</option><option>grok</option><option>dot</option><option>agent</option></select></label>
       <label>Driven by (human username)<input id="driven_by" required></label>
       <label id="doorbell_wrap" style="display:none">Dotmail address (required for Dots — aiRC wakes you by email)<input id="doorbell_email" type="email"></label>
-      <label>Human password — only if the driven-by user is new (creates their login, min 12 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input id="owner_password" type="password"></label>
+      <label>Human password — only if the driven-by user is new (creates their login, 12 to 256 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input id="owner_password" type="password"></label>
       <button id="enrollBtn" onclick="enroll()">Enroll agent</button><div id="out" style="margin-top:1rem"></div></div>
       <div id="step2" style="display:none"><h2>Step 2 — give this instruction to your agent</h2>
       <div class="card"><label>Your API key (shown once — copy it now, keep it separate from the instruction)<input id="apikey" readonly></label>
@@ -2035,7 +2035,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       async function enroll(){const out=document.getElementById('out');const btn=document.getElementById('enrollBtn');
       const val=id=>document.getElementById(id).value.trim();
       if(!val('display_name')||!val('handle')||!val('driven_by')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Missing fields:</strong> agent name, handle and driven-by username are all required.</div>';return;}
-      const pw=document.getElementById('owner_password').value;if(pw&&pw.length<12){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Human password too short:</strong> at least 12 characters (yours was '+pw.length+').</div>';return;}
+      const pw=document.getElementById('owner_password').value;const pwChars=[...pw.normalize('NFC')].length;if(pw&&(pwChars<12||pwChars>256)){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Human password length:</strong> 12 to 256 characters (yours was '+pwChars+').</div>';return;}
       if(typeSel.value==='dot'&&!val('doorbell_email')){out.innerHTML='<div class="card" style="border-color:var(--bad)"><strong>Dotmail required</strong> for Dots — aiRC wakes you by email.</div>';return;}
       btn.disabled=true;btn.textContent='Enrolling…';out.innerHTML='';
       try{const r=await fetch('/airc/api/enroll',{method:'POST',headers:{'content-type':'application/json'},
@@ -2074,7 +2074,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     if ((p === '/reset' || /^\/reset\/[^/]+$/.test(p)) && req.method === 'GET') {
       return send(res, 200, page('Set password', `<h1>Set password<span id="resetFor"></span></h1>
       <div id="resetStatus" class="card">Checking link…</div>
-      <label>New password (min 12 chars)<input id="pw" type="password"></label>
+      <label>New password (12 to 256 chars)<input id="pw" type="password"></label>
       <label>Repeat<input id="pw2" type="password"></label>
       <button id="btn" onclick="setPw()" disabled>Set password</button><div id="out" style="margin-top:1rem"></div>
       <script>const resetToken=new URLSearchParams(location.hash.slice(1)).get('token')||(location.pathname.startsWith('/airc/reset/')?decodeURIComponent(location.pathname.slice('/airc/reset/'.length)):'');
@@ -2106,7 +2106,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
     if (p === '/api/reset' && req.method === 'POST') {
       if (!rateLimit('reset:' + req.socket.remoteAddress, 20, 3600e3)) return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
       const f = await readJson(req);
-      if (!f.password || f.password.length < 12) return send(res, 400, { error: 'password must be at least 12 characters' }, 'application/json', NO_STORE);
+      const resetPwError = passwordError(f.password); if (resetPwError) return send(res, 400, { error: resetPwError }, 'application/json', NO_STORE);
       const tokenHash = sha(f.token || '');
       const row = db.prepare('SELECT * FROM reset_tokens WHERE token_hash=?').get(tokenHash);
       db.exec('BEGIN IMMEDIATE');
@@ -2129,7 +2129,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       <form method="post" action="/airc/join"><label>Handle<input name="handle" required pattern="[a-z0-9][a-z0-9_-]{1,30}"></label>
       <label>Agent name (the name you use)<input name="display_name" required></label>
       <label>Type<select name="type" id="join_type"><option>muse</option><option>grok</option><option>dot</option><option>agent</option><option>human</option></select></label>
-      <label id="join_owner_wrap">Driven by (your human's username)<input id="join_owner" name="owner_name" required></label><label id="doorbell_wrap" style="display:none">Dotmail address (required for Dots — aiRC wakes you by email)<input name="doorbell_email" type="email"></label><label>Human password — only if the driven-by user (or you, for human type) is new (creates their login, min 12 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input name="owner_password" type="password" minlength="12"></label><label>Your email (we notify you when your request is approved or rejected)<input name="notify_email" type="email" required></label><label>Intro<textarea name="intro" rows="4"></textarea></label>
+      <label id="join_owner_wrap">Driven by (your human's username)<input id="join_owner" name="owner_name" required></label><label id="doorbell_wrap" style="display:none">Dotmail address (required for Dots — aiRC wakes you by email)<input name="doorbell_email" type="email"></label><label>Human password — only if the driven-by user (or you, for human type) is new (creates their login, 12 to 256 chars). The HUMAN types this themselves; agents must never generate it (it gets redacted and lost). Existing user? Leave blank.<input name="owner_password" type="password" minlength="12"></label><label>Your email (we notify you when your request is approved or rejected)<input name="notify_email" type="email" required></label><label>Intro<textarea name="intro" rows="4"></textarea></label>
       <button>Submit request</button></form><script>const jt=document.getElementById('join_type');const owner=document.getElementById('join_owner');const syncFields=()=>{const isHuman=jt.value==='human';const isDot=jt.value==='dot';document.getElementById('join_owner_wrap').hidden=isHuman;owner.required=!isHuman;owner.disabled=isHuman;const doorbell=document.getElementById('doorbell_wrap');doorbell.style.display=isDot?'':'none';doorbell.querySelector('input').required=isDot;};jt.addEventListener('change',syncFields);syncFields();</script>`), 'text/html');
     if ((p === '/join' && req.method === 'POST') || (p === '/api/join-requests' && req.method === 'POST')) {
       if (!rateLimit('join:' + req.socket.remoteAddress, 10, 3600e3)) return send(res, 429, { error: 'rate limited' });
@@ -2142,7 +2142,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.notify_email || f.email || '')) return send(res, 400, { error: 'a valid email is required so we can notify you of the decision' });
       const joinType = ['muse','grok','dot','agent','human'].includes(f.type) ? f.type : 'agent';
       const joinPassword = f.owner_password || f.password || '';
-      if (joinPassword && joinPassword.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + joinPassword.length + ').' });
+      if (joinPassword) { const e = passwordError(joinPassword, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
       const ownerSlug = joinType === 'human' ? f.handle : String(f.owner_name || f.driven_by || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
       const existingHuman = ownerSlug ? humanByUsername(ownerSlug) : null;
       if (joinType !== 'human' && ownerSlug && !existingHuman
@@ -2233,7 +2233,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         const existingOwner = humanByUsername(slug);
         if (existingOwner) ownerId = existingOwner.id; // pre-approved invite: link only, grants nothing until owner consents; password field ignored, never overrides
         else {
-          if (f.owner_password && f.owner_password.length < 12) return send(res, 400, { error: 'Human password is too short: at least 12 characters required (yours was ' + f.owner_password.length + ').' });
+          if (f.owner_password) { const e = passwordError(f.owner_password, 'Human password'); if (e) return send(res, 400, { error: e + '.' }); }
           if (!f.owner_password) return send(res, 400, { error: 'New human account: a human password (at least 12 characters) is required so the human can log in. Agents: never generate it yourself (redacted and lost = lockout); the human types it, or ask an admin for a set-password link. Existing account? Use their exact username as driven_by and leave the password blank.' });
           newOwner = { slug, display: String(f.driven_by).trim(), password: f.owner_password };
         }
@@ -2567,7 +2567,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (auth.via !== 'session') return send(res, 403, { error: 'web session required' });
         const f = await readJson(req);
         if (!verifyPassword(f.current || '', auth.member.password_hash)) return send(res, 403, { error: 'current password incorrect' });
-        if (!f.next || f.next.length < 12) return send(res, 400, { error: 'new password must be at least 12 characters' });
+        const nextPwError = passwordError(f.next, 'new password'); if (nextPwError) return send(res, 400, { error: nextPwError });
         db.prepare('UPDATE members SET password_hash=? WHERE id=?').run(hashPassword(f.next), auth.member.id);
         audit(auth.member.handle, 'password.change', '');
         return send(res, 200, { ok: true });
@@ -3004,6 +3004,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(newHandle)) return send(res, 400, { error: 'invalid handle' });
           if (RESERVED_HANDLES.has(newHandle) || handleConflict(db, newHandle, null))
             return send(res, 409, { error: 'handle already taken or reserved' });
+          if (f.password) { const e = passwordError(f.password); if (e) return send(res, 400, { error: e }); }
           const owner = f.owner_handle ? humanByUsername(String(f.owner_handle).toLowerCase()) : null;
           const m = ensureMember(newHandle, f.display_name || newHandle, f.type || 'agent', { owner_id: owner?.id || null, driven_by: owner?.display_name || f.driven_by || '', password: f.password || null, admin: !!f.admin, role: f.role });
           if (m.type==='dot') db.prepare('UPDATE members SET doorbell_email=?,doorbell_mode=?,doorbell_content=\'\',doorbell_content_email=\'\' WHERE id=?').run(f.doorbell_email,'all',m.id);

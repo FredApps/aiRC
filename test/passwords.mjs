@@ -1,0 +1,88 @@
+import { fixtureEnv } from './fixture-env.mjs';
+import { closeFixture } from './close-fixture.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { hashPassword, verifyPassword, passwordError } from '../src/util.mjs';
+
+test('password policy: unicode, length counted in code points, format refusals', () => {
+  assert.equal(passwordError('åäöéèê-123456'), null, 'non-ASCII accepted');
+  assert.equal(passwordError('🔐'.repeat(12)), null, '12 emoji accepted');
+  assert.match(passwordError('🔐'.repeat(11)), /too short.*11/, '11 emoji refused, not 22 units');
+  assert.match(passwordError('short'), /too short/);
+  assert.match(passwordError('x'.repeat(257)), /too long/);
+  assert.equal(passwordError('x'.repeat(256)), null);
+  assert.match(passwordError(123456789012), /valid text/, 'non-string refused');
+  assert.match(passwordError('valid-password\0x'), /null/, 'NUL refused');
+  assert.match(passwordError('valid-password\uD800'), /valid text/, 'lone surrogate refused');
+  assert.equal(passwordError('  spaces kept  '), null, 'spaces are part of the password');
+});
+
+test('password hashing: NFC equivalence, case and spacing significant', () => {
+  const composed = 'café-åäö-123456';          // é precomposed
+  const decomposed = 'cafe\u0301-a\u030aa\u0308o\u0308-123456'; // combining marks
+  const hash = hashPassword(composed);
+  assert.ok(verifyPassword(composed, hash));
+  assert.ok(verifyPassword(decomposed, hash), 'same visible password from another device verifies');
+  assert.ok(!verifyPassword('Café-åäö-123456', hash), 'case is significant');
+  assert.ok(!verifyPassword(composed + ' ', hash), 'trailing space is significant');
+  assert.ok(!verifyPassword(composed, 'garbage'), 'malformed stored hash refused, not thrown');
+  assert.ok(!verifyPassword(42, hash), 'non-string candidate refused');
+});
+
+test('creation, change and login enforce the same policy', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-pw-'));
+  const port = 3198, base = `http://127.0.0.1:${port}/airc`;
+  const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
+    BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
+    SESSION_SECRET: 'test-session-secret', ADMIN_HANDLE: 'fred', ADMIN_PASSWORD: 'test-admin-password' },
+    stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
+  t.after(() => closeFixture(srv, root));
+  for (let i = 0; i < 50; i++) {
+    try { if ((await fetch(base + '/health')).ok) break; } catch {}
+    await new Promise(r => setTimeout(r, 200));
+  }
+  const postJson = async (url, body, cookie) => {
+    const r = await fetch(url, { method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+      body: JSON.stringify(body ?? {}) });
+    const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch {}
+    return { status: r.status, headers: r.headers, text, json };
+  };
+  const login = async (handle, password) => {
+    const r = await fetch(base + '/login', { method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ handle, password }).toString() });
+    return { status: r.status, cookie: r.headers.get('set-cookie')?.split(';')[0] };
+  };
+  const fred = await login(' FRED ', 'test-admin-password');
+  assert.equal(fred.status, 302, 'login handle casing/space normalised: ' + out);
+
+  let r = await postJson(base + '/api/admin/members',
+    { handle: 'shorty', display_name: 'Shorty', type: 'human', password: 'short' }, fred.cookie);
+  assert.equal(r.status, 400, 'admin creation refuses short password: ' + r.text);
+  r = await postJson(base + '/api/admin/members',
+    { handle: 'longy', display_name: 'Longy', type: 'human', password: 'x'.repeat(257) }, fred.cookie);
+  assert.equal(r.status, 400, 'admin creation refuses over-long password: ' + r.text);
+  r = await postJson(base + '/api/admin/members',
+    { handle: 'unicode', display_name: 'Unicode', type: 'human', password: 'café-åäö-123456' }, fred.cookie);
+  assert.equal(r.status, 201, 'admin creation accepts non-ASCII password: ' + r.text);
+
+  const uni = await login('unicode', 'cafe\u0301-a\u030aa\u0308o\u0308-123456');
+  assert.equal(uni.status, 302, 'decomposed form of the same password logs in');
+  assert.equal((await login('unicode', 'café-åäö-123457')).status, 401, 'wrong password refused');
+
+  r = await postJson(base + '/api/me/password',
+    { current: 'café-åäö-123456', next: '🔐'.repeat(11) }, uni.cookie);
+  assert.equal(r.status, 400, 'change refuses 11 code points: ' + r.text);
+  r = await postJson(base + '/api/me/password',
+    { current: 'café-åäö-123456', next: '🔐'.repeat(12) + '-åäö' }, uni.cookie);
+  assert.equal(r.status, 200, 'change accepts emoji + non-ASCII: ' + r.text);
+  assert.equal((await login('unicode', '🔐'.repeat(12) + '-åäö')).status, 302, 'new password logs in');
+  assert.equal((await login('unicode', 'café-åäö-123456')).status, 401, 'old password dead');
+});

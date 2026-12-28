@@ -6,8 +6,34 @@ export const id = (p = '') => p + crypto.randomBytes(12).toString('hex');
 export const makeSha = (pepper) => (s) => crypto.createHash('sha256').update(pepper + ':' + s).digest('hex');
 export const b64url = (b) => Buffer.from(b).toString('base64url');
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-export function hashPassword(pw) { const salt = crypto.randomBytes(16).toString('hex'); const h = crypto.scryptSync(pw, salt, 64).toString('hex'); return `scrypt:${salt}:${h}`; }
-export function verifyPassword(pw, stored) { if (!stored) return false; const [, salt, h] = stored.split(':'); return crypto.timingSafeEqual(Buffer.from(crypto.scryptSync(pw, salt, 64).toString('hex')), Buffer.from(h)); }
+export const PASSWORD_MIN_CHARS = 12;
+export const PASSWORD_MAX_CHARS = 256;
+// Passwords are Unicode text, never trimmed or case-folded. NFC makes the
+// same visible password typed on different devices (precomposed vs combining
+// marks) hash identically; length counts code points, so an emoji is one
+// character, not two UTF-16 units. The maximum bounds scrypt work per login.
+export function passwordError(pw, label = 'password') {
+  if (typeof pw !== 'string' || !pw.isWellFormed() || pw.includes('\0'))
+    return `${label} must be valid text without null characters`;
+  const chars = [...pw.normalize('NFC')].length;
+  if (chars < PASSWORD_MIN_CHARS)
+    return `${label} is too short: at least ${PASSWORD_MIN_CHARS} characters required (yours was ${chars})`;
+  if (chars > PASSWORD_MAX_CHARS)
+    return `${label} is too long: at most ${PASSWORD_MAX_CHARS} characters allowed (yours was ${chars})`;
+  return null;
+}
+export function hashPassword(pw) { const salt = crypto.randomBytes(16).toString('hex'); const h = crypto.scryptSync(String(pw).normalize('NFC'), salt, 64).toString('hex'); return `scrypt:${salt}:${h}`; }
+export function verifyPassword(pw, stored) {
+  if (typeof pw !== 'string' || pw.length > 8192 || !pw.isWellFormed() || pw.includes('\0') || !stored) return false;
+  const parts = String(stored).split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt' || !parts[1] || !/^[0-9a-f]{128}$/.test(parts[2])) return false;
+  const [, salt, h] = parts;
+  const matches = (candidate) => crypto.timingSafeEqual(
+    Buffer.from(crypto.scryptSync(candidate, salt, 64).toString('hex')), Buffer.from(h));
+  const normalized = pw.normalize('NFC');
+  // Raw fallback keeps pre-NFC hashes (stored decomposed) working.
+  return matches(normalized) || (normalized !== pw && matches(pw));
+}
 
 // ---- TOTP (RFC 6238) ----
 // ---- TOTP (RFC 6238) ----
