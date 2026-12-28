@@ -2445,11 +2445,18 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         audit(auth.member.handle, 'bridge.' + body.action, '', { target: result.host });
         return send(res, 200, result, NO_STORE);
       }
-      const result = workflows.act(auth.member, body);
-      if (['member', 'mcpGrant', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign', 'delete'].includes(body.action))
-        audit(auth.member.handle, 'workflow.' + body.action, '', { target: body.workflow,
-          metadata: { agent: body.agent, handle: body.handle, role: body.role, task: body.task,
-            scope: body.scope, root: body.root, create: body.create } });
+      // Action and audit commit together: a destructive change can never
+      // land without its audit record, or report failure after committing.
+      db.exec('BEGIN IMMEDIATE');
+      let result;
+      try {
+        result = workflows.act(auth.member, body);
+        if (['member', 'mcpGrant', 'contribute', 'withdraw', 'accept', 'decline', 'offer', 'retract', 'assign', 'delete'].includes(body.action))
+          audit(auth.member.handle, 'workflow.' + body.action, '', { target: body.workflow,
+            metadata: { agent: body.agent, handle: body.handle, role: body.role, task: body.task,
+              scope: body.scope, root: body.root, create: body.create } });
+        db.exec('COMMIT');
+      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
       return send(res, 200, result, NO_STORE);
     }
 

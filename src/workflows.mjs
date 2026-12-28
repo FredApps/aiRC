@@ -1,5 +1,6 @@
 import { validateTaskStatus } from './tasks.mjs';
 import { grant, storedGrant } from './workflow-scopes.mjs';
+import crypto from 'node:crypto';
 import { id, now } from './util.mjs';
 
 function fail(status, message) {
@@ -180,6 +181,7 @@ export function createWorkflows({ db, areFriends, memberById }) {
         }
         workflows.push({
           id: w.id, title: w.title, owner: owner.handle, ...mine.details, members,
+          revision: revisionOf(w, tasks),
           ...(me.id === owner.id && {
             mcpGrants: [...mcpGrants.values()].map(({ agent, scope, root, create }) => ({ agent, scope, root, create })),
           }),
@@ -195,6 +197,20 @@ export function createWorkflows({ db, areFriends, memberById }) {
       }
       return { me: me.handle, agents: owned(me.id).map(({ handle, type }) => ({ handle, type })), workflows };
     });
+  }
+
+  // Inventory fingerprint the delete confirmation binds to: any task,
+  // status, assignment, sharing or grant change makes it stale.
+  function revisionOf(w, tasks) {
+    const parts = [w.title,
+      ...[...tasks.values()].map(t => [t.id, t.title, t.status, t.agent_id].join(':')),
+      ...sql('SELECT member_id,role FROM workflow_members WHERE workflow_id=? ORDER BY member_id').all(w.id)
+        .map(r => r.member_id + ':' + r.role),
+      ...sql('SELECT agent_id FROM workflow_agents WHERE workflow_id=? ORDER BY agent_id').all(w.id)
+        .map(r => 'agent:' + r.agent_id),
+      ...sql('SELECT agent_id FROM workflow_mcp_grants WHERE workflow_id=? ORDER BY agent_id').all(w.id)
+        .map(r => 'grant:' + r.agent_id)];
+    return crypto.createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 32);
   }
 
   function createWorkflow(ownerId, title) {
@@ -231,6 +247,13 @@ export function createWorkflows({ db, areFriends, memberById }) {
 
     if (action === 'delete') {
       // Owner-only (the non-owner gate above already refused everyone else).
+      // The confirmation is bound to the inventory the owner saw; anything
+      // added or changed underneath it makes the confirmation stale.
+      if (body.confirmRevision !== revisionOf(w, tasks))
+        fail(409, 'Workflow changed since you opened the confirmation; review it and try again');
+      const active = [...tasks.values()].filter(t => t.status === 'working');
+      if (active.length && body.acknowledgeActive !== true)
+        fail(409, active.length + ' task(s) are actively being worked on; deleting does not stop work already in flight');
       // Remove every row the workflow owns, tasks included, in FK order.
       sql(`DELETE FROM workflow_offers WHERE task_id IN
         (SELECT task_id FROM workflow_tasks WHERE workflow_id=?)`).run(w.id);

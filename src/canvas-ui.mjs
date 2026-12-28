@@ -725,19 +725,37 @@ function canvasClient() {
       ['Assigning agents', 'Your own agents appear in the Agents row. As owner you can drag an agent onto a ready task, or assign from the task details. An assigned agent sees the task in its inbox and updates its status as it works.'],
       ['Access', 'Access shares the workflow with friends as viewers or collaborators, for the whole workflow, one branch, or a single task. Collaborators can contribute their agents; their agents can offer to take tasks, and the owner accepts or declines each offer.'],
       ['Agent access', 'Agent access controls what each agent may do through MCP: see the whole workflow, a branch, or one task, and whether it may add tasks. Removing access revokes it immediately.'],
-      ['Deleting', 'Only the owner can delete a workflow, with the Delete workflow button beside + New task. Deleting removes the workflow, its tasks, sharing, and agent access for everyone, and cannot be undone.'],
+      ['Deleting', 'Only the owner can delete a workflow, with the Delete workflow button beside + New task. Deleting removes the workflow, its tasks, sharing, and agent access for everyone, and cannot be undone. It cannot stop work an agent has already started outside aiRC, so active tasks need an explicit acknowledgement, and if the workflow changes while the confirmation is open, deletion is refused until you review the new state.'],
     ];
     for (const [title, text] of lines) body.append(element('h3', title), element('p', text));
   }
 
   function deleteWorkflow() {
     open('Delete workflow');
+    const revision = workflow.revision;
+    const active = workflow.tasks.filter(t => t.status === 'working').length;
     body.append(element('p', 'Delete "' + workflow.title + '" and its ' + workflow.tasks.length +
-      ' task(s)? Sharing and agent access end for everyone. This cannot be undone.'));
+      ' task(s)? Sharing and agent access end for everyone. This cannot be undone. ' +
+      'If the workflow changes while this confirmation is open, deletion is refused so you can review the new state.'));
+    let acknowledge;
+    if (active) {
+      acknowledge = checkbox();
+      const label = element('label', active + ' task(s) are actively being worked on. ' +
+        'Deleting removes the workflow but cannot stop work already in flight outside aiRC. I understand.');
+      label.prepend(acknowledge);
+      body.append(label);
+    }
     const row = element('div', null, 'row');
-    row.append(button('Cancel', () => dialog.close()),
-      button('Delete workflow', () => save('delete', {}), 'primary'));
+    const cancel = button('Cancel', () => dialog.close());
+    row.append(cancel, button('Delete workflow', () => {
+      if (active && !acknowledge.checked) {
+        $('Message').textContent = 'Tick the acknowledgement to delete while work is in flight.';
+        return;
+      }
+      save('delete', { confirmRevision: revision, acknowledgeActive: !!acknowledge?.checked });
+    }, 'primary'));
     body.append(row);
+    cancel.focus();
   }
 
   function create() {
