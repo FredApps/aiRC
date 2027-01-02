@@ -13,6 +13,15 @@
 // - Channel roles: owner > admin > member. Owners and human site admins may
 //   change roles and remove anyone; channel admins may remove members other
 //   than owners. The last owner can be neither removed nor demoted.
+//   Any participant may add an approved friend (roles.mjs matrix). Management
+//   actions need a write grant when the caller is a scoped connection: a
+//   read-only grant can read the channel but cannot change its membership.
+// - Shared channels and blocks: a block does not remove either party from a
+//   shared channel or hide the channel's history. It stops DMs (new posts are
+//   refused in both directions), ends friendship and withdraws pending
+//   requests, and a blocked party's channel messages do not wake or push to
+//   the blocker (push and inbox filter on friendship). Friend-gated adds and
+//   DM posts are enforced at publication time, not only when a request starts.
 // - Unknown, foreign and invisible channels get the same 404, so private
 //   channels do not reveal their existence or membership.
 import { isHumanAdminRole } from './roles.mjs';
@@ -21,7 +30,7 @@ export const CHANNEL_ROLES = ['owner', 'admin', 'member'];
 const err = (message, status = 400) => Object.assign(new Error(message), { status });
 const NOT_FOUND_FRIEND = 'friend request not found';
 
-export function createSocial({ db, now = Date.now, audit, ownerOf, memberById, canSee }) {
+export function createSocial({ db, now = Date.now, audit, ownerOf, memberById, canSee, canWrite = () => true }) {
   const tx = fn => {
     db.exec('BEGIN IMMEDIATE');
     try { const out = fn(); db.exec('COMMIT'); return out; }
@@ -101,9 +110,17 @@ export function createSocial({ db, now = Date.now, audit, ownerOf, memberById, c
   }
   // 'site' for human site admins, else the caller's own channel role, else null.
   function managerRole(actor, conv) {
+    // A scoped connection needs a write grant, even for a site admin.
+    if (actor.connection && !canWrite(actor, conv.id)) return null;
     if (isHumanAdminRole(actor.member)) return 'site';
     const row = membershipOf(conv, actor.member);
     return row && (row.role === 'owner' || row.role === 'admin') ? row.role : null;
+  }
+  // Any participant (or a site admin) may invite an approved friend, subject
+  // to the same write-grant rule for scoped connections.
+  function inviterOK(actor, conv) {
+    if (actor.connection && !canWrite(actor, conv.id)) return false;
+    return isHumanAdminRole(actor.member) || !!membershipOf(conv, actor.member);
   }
   const ownerCount = convId => db.prepare("SELECT COUNT(*) n FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND cm.role='owner' AND m.status='active'").get(convId).n;
 
@@ -117,7 +134,7 @@ export function createSocial({ db, now = Date.now, audit, ownerOf, memberById, c
       type: r.type, driven_by: r.driven_by || undefined, role: r.role || 'member' }))
       .sort((a, b) => (order[a.role] ?? 2) - (order[b.role] ?? 2) || a.handle.localeCompare(b.handle));
     return { channel: conv.name, conversation_id: conv.id, private: !!conv.private, your_role: managerRole(actor, conv) || membershipOf(conv, actor.member)?.role || null,
-      can_manage: !!managerRole(actor, conv), members };
+      can_manage: !!managerRole(actor, conv), can_invite: inviterOK(actor, conv), members };
   }
 
   function updateChannelMember(actor, { channel, handle, action, role } = {}) {
