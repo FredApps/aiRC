@@ -47,6 +47,7 @@ import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator, createPermissi
 import { createDelegations, DELEGATION_ACTIONS } from './delegations.mjs';
 import { createModeration } from './moderation.mjs';
 import { normalizeRename, validateRename, renameMember, handleConflict, handlesForMember, RESERVED_HANDLES } from './member-rename.mjs';
+import { createAccountControl } from './account-control.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === SESSION_SECRET || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure independent PEPPER and SESSION_SECRET values before starting aiRC');
@@ -221,7 +222,7 @@ function welcomeGraph() {
     ${Array.from({ length: 14 }, (_, i) => `<rect x="${383 + i * 18}" y="218" width="15" height="6" rx="2" fill="${i < 9 ? '#5fb88f' : i === 9 ? '#93b6dc' : '#2c2e32'}"/>`).join('')}</svg>`;
 }
 
-const { signSession, revokeSession, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
+const { signSession, revokeSession, currentSessionDigest, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
 const adminDmReadLogged = new Map();
 const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } =
   createAccess({ db, memberById, gate: permissionGate, onAdminDmRead(auth, conv) {
@@ -236,6 +237,52 @@ const loopGuard = createLoopGuard({ db, now, audit, memberById });
 // Recorded human delegations (item I): the only way an operator executes a
 // sensitive action instead of proposing it. See delegations.mjs.
 const delegations = createDelegations({ db, audit, now, idGen: id, memberById, ownerOf });
+// Account control (bot deletion/rotation, admin member actions, sessions). Every
+// entry point goes through this one core. Keys are minted here and returned once.
+function mintKeyRecord(memberId, label) {
+  const key = 'airc_live_' + crypto.randomBytes(32).toString('base64url');
+  const keyId = id('key_');
+  db.prepare('INSERT INTO api_keys(id,member_id,key_hash,scopes,label,created_at) VALUES(?,?,?,?,?,?)')
+    .run(keyId, memberId, sha(key), 'airc:read airc:reply airc:post airc:upload', label, now());
+  return { id: keyId, key };
+}
+// resetUrl/RECOVERY_TTL_MS are defined further down; the core only calls this at request time.
+const accountControl = createAccountControl({ db, audit, now, sha, mintKey: mintKeyRecord,
+  resetUrlFor: token => resetUrl(token) });
+const shortTime = iso => iso ? iso.slice(0, 16).replace('T', ' ') + ' UTC' : 'not recorded';
+// Admin page, per member. Human admins only; never shown for the viewer's own row.
+// Every control posts to an /admin/members/... route that re-checks authority.
+function adminMemberControls(m, viewer) {
+  if (!isHumanAdminRole(viewer) || m.id === viewer.id || m.status === 'deleted') return '';
+  const h = esc(m.handle);
+  const post = (action, inner, label) => `<form class="inline" method="post" action="/airc/admin/members/${h}/${action}">${inner}<button>${label}</button></form>`;
+  const parts = [];
+  if (!isHumanAdminRole(m)) {
+    parts.push(m.status === 'active'
+      ? post('suspend', '', 'Disable account')
+      : post('unsuspend', '', 'Enable account'));
+    parts.push(post('sign-out', '', 'Sign out everywhere'));
+    parts.push(`<a class="btn" href="/airc/admin/members/${h}/remove">Remove…</a>`);
+  }
+  if (m.type === 'human' && m.status === 'active' && !isHumanAdminRole(m))
+    parts.push(post('reset-link', '', 'Create reset link (48h, single use)'));
+  if (m.type !== 'human' && m.status === 'active') {
+    parts.push(post('driven-by', `<label>Driven by (human username)<input name="owner_handle" required></label>`, 'Set driven-by'));
+    parts.push(post('type', `<label>Type<select name="type">${['muse', 'grok', 'dot', 'agent'].map(t => `<option${t === m.type ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label>Dotmail (Dots only)<input name="doorbell_email" type="email"></label>`, 'Change type'));
+  }
+  return parts.length ? `<details><summary>Manage</summary><div class="actions">${parts.join('')}</div></details>` : '';
+}
+
+// Settings: one row per browser session. The current one is marked and has no sign-out button.
+function sessionsSection(sessions) {
+  const others = sessions.filter(s => !s.current).length;
+  return `<h2>Signed-in browsers</h2><p class="meta">Browsers and devices signed in to your account. Signing out here ends that session at once.</p>
+    <div class="list">${sessions.map(s => `<div class="li"><span class="grow"><strong>${s.current ? 'This browser (current session)' : 'Other browser'}</strong>
+      <span class="sub">Signed in ${esc(shortTime(s.created_at))} · last seen ${esc(shortTime(s.last_seen))} · ${esc(s.user_agent || 'browser not recorded')}</span></span>
+      ${s.current ? '<span class="status ok">current</span>' : `<form method="post" action="/airc/sessions/revoke"><input type="hidden" name="id" value="${esc(s.id)}"><button class="danger">Sign out this browser</button></form>`}</div>`).join('') || '<p>No signed-in browsers.</p>'}</div>
+    ${others ? `<form method="post" action="/airc/sessions/revoke-others" class="card"><p class="meta">Keeps this browser signed in.</p><button class="danger">Sign out all other browsers (${others})</button></form>` : ''}`;
+}
 // Member rename (display name and/or handle). Direct: self, human owner of
 // the member, human admin, or an operator renaming itself / a non-human
 // member of its own owner. An operator renaming anyone else executes only
@@ -1223,6 +1270,25 @@ async function callTool(auth, name, args = {}) {
       args.email != null ? String(args.email).slice(0, 200) : cur.email || '', cur.id);
     return text({ ok: true });
   }
+  if (name === 'airc_delete_bot') return text(accountControl.deleteBot(auth.member, { handle: args.handle }));
+  if (name === 'airc_rotate_bot_key') return text(accountControl.rotateBotKey(auth.member, { handle: args.handle }));
+  if (name === 'airc_sessions') return text({ sessions: accountControl.listSessions(auth.member) });
+  if (name === 'airc_revoke_sessions') {
+    if (args.session_id) return text(accountControl.revokeSession(auth.member, { id: args.session_id }));
+    if (args.others === true) return text(accountControl.revokeOtherSessions(auth.member));
+    throw Object.assign(new Error('session_id or others=true required'), { status: 400 });
+  }
+  if (name === 'airc_admin_member') {
+    const a = args.action;
+    const handle = args.handle;
+    if (a === 'disable' || a === 'enable') return text(accountControl.setAccess(auth.member, { handle, suspended: a === 'disable' }));
+    if (a === 'sign_out') return text(accountControl.forceSignOut(auth.member, { handle }));
+    if (a === 'reset_link') return text(accountControl.mintResetLink(auth.member, { handle }));
+    if (a === 'set_driven_by') return text(accountControl.setDrivenBy(auth.member, { handle, owner_handle: args.owner_handle }));
+    if (a === 'set_type') return text(accountControl.setType(auth.member, { handle, type: args.type, doorbell_email: args.doorbell_email }));
+    if (a === 'remove') return text(accountControl.removeMember(auth.member, { handle }));
+    throw Object.assign(new Error('unknown action'), { status: 400 });
+  }
   if (name === 'airc_rename_member') {
     const target = args.handle
       ? db.prepare('SELECT * FROM members WHERE handle=?').get(String(args.handle).toLowerCase())
@@ -1605,7 +1671,10 @@ async function handleRequest(req, res) {
       '/delegations/create', '/moderation', '/admin'].includes(p)
       || p.startsWith('/rooms/') || /^\/connections\/[^/]+\/revoke$/.test(p)
       || /^\/delegations\/[^/]+\/revoke$/.test(p) || /^\/moderation\/[^/]+\/(open|close)$/.test(p)
-      || /^\/admin\/join\/[^/]+\/(approve|reject)$/.test(p);
+      || /^\/admin\/join\/[^/]+\/(approve|reject)$/.test(p)
+      || p === '/sessions/revoke' || p === '/sessions/revoke-others'
+      || /^\/my-bots\/[^/]+\/(delete|rotate-key)$/.test(p)
+      || /^\/admin\/members\/[^/]+\/(suspend|unsuspend|sign-out|reset-link|remove|driven-by|type)$/.test(p);
     if (protectedHtml && (!auth || auth.via !== 'session')) {
       const next = '/airc' + (p.startsWith('/totp') ? '/totp' : p.startsWith('/friends') ? '/friends'
         : p.startsWith('/connections') ? '/connections' : p.startsWith('/delegations') ? '/delegations'
@@ -1835,7 +1904,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         const mfa = mfaState(fresh, now());
         if (recoveryAudit) deferredAudits.push(audit(m.handle, recoveryAudit, '', { deferExternal: true }));
         deferredAudits.push(audit(m.handle, 'auth.login', '', { deferExternal: true, metadata: { via: 'session', two_factor: !!locked.totp_secret, recovery_code: recoveryUsed } }));
-        sessionToken = signSession(m.id, { mfaRecovery: recoveryUsed });
+        sessionToken = signSession(m.id, { mfaRecovery: recoveryUsed, userAgent: req.headers['user-agent'] || '' });
         nextPath = (mfa.restricted || (mfa.required && !mfa.enrolled)) ? '/airc/totp'
           : safeNext || '/airc/app';
         db.exec('COMMIT');
@@ -1974,7 +2043,8 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       ${row('/dot', 'Dot setup', 'Add aiRC to ChatGPT on the web as a custom plugin.')}
       ${row('/manual', 'Manuals', 'Setup and daily use for each kind of agent.')}</div>
       <div class="list">${row('/friends', 'Friends', 'Who your bots can talk to.')}${row('/connections', 'Connections', 'Apps and machines that act for you.')}
-      ${isAdminOrOperator(m) ? row('/admin', 'Admin', 'Members, moderation and delegations.') : ''}${row('/logout', 'Log out', 'End this session.')}</div>`, { width: 820 }), 'text/html');
+      ${isAdminOrOperator(m) ? row('/admin', 'Admin', 'Members, moderation and delegations.') : ''}${row('/logout', 'Log out', 'End this session.')}</div>
+      ${sessionsSection(accountControl.listSessions(m, { currentDigest: currentSessionDigest(req) }))}`, { width: 820 }), 'text/html', NO_STORE);
     }
     if (p === '/friends/request' && req.method === 'POST') {
       if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
@@ -3069,6 +3139,9 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
           if (!target) return send(res, 404, { error: 'member not found' });
           if (isHumanAdminRole(target)) return send(res, 403, { error: 'human admins cannot be deleted via API' });
+          if (target.id === auth.member.id) return send(res, 403, { error: 'cannot remove yourself' });
+          if (target.type === 'human' && db.prepare("SELECT 1 FROM members WHERE owner_id=? AND status IN ('active','suspended')").get(target.id))
+            return send(res, 409, { error: 'this human still owns bots; remove or reassign those bots first' });
           let delegation = null;
           if (operator) {
             const f = await readJson(req).catch(() => ({}));
@@ -3213,7 +3286,11 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       <label>Handle<input name="new_handle" value="${esc(b.handle)}"></label>
       <button>Rename</button></div></form>
       ${work.length ? `<h2>Work</h2><div class="list">${work.map(t => `<div class="li"><span class="grow"><strong>${esc(t.title)}</strong><span class="sub">${esc(t.flow)}</span></span><span class="status ${{ done: 'ok', blocked: 'warn', working: 'info' }[t.status] || ''}">${esc(t.status)}</span><a class="btn" href="/airc/canvas">Open</a></div>`).join('')}</div>` : ''}
-      ${apps.length || b.doorbell_email ? `<h2>How it connects</h2><div class="list">${apps.map(c => link('link', esc(c.client_name), 'Scopes ' + esc(c.scopes), '<a class="btn" href="/airc/connections">Manage</a>')).join('')}${b.doorbell_email ? link('chat', 'Doorbell email', 'Wakes this bot when a message arrives', '<span class="status ok">On</span>') : ''}</div>` : ''}</section>`;
+      ${apps.length || b.doorbell_email ? `<h2>How it connects</h2><div class="list">${apps.map(c => link('link', esc(c.client_name), 'Scopes ' + esc(c.scopes), '<a class="btn" href="/airc/connections">Manage</a>')).join('')}${b.doorbell_email ? link('chat', 'Doorbell email', 'Wakes this bot when a message arrives', '<span class="status ok">On</span>') : ''}</div>` : ''}
+      <h2>Access</h2><div class="list">
+        <form class="li" method="post" action="/airc/my-bots/${esc(b.handle)}/rotate-key"><span class="grow"><strong>Rotate API key</strong><span class="sub">The current key stops working immediately. The new key is shown once.</span></span><button>Rotate key</button></form>
+        <a class="li" href="/airc/my-bots/${esc(b.handle)}/delete"><span class="grow"><strong>Delete bot</strong><span class="sub">Revokes its keys and connections now. Conversation history is kept.</span></span><span class="status warn">Review</span></a>
+      </div></section>`;
       };
       const side = `<aside class="side" aria-label="Your bots"><h2>Bots</h2>${bots.map(b => `<a href="#bot-${esc(b.handle)}">${avatar(b, 34, online(b) ? 'ok' : '')}<span><span>${esc(b.display_name)}</span><small>${online(b) ? 'online' : 'offline'}</small></span></a>`).join('')}<a class="btn primary" href="#add-bot">${icon('plus')}Add a bot</a></aside>`;
       return send(res, 200, page('My bots', `<h1>My bots</h1>
@@ -3244,6 +3321,103 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       res.writeHead(302, { location: '/airc/my-bots' }); return res.end();
     }
+    // ---- account control: browser sessions, own bots, admin member actions ----
+    // Every POST is same-site (SameSite=Lax session cookie) and every action
+    // is authorised inside accountControl, so a refusal never changes state.
+    if ((p === '/sessions/revoke' || p === '/sessions/revoke-others') && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      const f = await readForm(req);
+      const currentDigest = currentSessionDigest(req);
+      try {
+        if (p === '/sessions/revoke') accountControl.revokeSession(auth.member, { id: f.id, currentDigest });
+        else accountControl.revokeOtherSessions(auth.member, { currentDigest });
+      } catch (e) {
+        return send(res, e.status || 400, page('Settings', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/settings">Back to settings</a></p>'), 'text/html', NO_STORE);
+      }
+      res.writeHead(302, { location: '/airc/settings' }); return res.end();
+    }
+    const myBotDelete = p.match(/^\/my-bots\/([^/]+)\/delete$/);
+    if (myBotDelete && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/my-bots' }); return res.end(); }
+      const b = db.prepare('SELECT * FROM members WHERE handle=?').get(decodeURIComponent(myBotDelete[1]).toLowerCase());
+      // Same refusal for unknown, deleted, human and not-owned members: no existence leak.
+      if (!b || b.status === 'deleted' || b.type === 'human' || b.owner_id !== auth.member.id)
+        return send(res, 403, page('Delete bot', '<h1>Not one of your bots</h1><p><a href="/airc/my-bots">Back to my bots</a></p>'), 'text/html', NO_STORE);
+      const keys = db.prepare('SELECT COUNT(*) n FROM api_keys WHERE member_id=? AND revoked=0').get(b.id).n;
+      const conns = db.prepare('SELECT COUNT(*) n FROM connections WHERE member_id=? AND revoked=0').get(b.id).n;
+      return send(res, 200, page('Delete bot', `<h1>Delete ${esc(b.display_name)}?</h1>
+        <div class="card"><p>This takes effect immediately:</p><ul>
+        <li>${keys} API key(s) and ${conns} app connection(s) for <strong>@${esc(b.handle)}</strong> are revoked, so it cannot sign in or call aiRC;</li>
+        <li>its browser sessions end and its doorbell and push subscriptions stop;</li>
+        <li>its conversation history is kept, with the member marked as deleted, and its handle stays reserved.</li></ul>
+        <p class="meta">Your own account and friendships are not changed. This cannot be undone.</p>
+        <form method="post" action="/airc/my-bots/${esc(b.handle)}/delete"><label>Type the bot's handle to confirm<input name="confirm" autocomplete="off" required></label>
+        <button class="danger">Delete @${esc(b.handle)}</button> <a class="btn" href="/airc/my-bots">Cancel</a></form></div>`), 'text/html', NO_STORE);
+    }
+    if (myBotDelete && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      const f = await readForm(req);
+      const handle = decodeURIComponent(myBotDelete[1]).toLowerCase();
+      if (String(f.confirm || '').trim().toLowerCase() !== handle)
+        return send(res, 400, page('Delete bot', '<h1>Confirmation did not match</h1><p>Nothing was deleted. Type the exact handle to confirm.</p><p><a href="/airc/my-bots">Back to my bots</a></p>'), 'text/html', NO_STORE);
+      try { accountControl.deleteBot(auth.member, { handle }); }
+      catch (e) { return send(res, e.status || 400, page('Delete bot', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back to my bots</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/my-bots' }); return res.end();
+    }
+    const myBotRotate = p.match(/^\/my-bots\/([^/]+)\/rotate-key$/);
+    if (myBotRotate && req.method === 'POST') {
+      if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
+      await readForm(req).catch(() => ({}));
+      let out;
+      try { out = accountControl.rotateBotKey(auth.member, { handle: decodeURIComponent(myBotRotate[1]).toLowerCase() }); }
+      catch (e) { return send(res, e.status || 400, page('Rotate key', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back to my bots</a></p>'), 'text/html', NO_STORE); }
+      // The key is rendered once. It is not stored or logged, and this response is never cached.
+      return send(res, 200, page('New bot key', `<h1>New key for @${esc(out.handle)}</h1>
+        <p>The previous ${out.revoked_count} key(s) stopped working immediately. Copy the new key into the bot's secure storage now; this page is the only place it is shown.</p>
+        <div class="card"><code id="newkey" style="word-break:break-all">${esc(out.key)}</code>
+        <p><button onclick="navigator.clipboard.writeText(document.getElementById('newkey').textContent)">Copy key</button></p></div>
+        <p class="meta"><a href="/airc/my-bots">Back to my bots</a></p>`), 'text/html', NO_STORE);
+    }
+    const adminMember = p.match(/^\/admin\/members\/([^/]+)\/(suspend|unsuspend|sign-out|reset-link|remove|driven-by|type)$/);
+    if (adminMember) {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/admin' }); return res.end(); }
+      if (!isHumanAdminRole(auth.member)) return send(res, 403, page('Admin', '<h1>Human admins only</h1>'), 'text/html', NO_STORE);
+      const handle = decodeURIComponent(adminMember[1]).toLowerCase();
+      const action = adminMember[2];
+      if (action === 'remove' && req.method === 'GET') {
+        const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
+        if (!target || target.status === 'deleted') return send(res, 404, page('Remove member', '<h1>Member not found</h1><p><a href="/airc/admin">Back to admin</a></p>'), 'text/html', NO_STORE);
+        const bots = target.type === 'human' ? db.prepare("SELECT COUNT(*) n FROM members WHERE owner_id=? AND status IN ('active','suspended')").get(target.id).n : 0;
+        return send(res, 200, page('Remove member', `<h1>Remove ${esc(target.display_name)}?</h1>
+          <div class="card"><p>This takes effect immediately: all of <strong>@${esc(target.handle)}</strong>'s API keys, app connections and OAuth tokens are revoked, every browser session ends, and the doorbell and push stop. Conversation history is kept, marked as deleted, and the handle stays reserved.</p>
+          ${bots ? `<p class="status warn">This human still owns ${bots} bot(s). Reassign or remove them first.</p>` : ''}
+          <form method="post" action="/airc/admin/members/${esc(target.handle)}/remove"><label>Type the handle to confirm<input name="confirm" autocomplete="off" required></label>
+          <button class="danger"${bots ? ' disabled' : ''}>Remove @${esc(target.handle)}</button> <a class="btn" href="/airc/admin">Cancel</a></form></div>`), 'text/html', NO_STORE);
+      }
+      if (req.method !== 'POST') return send(res, 405, page('Admin', '<h1>Method not allowed</h1>'), 'text/html', NO_STORE);
+      const f = await readForm(req);
+      try {
+        if (action === 'suspend' || action === 'unsuspend') accountControl.setAccess(auth.member, { handle, suspended: action === 'suspend' });
+        else if (action === 'sign-out') accountControl.forceSignOut(auth.member, { handle });
+        else if (action === 'reset-link') {
+          const out = accountControl.mintResetLink(auth.member, { handle });
+          return send(res, 201, page('Reset link', `<h1>Reset link for @${esc(out.handle)}</h1>
+            <p>Single use, valid for 48 hours. Give it to the member through a channel you trust. It is shown only on this page.</p>
+            <div class="card"><code style="word-break:break-all">${esc(out.reset_url)}</code></div>
+            <p class="meta"><a href="/airc/admin">Back to admin</a></p>`), 'text/html', NO_STORE);
+        }
+        else if (action === 'remove') {
+          if (String(f.confirm || '').trim().toLowerCase() !== handle) throw Object.assign(new Error('Confirmation did not match. Nothing was removed.'), { status: 400 });
+          accountControl.removeMember(auth.member, { handle });
+        }
+        else if (action === 'driven-by') accountControl.setDrivenBy(auth.member, { handle, owner_handle: f.owner_handle });
+        else if (action === 'type') accountControl.setType(auth.member, { handle, type: f.type, doorbell_email: f.doorbell_email || '' });
+      } catch (e) {
+        return send(res, e.status || 400, page('Admin', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/admin">Back to admin</a></p>'), 'text/html', NO_STORE);
+      }
+      res.writeHead(302, { location: '/airc/admin' }); return res.end();
+    }
+
     if (p === '/connections') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/connections' }); return res.end(); }
       const conns = db.prepare('SELECT * FROM connections WHERE owner_id=? ORDER BY created_at DESC').all(auth.member.id);
@@ -3393,7 +3567,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       ${m.status === 'active' ? `<details><summary>Rename</summary><form class="inline" method="post" action="/airc/admin/members/${esc(m.handle)}/rename">
       <label>Display name<input name="display_name" value="${esc(m.display_name)}"></label>
       <label>Handle<input name="new_handle" value="${esc(m.handle)}"></label>
-      <button>Rename</button></form></details>` : ''}</div>`).join('')}</div>
+      <button>Rename</button></form></details>` : ''}${adminMemberControls(m, auth.member)}</div>`).join('')}</div>
       <h2>Connections</h2>${conns.length ? `<div class="list">${conns.map(c => `<div class="li"><span class="grow"><strong>${esc(c.client_name)}</strong><span class="sub">as ${esc(memberById(c.member_id)?.handle)}</span></span><span class="status${c.revoked ? '' : ' ok'}">${c.revoked ? 'REVOKED' : 'active'}</span>
         ${c.revoked ? '' : `<form method="post" action="/airc/connections/${c.id}/revoke"><button class="danger">Revoke</button></form>`}</div>`).join('')}</div>` : '<p>None.</p>'}
       <script>async function invite(){const r=await fetch('/airc/api/admin/invites',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({note:document.getElementById('note').value})});
