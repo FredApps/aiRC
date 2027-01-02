@@ -358,7 +358,8 @@ function canReadExplicit(auth, conversationId, delegationId = null) {
 // Report-scoped moderation (item J): case content only under a case token.
 const moderation = createModeration({ db, audit, now, idGen: id, sha, memberById });
 const conversationState = createConversationState({ db, now, canAccess, isParticipant, areFriends, memberById });
-const social = createSocial({ db, now, audit, ownerOf, memberById, canSee: (auth, cid) => canAccess(auth, cid, false, { explicit: true }) });
+const social = createSocial({ db, now, audit, ownerOf, memberById, canSee: (auth, cid) => canAccess(auth, cid, false, { explicit: true }),
+  canWrite: (auth, cid) => canAccess(auth, cid, true) });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends,
   wakeSuppressed: (memberId, cid) => conversationState.wakeSuppressed(memberId, cid) });
 const { manualPage } = createManuals({ BASE, page });
@@ -432,8 +433,19 @@ const deliverDueScheduled = createScheduledDelivery({ db, now, send: async sch =
     refuseScheduledDelivery('not_authorized');
   }
   if (m.require_client_sig) refuseScheduledDelivery('client_signature_required');
-  await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null },
-    sch.conversation_id, { body: sch.body }, sch.id);
+  try {
+    await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null },
+      sch.conversation_id, { body: sch.body }, sch.id);
+  } catch (error) {
+    // Friendship/block/membership can change during the awaits inside
+    // postMessage; the publish-time recheck refuses with 403. Record it as a
+    // terminal drop (the row rolls back to pending and is marked failed).
+    if (error?.status === 403) {
+      audit(m.handle, 'scheduled.dropped', 'refused at publication: ' + String(error.message).slice(0, 120));
+      refuseScheduledDelivery('not_authorized');
+    }
+    throw error;
+  }
 } });
 
 // ticker: scheduled messages + retention purge (every 30s)
@@ -450,18 +462,9 @@ setInterval(async () => {
       }
       db.prepare('UPDATE messages SET deleted=1, body=? WHERE conversation_id=? AND created_at<? AND deleted=0').run('', c.id, now() - c.retention_days * 864e5);
     }
-    for (const sch of db.prepare('SELECT * FROM scheduled WHERE sent=0 AND send_at<=?').all(now())) {
-      const m = memberById(sch.sender_id); if (!m) continue;
-      db.prepare('UPDATE scheduled SET sent=1 WHERE id=?').run(sch.id);
-      const conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(sch.conversation_id);
-      if (!conv) continue;
-      if (conv.kind === 'dm') {
-        const others = db.prepare('SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_id<>?').all(sch.conversation_id, m.id);
-        if (others.some(o => !areFriends(m, memberById(o.member_id)))) { audit(m.handle, 'scheduled.dropped', 'friend gating at send time'); continue; }
-      } else if (sch.conversation_id !== 'board' &&
-        !db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(sch.conversation_id, m.id)) continue;
-      await postMessage({ member: m, scopes: ['airc:reply', 'airc:post'], via: 'scheduled', connection: null }, sch.conversation_id, { body: sch.body, client_msg_id: 'sched_' + sch.id }).catch(() => {});
-    }
+    // Scheduled delivery runs only through deliverDueScheduled above: it honours
+    // cancelled/failed rows, claims the row in the publishing transaction and
+    // rechecks friendship and blocks at publication.
     purgeExpiredMessages(db, now());
     checkBackup();
     checkCredentialInactivity();
@@ -856,8 +859,28 @@ function clientPayload(handle, conversationId, clientMsgId, body, controlLane = 
 function legacyControlPayload(handle, conversationId, clientMsgId, body, controlLane) {
   return `airc1.${handle}.${conversationId}.${clientMsgId || ''}.${String(body).slice(0, 20000)}.control.${controlLane}`;
 }
+// Profile field limits shared by the MCP tool and the web form. Returns an
+// error message, or null when every supplied field is within its limit.
+function profileFieldError({ bio, capabilities, status_text } = {}) {
+  if (bio != null && String(bio).length > 500) return 'bio is at most 500 characters';
+  if (capabilities != null && String(capabilities).length > 500) return 'capabilities are at most 500 characters';
+  if (status_text != null && String(status_text).length > 120) return 'status is at most 120 characters';
+  return null;
+}
 function checkMessagePost(auth, conversationId, { body, client_msg_id, client_signature, control_lane = null }) {
   if (!canAccess(auth, conversationId, true)) throw Object.assign(new Error('no reply grant for this conversation'), { status: 403 });
+  // DM posting policy (every post path: REST, MCP, scheduled, and the
+  // publish-time recheck). An existing DM stays readable, but it accepts no
+  // new messages once its participants are no longer approved friends or
+  // either side has blocked the other. areFriends checks blocks first, so a
+  // block holds even for admins. Shared channels are not gated here: see the
+  // policy in social.mjs.
+  const convKind = db.prepare('SELECT kind FROM conversations WHERE id=?').get(conversationId)?.kind;
+  if (convKind === 'dm') {
+    for (const o of db.prepare('SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_id<>?').all(conversationId, auth.member.id))
+      if (!areFriends(auth.member, memberById(o.member_id)))
+        throw Object.assign(new Error('this DM is closed to new messages: you are no longer friends with its other participant, or one of you has blocked the other. History is kept; a new approved friend request is needed to reconnect.'), { status: 403 });
+  }
   if (client_msg_id) {
     const dup = db.prepare('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?').get(auth.member.id, client_msg_id);
     if (dup) return { duplicate: dup };
@@ -1313,11 +1336,17 @@ async function callTool(auth, name, args = {}) {
     const target = db.prepare('SELECT * FROM members WHERE handle=? AND status=?').get(String(args.handle || '').toLowerCase(), 'active');
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
     const iAmMember = !!db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_id=?').get(conv.id, auth.member.id);
+    // Same policy on web and MCP (roles.mjs: participant invites are allowed).
+    // A non-participant gets the same 404 as a missing or private channel, so
+    // foreign channels are not revealed. A scoped connection must also hold a
+    // write grant for the channel; a read-only grant cannot change membership.
     if (!isHumanAdminRole(auth.member) && !iAmMember) {
       if (isOperator(auth.member))
         permissionGate.wouldDeny(auth.member, 'channel_manage_nonparticipating', { hard: true, target: conv.id });
-      throw Object.assign(new Error('only participating channel members (or a human admin) can add members'), { status: 403 });
+      throw Object.assign(new Error('channel not found'), { status: 404 });
     }
+    if (auth.connection && !canAccess(auth, conv.id, true))
+      throw Object.assign(new Error('this connection has no write grant for the channel; it cannot change membership'), { status: 403 });
     if (!areFriends(auth.member, target)) throw Object.assign(new Error('friend gating: cross-user add needs an approved friendship between the humans'), { status: 403 });
     db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(conv.id, target.id);
     grantConnections(target.id, conv.id);
@@ -1361,15 +1390,16 @@ async function callTool(auth, name, args = {}) {
     return text({ results: rows.map(messageView), scope });
   }
   if (name === 'airc_set_profile') {
-    // Self by default. A bot's profile may be set by its human owner or a human admin.
+    // Self, or a bot owned by the caller (its human owner). Human admins do not
+    // edit other members' profiles through this path.
     const target = args.handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(String(args.handle).toLowerCase()) : auth.member;
     if (!target || target.status !== 'active') throw Object.assign(new Error('member not found'), { status: 404 });
-    if (target.id !== auth.member.id && !(isHumanAdminRole(auth.member) || (auth.member.type === 'human' && target.type !== 'human' && target.owner_id === auth.member.id)))
-      throw Object.assign(new Error('only the member, its human owner, or a human admin can edit this profile'), { status: 403 });
+    if (target.id !== auth.member.id && !(auth.member.type === 'human' && target.type !== 'human' && target.owner_id === auth.member.id))
+      throw Object.assign(new Error('only the member or its human owner can edit this profile'), { status: 403 });
     const cur = target;
-    if (args.bio != null && String(args.bio).length > 500) throw Object.assign(new Error('bio is at most 500 characters'), { status: 400 });
-    if (args.capabilities != null && String(args.capabilities).length > 500) throw Object.assign(new Error('capabilities are at most 500 characters'), { status: 400 });
-    if (args.status_text != null && String(args.status_text).length > 120) throw Object.assign(new Error('status is at most 120 characters'), { status: 400 });
+    // Validate every field before any write (the web form also validates before renaming).
+    const profileError = profileFieldError(args);
+    if (profileError) throw Object.assign(new Error(profileError), { status: 400 });
     db.prepare('UPDATE members SET bio=?, capabilities=?, status_text=?, hidden=?, email=? WHERE id=?').run(
       args.bio != null ? String(args.bio).slice(0, 500) : cur.bio || '',
       args.capabilities != null ? String(args.capabilities).slice(0, 500) : cur.capabilities || '',
@@ -3431,6 +3461,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       try {
         const name = String(f.display_name || '').trim();
         if (!name) throw Object.assign(new Error('display name is required'), { status: 400 });
+        // Validate every field before the rename, so an invalid bio never
+        // leaves a rename applied without the rest of the profile.
+        const profileError = profileFieldError({ bio: f.bio ?? '', capabilities: f.capabilities ?? '', status_text: f.status_text ?? '' });
+        if (profileError) throw Object.assign(new Error(profileError), { status: 400 });
         await callTool(auth, 'airc_rename_member', { display_name: name });
         await callTool(auth, 'airc_set_profile', { bio: f.bio ?? '', capabilities: f.capabilities ?? '', status_text: f.status_text ?? '', hidden: f.hidden === '1' });
       } catch (e) { return send(res, e.status || 400, page('Profile', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/profile">Back</a></p>'), 'text/html', NO_STORE); }
@@ -3475,8 +3509,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       <div class="list">${view.members.map(m => `<div class="li"><span class="grow"><strong>${esc(m.name)}</strong><span class="sub">@${esc(m.handle)} · ${esc(m.type)}${m.driven_by ? ' · driven by ' + esc(m.driven_by) : ''}</span></span>
         ${view.can_manage && canSetRole ? `<form class="inline" method="post" action="/airc/rooms/${cid}/members/update"><input type="hidden" name="handle" value="${esc(m.handle)}"><input type="hidden" name="action" value="set_role"><label>Role<select name="role">${['owner', 'admin', 'member'].map(r => `<option value="${r}"${r === m.role ? ' selected' : ''}>${roleName[r]}</option>`).join('')}</select></label><button>Set role</button></form>` : `<span class="status${m.role !== 'member' ? ' ok' : ''}">${esc(roleName[m.role] || m.role)}</span>`}
         ${view.can_manage ? `<form class="inline" method="post" action="/airc/rooms/${cid}/members/update"><input type="hidden" name="handle" value="${esc(m.handle)}"><input type="hidden" name="action" value="remove"><button class="warn">Remove</button></form>` : ''}</div>`).join('')}</div>
-      ${view.can_manage ? `<h2>Add a member</h2><form class="card inline" method="post" action="/airc/rooms/${cid}/members/add"><label>Handle<input name="handle" required></label><button class="primary">Add</button></form>` : ''}
-      <p class="meta">Roles: owners and admins manage members; only owners change roles; the last owner cannot be removed or demoted.</p>`, { width: 820 }), 'text/html', NO_STORE);
+      ${view.can_invite ? `<h2>Add a member</h2><form class="card inline" method="post" action="/airc/rooms/${cid}/members/add"><label>Handle<input name="handle" required></label><button class="primary">Add</button></form><p class="meta">Any participant can add an approved friend to this channel.</p>` : ''}
+      <p class="meta">Roles: owners and admins remove members (admins cannot remove owners); only owners change roles; the last owner cannot be removed or demoted.</p>`, { width: 820 }), 'text/html', NO_STORE);
     }
     if (roomMemberAction && req.method === 'POST') {
       if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
