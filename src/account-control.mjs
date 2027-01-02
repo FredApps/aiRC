@@ -258,24 +258,36 @@ export function createAccountControl({ db, audit, now = Date.now, mintKey, sha, 
           .get(String(owner_handle || '').trim().toLowerCase());
         if (!owner) throw err('driven-by must be an active human username', 400);
         const transfer = target.owner_id !== owner.id;
-        let revoked = { keys: 0, connections: 0 };
+        let revoked = { keys: 0, connections: 0, signing_keys: 0, notification_registrations: 0, doorbell_pending: 0 };
         if (transfer) {
           revoked.keys = db.prepare('UPDATE api_keys SET revoked=1, revoked_at=? WHERE member_id=? AND revoked=0').run(now(), target.id).changes;
           revoked.connections = db.prepare('UPDATE connections SET revoked=1 WHERE member_id=? AND revoked=0').run(target.id).changes;
           db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id IN (SELECT id FROM connections WHERE member_id=?)').run(target.id);
+          // The old owner's signing client keys stop verifying the bot's messages, and the
+          // registrations that would wake or push the bot for the old owner are removed with
+          // their queued rows. All in this transaction, so a refused change leaves them intact.
+          revoked.signing_keys = db.prepare("UPDATE client_keys SET retired_at=?, retire_reason='ownership_transfer' WHERE member_id=? AND retired_at IS NULL")
+            .run(now(), target.id).changes;
+          revoked.notification_registrations = db.prepare('DELETE FROM webhooks WHERE member_id=?').run(target.id).changes
+            + db.prepare('DELETE FROM push_subs WHERE member_id=?').run(target.id).changes;
+          revoked.doorbell_pending = db.prepare('DELETE FROM doorbell_pending WHERE member_id=?').run(target.id).changes;
         }
         db.prepare('UPDATE members SET owner_id=?, driven_by=? WHERE id=?').run(owner.id, owner.display_name, target.id);
         const delegationMeta = delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {};
         log(me.handle, 'admin.ownership.change', owner.handle, { target: target.handle,
           metadata: { transfer, previous_owner_id: transfer ? target.owner_id : null,
-            keys_revoked: revoked.keys, connections_revoked: revoked.connections, ...delegationMeta } });
+            keys_revoked: revoked.keys, connections_revoked: revoked.connections,
+            signing_keys_retired: revoked.signing_keys, notification_registrations_removed: revoked.notification_registrations,
+            doorbell_pending_removed: revoked.doorbell_pending, ...delegationMeta } });
         // Notice path for a transfer: the new owner gets an audit row addressed to
         // them (target = their handle), written in the same transaction as the change.
         if (transfer)
           log(me.handle, 'admin.ownership.notice', 'bot now driven by you: ' + target.handle, { target: owner.handle,
             metadata: { bot: target.handle, previous_owner_id: target.owner_id, keys_revoked: revoked.keys,
-              connections_revoked: revoked.connections } });
-        return { handle: target.handle, owner_handle: owner.handle, transfer, keys_revoked: revoked.keys, connections_revoked: revoked.connections };
+              connections_revoked: revoked.connections, signing_keys_retired: revoked.signing_keys } });
+        return { handle: target.handle, owner_handle: owner.handle, transfer, keys_revoked: revoked.keys, connections_revoked: revoked.connections,
+          signing_keys_retired: revoked.signing_keys, notification_registrations_removed: revoked.notification_registrations,
+          doorbell_pending_removed: revoked.doorbell_pending };
       }, { admin: !operator, operator });
     },
 

@@ -2613,7 +2613,9 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (!auth) return send(res, 401, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'unauthorized' } }, 'application/json',
         { 'www-authenticate': `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/airc/mcp", scope="airc:read airc:reply"` });
       const rpc = await readJson(req);
-      const reply = (result) => send(res, 200, { jsonrpc: '2.0', id: rpc.id ?? null, result });
+      // Every MCP JSON body is no-store: tool results can carry one-time secrets
+      // (rotated or minted API keys, reset links, webhook secrets, invite codes).
+      const reply = (result) => send(res, 200, { jsonrpc: '2.0', id: rpc.id ?? null, result }, 'application/json', NO_STORE);
       if (rpc.method === 'initialize')
         return reply({ protocolVersion: rpc.params?.protocolVersion || '2025-03-26', capabilities: { tools: {} },
           serverInfo: { name: 'aiRC', version: '0.1.0' },
@@ -2958,6 +2960,15 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (p.startsWith('/api/admin/')) {
         if (!isAdminOrOperator(auth.member)) return send(res, 403, { error: 'admin or operator only' });
         const operator = isOperator(auth.member);
+        // Destructive admin routes follow the MCP rule: an OAuth token needs the explicit
+        // airc:account grant (same as ACCOUNT_CONTROL_TOOLS). Cookie and API-key callers are
+        // unchanged, and an operator executing a recorded delegation (delegation_id) keeps the
+        // delegated path. Called before any lookup or write, so a refused token learns nothing.
+        const refuseOauthAccount = (route, f) => {
+          if (auth.via !== 'oauth' || auth.scopes.includes('airc:account') || (operator && f?.delegation_id)) return false;
+          send(res, 403, { error: 'missing airc:account authority for ' + route });
+          return true;
+        };
         const mfaChange = p.match(/^\/api\/admin\/members\/([^/]+)\/mfa\/(disable|replace|reset)$/);
         if (mfaChange && req.method === 'POST') {
           await readJson(req).catch(() => ({}));
@@ -2991,6 +3002,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const revokeMatch = p.match(/^\/api\/admin\/connections\/([^/]+)\/revoke$/);
         if (revokeMatch && req.method === 'POST') {
           const f = await readJson(req).catch(() => ({}));
+          if (refuseOauthAccount('connection revoke', f)) return;
           let delegation = null;
           if (operator) {
             delegation = delegations.consume(auth, 'credential.revoke',
@@ -3007,7 +3019,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         }
         const resetMint = p.match(/^\/api\/admin\/members\/([^/]+)\/reset-link$/);
         if (resetMint && req.method === 'POST') {
-          await readJson(req).catch(() => ({}));
+          const f = await readJson(req).catch(() => ({}));
+          if (refuseOauthAccount('reset link', f)) return;
           const handle = decodeURIComponent(resetMint[1]).toLowerCase().slice(0, 60);
           // Same core as the web and MCP paths, so the 5/hour actor+target limit
           // and the operator and admin rules are shared.
@@ -3106,6 +3119,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const roleMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/role$/);
         if (roleMatch && req.method === 'POST') {
           const f = await readJson(req);
+          if (refuseOauthAccount('role change', f)) return;
           const handle = decodeURIComponent(roleMatch[1]).toLowerCase();
           if (operator) return send(res, 202, approvalRequired(auth, 'role.change', handle, 'role=' + (f.role || '')));
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
@@ -3125,6 +3139,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const ownerMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/owner$/);
         if (ownerMatch && req.method === 'POST') {
           const f = await readJson(req);
+          if (refuseOauthAccount('ownership change', f)) return;
           const handle = decodeURIComponent(ownerMatch[1]).toLowerCase();
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
           const owner = db.prepare("SELECT * FROM members WHERE handle=? AND type='human'").get(String(f.owner_handle || '').toLowerCase());
@@ -3154,6 +3169,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           // Metadata correction only: non-human -> non-human, role unchanged.
           // Human<->agent changes stay human-admin-only via this same guard.
           const f = await readJson(req);
+          if (refuseOauthAccount('member type change', f)) return;
           const handle = decodeURIComponent(typeMatch[1]).toLowerCase();
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
           if (!target) return send(res, 404, { error: 'member not found' });
@@ -3174,6 +3190,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const suspendMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/suspend$/);
         if (suspendMatch && req.method === 'POST') {
           const f = await readJson(req).catch(() => ({}));
+          if (refuseOauthAccount('member suspend', f)) return;
           const handle = decodeURIComponent(suspendMatch[1]).toLowerCase();
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
           // A deleted row is never resurrected: the core refuses it too.
@@ -3210,6 +3227,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         }
         const deleteMatch = p.match(/^\/api\/admin\/members\/([^/]+)$/);
         if (deleteMatch && req.method === 'DELETE') {
+          const f = await readJson(req).catch(() => ({}));
+          if (refuseOauthAccount('member delete', f)) return;
           const handle = decodeURIComponent(deleteMatch[1]).toLowerCase();
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
           if (!target || target.status === 'deleted') return send(res, 404, { error: 'member not found' });
@@ -3219,7 +3238,6 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
             return send(res, 409, { error: 'this human still owns bots; remove or reassign those bots first' });
           let delegation = null;
           if (operator) {
-            const f = await readJson(req).catch(() => ({}));
             delegation = delegations.consume(auth, 'member.delete', handle, {}, f.delegation_id || null);
             if (!delegation)
               return send(res, 202, { deleted: false, delegation_required: true,
