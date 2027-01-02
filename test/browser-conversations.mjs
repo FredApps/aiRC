@@ -2,7 +2,7 @@
  * header toolbar (pin, mute, snooze, archive, close, mark read) is reachable and
  * changes only this member's view; closed and archived rows in the list have
  * their own reopen/unarchive actions; the browse dialog lists them too; and
- * the bottom rail does not overlap the controls.
+ * the bottom rail does not overlap the controls; opening a room reads it on the server.
  *
  * Run from the repository root (CI's browser job runs it after browser-account.mjs):
  *   node test/browser-conversations.mjs
@@ -42,12 +42,33 @@ async function openBrowse(page) {
   await page.locator('#roomFilter').fill('');
 }
 
+// The unread count the server reports for one conversation, as the list shows it.
+async function serverUnread(server, cookie, id) {
+  const r = await api(server, 'GET', '/api/conversations', { cookie });
+  assert.equal(r.status, 200, r.text);
+  return r.json.conversations.find(c => c.id === id)?.state?.unread;
+}
+
+// Selecting a room must read it on the server as well, not only clear the local badge.
+async function waitServerRead(server, cookie, id, tag) {
+  for (let i = 0; i < 100; i++) {
+    if ((await serverUnread(server, cookie, id)) === 0) return;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.fail(`${tag}: server still counts the room as unread after it was opened`);
+}
+
 async function checkWidth(browser, server, cookie, width, fixtures) {
   const tag = `${width}px`;
   const member = await newSession(browser, server, cookie);
   try {
     const page = await member.newPage();
     await page.setViewportSize({ width, height: 700 });
+    // A fresh message from nori makes the lounge unread again for this pass.
+    const sent = await api(server, 'POST', `/api/conversations/${fixtures.lounge}/messages`,
+      { cookie: fixtures.noriCookie, body: { body: 'ping ' + width, client_msg_id: 'ping-' + width } });
+    assert.equal(sent.status, 201, sent.text);
+    assert.ok((await serverUnread(server, cookie, fixtures.lounge)) > 0, `${tag}: lounge is unread before opening`);
     // The chat page keeps an event stream open, so 'load' may never settle; wait for the toolbar instead.
     await page.goto(server.base + '/chat', { waitUntil: 'domcontentloaded' });
     await page.locator('#stateTools').waitFor({ state: 'visible' });
@@ -59,6 +80,7 @@ async function checkWidth(browser, server, cookie, width, fixtures) {
     await page.locator('#roomFilter').fill('lounge');
     await page.locator(`#roomResults button.chan[data-id="${fixtures.lounge}"]`).click();
     await page.locator('#channelName', { hasText: 'lounge' }).waitFor();
+    await waitServerRead(server, cookie, fixtures.lounge, tag);
 
     // Pin: pressed state flips.
     await page.locator('#stPin').click();
@@ -139,7 +161,7 @@ try {
   }
   browser = await chromium.launch();
   for (const width of WIDTHS) {
-    await checkWidth(browser, server, mikaCookie, width, { lounge });
+    await checkWidth(browser, server, mikaCookie, width, { lounge, noriCookie });
   }
   console.log('Browser conversation state: toolbar, closed/archived lists, browse dialog and mark all read passed at 320px and 360px.');
 } finally {

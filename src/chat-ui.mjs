@@ -401,6 +401,8 @@ function chatClient(fileLimits, setupPush, agentLook) {
       updateHistoryControls(getView());
     }
     openRooms.add(id);
+    // Opening a room reads it on the server too, so the badge and the server count agree.
+    if(unread.get(id)) stateAction(id,'mark_read');
     unread.delete(id);
     renderChans();
     renderMembers();

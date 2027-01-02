@@ -224,6 +224,10 @@ test('shared server reads loaded threads without turns and skips threads unloade
   server.on('upgrade', (req, socket) => {
     assert.equal(req.headers.authorization, undefined);
     t.after(() => socket.destroy());
+    // The bridge tears its connection down when a probe times out or its worker is
+    // terminated; that can reset unread frames. Only that reset is expected here: any
+    // other socket error must still fail the test as an uncaught exception.
+    socket.on('error', error => assert.equal(error.code, 'ECONNRESET'));
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] +
       '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
