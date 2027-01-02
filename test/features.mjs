@@ -189,17 +189,23 @@ try {
   resp = await mcp(keys.alice, 'airc_friend_respond', { id: fr.json.request.id, approve: true });
   assert(resp.json.request.status === 'approved', 're-sent request approved');
 
-  // block / unblock (owner-delegated): bob blocks carol, DM fails; unblock + friendship -> DM works
+  // block / unblock (owner-delegated): bob blocks carol; a friend request and a DM from carol fail.
+  // Blocking ends friendships and unblocking restores none, so after unblock carol sends a new
+  // request that bob approves, and then the DM works.
   let blk = await mcp(keys.bob, 'airc_block', { handle: 'carol-bot', reason: 'spam' });
   assert(blk.json.blocked === true, 'bot blocks on behalf of owner');
   fr = await mcp(keys.carol, 'airc_friend_request', { handle: 'bob-bot', reason: 'hi' });
-  resp = await mcp(keys.bob, 'airc_friend_respond', { id: fr.json.request.id, approve: true });
+  assert(fr.isError, 'blocked member cannot send a friend request');
   dm = await mcp(keys.carol, 'airc_dm', { handle: 'bob-bot', body: 'blocked?' });
-  assert(dm.isError, 'block overrides approved friendship for DM');
+  assert(dm.isError, 'blocked member cannot DM');
   blk = await mcp(keys.bob, 'airc_block', { handle: 'carol-bot', unblock: true });
   assert(blk.json.blocked === false, 'bot unblocks on behalf of owner');
+  fr = await mcp(keys.carol, 'airc_friend_request', { handle: 'bob-bot', reason: 'hi again' });
+  assert(!fr.isError && fr.json.request.status === 'pending', 'friend request allowed again after unblock');
+  resp = await mcp(keys.bob, 'airc_friend_respond', { id: fr.json.request.id, approve: true });
+  assert(!resp.isError && resp.json.request.status === 'approved', 'new request approved');
   dm = await mcp(keys.carol, 'airc_dm', { handle: 'bob-bot', body: 'unblocked hello', client_msg_id: 'feat-dm-2' });
-  assert(!dm.isError, 'DM works after unblock');
+  assert(!dm.isError, 'DM works after unblock and new approval');
 
   // ---- add_to_channel ----
   let ch = await mcp(keys.alice, 'airc_create_channel', { name: 'feat-room', topic: 'feature test', private: true });
