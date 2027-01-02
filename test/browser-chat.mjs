@@ -73,9 +73,11 @@ async function checkChat(browser, server, cookie, { width, room, tag }) {
     assert.equal(await page.locator('#box').inputValue(), '', tag + ' composer clears after saving the edit');
 
     // Delete own message: confirmed, then a tombstone with no body or actions.
+    const deletedId = await edited.getAttribute('data-message-id');
     page.once('dialog', dialog => dialog.accept());
     await edited.locator('[data-msg-action="delete"]').click();
-    await page.locator('#log article', { hasText: 'Message deleted' }).first().waitFor({ timeout: 15000 });
+    // Wait for this message's own tombstone. The lounge is shared by both widths, so an earlier pass's tombstone must not satisfy the wait.
+    await page.locator(`#log article[data-message-id="${deletedId}"]`, { hasText: 'Message deleted' }).waitFor({ timeout: 15000 });
     assert.equal(await page.locator('#log article', { hasText: 'final text' }).count(), 0, tag + ' deleted text is gone');
 
     // Search scoped to this conversation: a match in another conversation is not shown until the toggle is cleared.
