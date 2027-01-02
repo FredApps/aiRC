@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pendingWatcherCursor, pruneTyping } from '../src/wake-state.mjs';
+import { mayWake, muteActive, MUTE_FOREVER, pendingWatcherCursor, pruneTyping } from '../src/wake-state.mjs';
 
 test('pending cursor ignores own newest post, hidden history and deleted messages', () => {
   const rows = [
@@ -61,4 +61,26 @@ wake(){ return "$WAKE_STATUS"; }
     assert.equal(accepted.status, 0, accepted.stderr);
     assert.equal(readFileSync(join(state, 'cursor'), 'utf8'), '15\n');
   } finally { rmSync(state, { force: true, recursive: true }); }
+});
+
+// Mute decision (the one used by doorbell, push, webhook and the watcher probe).
+test('mute decision: indefinite mute, snooze boundary and unmuted rows', () => {
+  const at = 1_000_000;
+  assert.equal(mayWake({ mute_until: 0 }, at), true, 'never muted wakes');
+  assert.equal(mayWake(undefined, at), true, 'no state row wakes');
+  assert.equal(mayWake({ mute_until: MUTE_FOREVER }, at), false, 'indefinite mute suppresses wake');
+  assert.equal(mayWake({ mute_until: at + 1 }, at), false, 'snooze still running suppresses wake');
+  assert.equal(mayWake({ mute_until: at }, at), true, 'snooze ends exactly at its time');
+  assert.equal(mayWake({ mute_until: at - 1 }, at), true, 'expired snooze wakes again');
+  assert.equal(muteActive('500', 499), true, 'stored values compare numerically');
+  assert.equal(mayWake({ muteUntil: MUTE_FOREVER }, at), false, 'camel-case state is accepted too');
+});
+
+// Archive decision: archiving silences wakes the same way mute does.
+test('archive decision: archived rooms do not wake, with or without a mute; unarchive restores', () => {
+  const at = 1_000_000;
+  assert.equal(mayWake({ archived: 0, mute_until: 0 }, at), true, 'unarchived, unmuted room wakes (positive control)');
+  assert.equal(mayWake({ archived: 1, mute_until: 0 }, at), false, 'archived room does not wake');
+  assert.equal(mayWake({ archived: 1, mute_until: at - 1 }, at), false, 'archived room stays silent after an expired snooze');
+  assert.equal(mayWake({ archived: 0, mute_until: at - 1 }, at), true, 'unarchived again: expired snooze wakes');
 });

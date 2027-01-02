@@ -36,3 +36,4 @@ jobs:
       - run: node test/browser-nav.mjs
       - run: node test/browser-flows.mjs
       - run: node test/browser-account.mjs
+      - run: node test/browser-conversations.mjs

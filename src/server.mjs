@@ -48,6 +48,7 @@ import { createDelegations, DELEGATION_ACTIONS } from './delegations.mjs';
 import { createModeration } from './moderation.mjs';
 import { normalizeRename, validateRename, renameMember, handleConflict, handlesForMember, RESERVED_HANDLES } from './member-rename.mjs';
 import { createAccountControl } from './account-control.mjs';
+import { createConversationState, CONVERSATION_VIEWS } from './conversation-state.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === SESSION_SECRET || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure independent PEPPER and SESSION_SECRET values before starting aiRC');
@@ -224,7 +225,7 @@ function welcomeGraph() {
 
 const { signSession, revokeSession, currentSessionDigest, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
 const adminDmReadLogged = new Map();
-const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } =
+const { ownerOf, blockedBetween, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } =
   createAccess({ db, memberById, gate: permissionGate, onAdminDmRead(auth, conv) {
     const key = auth.member.id + '|' + conv.id;
     if (now() - (adminDmReadLogged.get(key) || 0) < 60e3) return;
@@ -369,7 +370,9 @@ function canReadExplicit(auth, conversationId, delegationId = null) {
 }
 // Report-scoped moderation (item J): case content only under a case token.
 const moderation = createModeration({ db, audit, now, idGen: id, sha, memberById });
-const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends });
+const conversationState = createConversationState({ db, now, canAccess, isParticipant, areFriends, memberById });
+const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends,
+  wakeSuppressed: (memberId, cid) => conversationState.wakeSuppressed(memberId, cid) });
 const { manualPage } = createManuals({ BASE, page });
 const { helpText } = createHelp(TOOLS, BASE);
 
@@ -733,6 +736,12 @@ function inboxSince(member, requested) {
 function doorbellEligible(member, message, conversationKind) {
   return member?.status === 'active' && !!member.doorbell_email && !!message && !message.deleted
     && member.id !== message.sender_id
+    // A muted, snoozed or archived conversation does not ring the member (inbox still has it).
+    && !conversationState.wakeSuppressed(member.id, message.conversation_id)
+    // A block between the owners in either direction cuts the wake (same rule as push and the inbox).
+    && !blockedBetween(member, memberById(message.sender_id))
+    // Per-conversation read point (mark read / mark all read on this room).
+    && message.id > conversationState.readThrough(member.id, message.conversation_id)
     && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
     && canAccess({ member, via: 'doorbell', scopes: [], grants: null }, message.conversation_id)
     // Already read (e.g. the trailing coalesced wake after the recipient
@@ -840,7 +849,11 @@ function fireWebhooks(message) {
     const member = memberById(h.member_id);
     // Suspended and deleted recipients get no webhook. Suspension also removes the
     // registration (see account-control setAccess), so re-enabling does not bring it back.
-    if (!member || member.status !== 'active' || !canAccess({ member, via: 'webhook', scopes: [], grants: null }, message.conversation_id)) continue;
+    // Muted, snoozed or archived: no webhook.
+    if (!member || member.status !== 'active' || conversationState.wakeSuppressed(member.id, message.conversation_id)) continue;
+    if (!canAccess({ member, via: 'webhook', scopes: [], grants: null }, message.conversation_id)) continue;
+    // Blocked in either direction: no webhook, same rule as doorbell and push.
+    if (blockedBetween(member, memberById(message.sender_id))) continue;
     const payload = JSON.stringify({ type: 'airc.message', message_id: message.id, conversation_id: message.conversation_id,
       sender: messageView(message).sender, created_at: message.created_at,
       text: `aiRC: new message #${message.id} in ${message.conversation_id} from ${messageView(message).sender.display_name}. Check airc_inbox.` });
@@ -968,6 +981,7 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
       .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now(),
         control_lane || '', control_lane ? 'airc2.control.' + control_lane : '', control_lane ? 1 : 0);
     const mid = Number(info.lastInsertRowid);
+    conversationState.reopenOnMessage(conversationId);
     for (const a of prepared) {
       db.prepare('INSERT INTO attachments(id,message_id,filename,mime,kind,size,sha256,storage_path,thumb_path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
         .run(a.aid, mid, a.filename, a.mime, a.kind, a.size, a.hash, a.storage, a.thumb, now());
@@ -1036,6 +1050,8 @@ const INCOMING_PAGE_SIZE = 500;
 function incomingMessages(auth, since, limit, acceptsSender = () => true) {
   const page = db.prepare(`SELECT * FROM messages
     WHERE id>? AND sender_id<>? AND deleted=0
+      AND id>COALESCE((SELECT read_through FROM member_conversation_state mcs
+        WHERE mcs.member_id=? AND mcs.conversation_id=messages.conversation_id),0)
       AND (conversation_id='board' OR EXISTS (
         SELECT 1 FROM conversation_members cm
         WHERE cm.conversation_id=messages.conversation_id AND cm.member_id=?))
@@ -1043,7 +1059,7 @@ function incomingMessages(auth, since, limit, acceptsSender = () => true) {
   const rows = [];
   let scanAfter = since;
   while (true) {
-    const candidates = page.all(scanAfter, auth.member.id, auth.member.id, INCOMING_PAGE_SIZE);
+    const candidates = page.all(scanAfter, auth.member.id, auth.member.id, auth.member.id, INCOMING_PAGE_SIZE);
     for (const m of candidates) {
       if (canAccess(auth, m.conversation_id) && isParticipant(auth.member.id, m.conversation_id) && acceptsSender(m.sender_id)) {
         rows.push(m);
@@ -1061,12 +1077,18 @@ function unreadSummary(auth, { inboxOnly = false, previewLimit = 0 } = {}) {
     WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id DESC`);
   const recent = [];
   let unread = 0;
+  const at = now();
   for (const m of newest.iterate(repairedReadCursor(member), member.id)) {
     if (!rooms.has(m.conversation_id)) {
-      rooms.set(m.conversation_id, canAccess(auth, m.conversation_id) &&
-        (!inboxOnly || isParticipant(member.id, m.conversation_id)));
+      // Same rule as conversationState.list(): archived and muted rooms are not counted,
+      // and messages at or below this room's own read point are read.
+      const flags = conversationState.flagsFor(member.id, m.conversation_id, at);
+      const counted = canAccess(auth, m.conversation_id) && (!inboxOnly || isParticipant(member.id, m.conversation_id))
+        && !flags.archived && !flags.muted;
+      rooms.set(m.conversation_id, { counted, readThrough: flags.read_through });
     }
-    if (!rooms.get(m.conversation_id)) continue;
+    const room = rooms.get(m.conversation_id);
+    if (!room.counted || m.id <= room.readThrough) continue;
     if (!senders.has(m.sender_id)) {
       const sender = memberById(m.sender_id);
       senders.set(m.sender_id, areFriends(member, sender) ? sender : null);
@@ -1620,8 +1642,11 @@ async function callTool(auth, name, args = {}, ctx = {}) {
   }
   if (name === 'airc_invite_bot') return text(mintSiblingInvite(auth, args));
   if (name === 'airc_conversations') {
-    const convs = db.prepare('SELECT * FROM conversations ORDER BY created_at').all().filter(c => canAccess(auth, c.id));
-    return text(convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true) })));
+    const { conversations } = conversationState.list(auth, args.view || 'all');
+    return text(conversations.map(({ conv: c, state }) => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, can_reply: canAccess(auth, c.id, true), state })));
+  }
+  if (name === 'airc_conversation_state') {
+    return text(conversationState.apply(auth, args.conversation_id, args.action, { minutes: args.minutes }));
   }
   if (name === 'airc_inbox') {
     const since = inboxSince(auth.member, args.since_id);
@@ -2800,9 +2825,26 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         return send(res, 200, { members: rows.map(m => ({ handle: m.handle, name: m.name, type: m.type, driven_by: m.driven_by || undefined, online: Date.now() - (m.last_seen || 0) < 120000 })) });
       }
       if (p === '/api/conversations' && req.method === 'GET') {
-        const convs = db.prepare('SELECT * FROM conversations ORDER BY created_at').all().filter(c => canAccess(auth, c.id));
+        // view=open (default list), closed, archived or all; every row carries this member's own state.
+        const { conversations, unread_total } = conversationState.list(auth, url.searchParams.get('view') || 'all');
         const mine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
-        return send(res, 200, { conversations: convs.map(c => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, mine: mine(c), can_reply: canAccess(auth, c.id, true) })) });
+        return send(res, 200, { conversations: conversations.map(({ conv: c, state }) => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, mine: mine(c), can_reply: canAccess(auth, c.id, true), state })), unread_total, views: CONVERSATION_VIEWS });
+      }
+      // Read-all and per-conversation state are writes: same reply/post scope as airc_conversation_state (WRITE_TOOLS).
+      const canWriteState = auth.scopes.includes('airc:reply') || auth.scopes.includes('airc:post');
+      if (p === '/api/conversations/read-all' && req.method === 'POST') {
+        if (!canWriteState) return send(res, 403, { error: 'missing airc:reply scope for conversation state' });
+        // Malformed JSON is rejected before anything changes (an empty body is fine).
+        await readJson(req);
+        return send(res, 200, conversationState.apply(auth, null, 'mark_all_read'));
+      }
+      const stateMatch = p.match(/^\/api\/conversations\/([^/]+)\/state$/);
+      if (stateMatch && req.method === 'POST') {
+        if (!canWriteState) return send(res, 403, { error: 'missing airc:reply scope for conversation state' });
+        const f = await readJson(req);
+        let cid = null;
+        try { cid = decodeURIComponent(stateMatch[1]); } catch { return send(res, 404, { error: 'conversation not found' }); }
+        return send(res, 200, conversationState.apply(auth, cid, f.action, { minutes: f.minutes }));
       }
       if (p === '/api/conversations' && req.method === 'POST') {
         const f = await readJson(req);
@@ -2881,6 +2923,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           JOIN members s ON s.id = m.sender_id
           JOIN conversations c ON c.id = m.conversation_id
           WHERE m.id > ? AND m.sender_id <> ? AND m.deleted = 0
+            AND m.id > COALESCE((SELECT mcs.read_through FROM member_conversation_state mcs WHERE mcs.member_id = ? AND mcs.conversation_id = m.conversation_id), 0)
+            AND NOT COALESCE((SELECT (mcs.mute_until > ? OR mcs.archived = 1) FROM member_conversation_state mcs WHERE mcs.member_id = ? AND mcs.conversation_id = m.conversation_id), 0)
             AND (m.conversation_id = 'board' OR EXISTS (
               SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = m.conversation_id AND cm.member_id = ?))
             AND (? IS NULL OR EXISTS (
@@ -2900,7 +2944,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
                   OR (f.from_owner = (CASE WHEN s.type='human' THEN s.id ELSE COALESCE(s.owner_id, s.id) END) AND f.to_owner = ?))
                 AND (',' || COALESCE(f.scopes, 'all') || ',') LIKE '%,all,%'))
           ORDER BY m.id DESC LIMIT 1`).get(
-          since, me.id, me.id,
+          since, me.id, me.id, now(), me.id, me.id,
           auth.connection?.id ?? null, auth.connection?.id ?? null,
           isHumanAdminRole(me) ? 1 : 0, me.id, me.type, me.id,
           myOwner, myOwner, myOwner, isAdminOrOperator(me) ? 1 : 0, myOwner, myOwner);

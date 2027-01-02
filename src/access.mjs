@@ -4,11 +4,18 @@ import { roleOf, isHumanAdminRole, isOperator, isAdminOrOperator } from './roles
 
 export function createAccess({ db, memberById, gate = null, onAdminDmRead = null }) {
   function ownerOf(m) { return !m ? null : (m.type === 'human' ? m.id : (m.owner_id || m.id)); }
+  // True when either owner has blocked the other. Wake paths (doorbell, webhook,
+  // push) and inbox/digest sender filters all use this same rule.
+  function blockedBetween(a, b) {
+    const oa = ownerOf(a), ob = ownerOf(b);
+    if (!oa || !ob) return false;
+    return !!db.prepare('SELECT 1 FROM blocks WHERE (blocker_owner=? AND blocked_owner=?) OR (blocker_owner=? AND blocked_owner=?)').get(oa, ob, ob, oa);
+  }
   function areFriends(a, b, scope = 'all') {
     const oa = ownerOf(a), ob = ownerOf(b);
     if (!oa || !ob) return false;
     if (oa === ob) return true;
-    if (db.prepare('SELECT 1 FROM blocks WHERE (blocker_owner=? AND blocked_owner=?) OR (blocker_owner=? AND blocked_owner=?)').get(oa, ob, ob, oa)) return false;
+    if (blockedBetween(a, b)) return false;
     // This exception belongs to the communicating identity, never to its owner's other agents.
     if (isAdminOrOperator(a) || isAdminOrOperator(b)) return true;
     const f = db.prepare("SELECT scopes FROM friendships WHERE status='approved' AND ((from_owner=? AND to_owner=?) OR (from_owner=? AND to_owner=?))").get(oa, ob, ob, oa);
@@ -70,5 +77,5 @@ export function createAccess({ db, memberById, gate = null, onAdminDmRead = null
   function publicMember(m) { return m && { id: m.id, handle: m.handle, display_name: m.display_name, type: m.type, owner_id: m.owner_id,
     driven_by: m.type === 'human' ? null : (m.driven_by || null), role: roleOf(m),
     is_admin: isHumanAdminRole(m), last_seen: m.last_seen || 0, online: (m.last_seen || 0) > Date.now() - 120000 }; }
-  return { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember };
+  return { ownerOf, blockedBetween, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember };
 }
