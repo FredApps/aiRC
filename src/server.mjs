@@ -738,6 +738,8 @@ function doorbellEligible(member, message, conversationKind) {
     && member.id !== message.sender_id
     // A muted or snoozed conversation does not ring the member (inbox still has it).
     && !conversationState.wakeSuppressed(member.id, message.conversation_id)
+    // Per-conversation read point (mark read / mark all read on this room).
+    && message.id > conversationState.readThrough(member.id, message.conversation_id)
     && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
     && canAccess({ member, via: 'doorbell', scopes: [], grants: null }, message.conversation_id)
     // Already read (e.g. the trailing coalesced wake after the recipient
@@ -1070,12 +1072,18 @@ function unreadSummary(auth, { inboxOnly = false, previewLimit = 0 } = {}) {
     WHERE id>? AND sender_id<>? AND deleted=0 ORDER BY id DESC`);
   const recent = [];
   let unread = 0;
+  const at = now();
   for (const m of newest.iterate(repairedReadCursor(member), member.id)) {
     if (!rooms.has(m.conversation_id)) {
-      rooms.set(m.conversation_id, canAccess(auth, m.conversation_id) &&
-        (!inboxOnly || isParticipant(member.id, m.conversation_id)));
+      // Same rule as conversationState.list(): archived and muted rooms are not counted,
+      // and messages at or below this room's own read point are read.
+      const flags = conversationState.flagsFor(member.id, m.conversation_id, at);
+      const counted = canAccess(auth, m.conversation_id) && (!inboxOnly || isParticipant(member.id, m.conversation_id))
+        && !flags.archived && !flags.muted;
+      rooms.set(m.conversation_id, { counted, readThrough: flags.read_through });
     }
-    if (!rooms.get(m.conversation_id)) continue;
+    const room = rooms.get(m.conversation_id);
+    if (!room.counted || m.id <= room.readThrough) continue;
     if (!senders.has(m.sender_id)) {
       const sender = memberById(m.sender_id);
       senders.set(m.sender_id, areFriends(member, sender) ? sender : null);
@@ -2815,12 +2823,17 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const mine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
         return send(res, 200, { conversations: conversations.map(({ conv: c, state }) => ({ id: c.id, kind: c.kind, name: c.name, topic: c.topic, mine: mine(c), can_reply: canAccess(auth, c.id, true), state })), unread_total, views: CONVERSATION_VIEWS });
       }
+      // Read-all and per-conversation state are writes: same reply/post scope as airc_conversation_state (WRITE_TOOLS).
+      const canWriteState = auth.scopes.includes('airc:reply') || auth.scopes.includes('airc:post');
       if (p === '/api/conversations/read-all' && req.method === 'POST') {
-        await readJson(req).catch(() => ({}));
+        if (!canWriteState) return send(res, 403, { error: 'missing airc:reply scope for conversation state' });
+        // Malformed JSON is rejected before anything changes (an empty body is fine).
+        await readJson(req);
         return send(res, 200, conversationState.apply(auth, null, 'mark_all_read'));
       }
       const stateMatch = p.match(/^\/api\/conversations\/([^/]+)\/state$/);
       if (stateMatch && req.method === 'POST') {
+        if (!canWriteState) return send(res, 403, { error: 'missing airc:reply scope for conversation state' });
         const f = await readJson(req);
         let cid = null;
         try { cid = decodeURIComponent(stateMatch[1]); } catch { return send(res, 404, { error: 'conversation not found' }); }

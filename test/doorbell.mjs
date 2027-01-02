@@ -470,3 +470,49 @@ test('empty deleted tail scan is exhausted, not a no-progress loop', async () =>
   assert.equal(scans, 1, 'no repeated no-progress scans');
   assert.equal(deliveries.length, 1);
 });
+
+test('coalesced overflow flush with nothing eligible (all now muted) sends nothing', async () => {
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const muted = new Set();
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => muted.has(message) ? null : { member, message },
+    resolveRecipient: () => ({ id: 'dot' }), // still active with a doorbell: the recipient itself applies
+    // Evicted range scanned exhaustively: nothing eligible there either.
+    scanEligible: () => ({ targets: [], nextMin: 0, exhausted: true }),
+    deliver: async (targets, overflow) => deliveries.push([targets.length, overflow]),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'room', 1);
+  await new Promise(r => setImmediate(r));
+  // 103 queued messages: 2 pending, 100 retained overflow identities, 1 evicted into the overflow count.
+  for (let id = 2; id <= 104; id++) { enqueue('dot', 'room', id); muted.add(id); }
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(deliveries, [[1, 0]], 'no overflow-only wake when every queued message is now muted');
+});
+
+test('overflow flush still wakes for an eligible message that arrived after the mute', async () => {
+  let time = 0; const timers = new Map(); const deliveries = [];
+  const muted = new Set();
+  const enqueue = createDoorbellQueue({
+    now: () => time, random: () => 0, maxPending: 2,
+    setTimer(fn, ms) { const t = {}; timers.set(t, { fn, deadline: time + ms }); return t; },
+    resolve: (member, message) => muted.has(message) ? null : { member, message },
+    resolveRecipient: () => ({ id: 'dot' }),
+    scanEligible: () => ({ targets: [], nextMin: 0, exhausted: true }),
+    deliver: async (targets, overflow) => deliveries.push([targets.length, overflow]),
+    report: () => {}, onError: (e) => { throw e; },
+  });
+  enqueue('dot', 'room', 1);
+  await new Promise(r => setImmediate(r));
+  for (let id = 2; id <= 104; id++) { enqueue('dot', 'room', id); muted.add(id); }
+  enqueue('dot', 'room', 105); // arrives after the mute, still eligible
+  time = delay + 1;
+  for (const [h, t] of [...timers]) { timers.delete(h); t.fn(); }
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(deliveries.length, 2, 'the real pending wake is preserved and delivered');
+  assert.equal(deliveries[1][0], 1, 'it carries the eligible target');
+});

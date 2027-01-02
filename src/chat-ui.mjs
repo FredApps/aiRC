@@ -833,7 +833,12 @@ function chatClient(fileLimits, setupPush, agentLook) {
         unread.set(m.conversation_id,(unread.get(m.conversation_id)||0)+1);
         renderChans();
         if(!convs.some(c=>c.id===m.conversation_id)) refreshConvs().catch(()=>{});
-      }});
+      }
+      // The server reopens a room this member had closed when a message lands,
+      // in the open room or not; refresh so the list, the closed group and the badge match.
+      const known=convs.find(c=>c.id===m.conversation_id);
+      if(known&&isClosed(known)) refreshConvs().catch(()=>{});
+      });
     es.addEventListener('presence',e=>{
       const members=JSON.parse(e.data);
       const identitiesChanged=members.length!==presence?.length||members.some((m,i)=>
