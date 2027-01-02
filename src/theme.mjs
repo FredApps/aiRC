@@ -124,10 +124,12 @@ header.top a:not(.btn){display:inline-flex;align-items:center;min-height:44px;pa
 
 @media(max-width:820px){
 .shell{flex-direction:column;align-items:stretch}
-.rail{position:fixed;top:auto;left:0;right:0;bottom:0;flex-direction:row;justify-content:space-around;gap:4px;width:auto;height:var(--bar);margin:0;padding:6px 8px calc(6px + env(safe-area-inset-bottom));border-width:1px 0 0;border-radius:0}
+.rail{position:fixed;top:auto;left:0;right:0;bottom:0;flex-direction:row;justify-content:space-around;gap:4px;width:auto;height:var(--bar);margin:0;padding:6px 4px calc(6px + env(safe-area-inset-bottom));border-width:1px 0 0;border-radius:0}
 .rail .logo,.rail .push{display:none}
-.rail a{flex:1 1 0;width:auto;height:52px;min-width:0;font-size:12px}
-.rail .lbl,.rail .you-ic{display:block}
+.rail a{flex:1 1 0;width:auto;height:52px;min-width:0;padding:0;font-size:11px}
+.rail .lbl{display:block;width:100%;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;line-height:1.2}
+.rail .you-ic{display:block}
+.rail .short{display:none}
 .rail .av{display:none}
 .side{position:static;flex-direction:row;align-items:center;width:auto;height:auto;margin:8px 8px 0;padding:6px;overflow:auto hidden}
 .side h2{display:none}
@@ -139,6 +141,11 @@ header.top a:not(.btn){display:inline-flex;align-items:center;min-height:44px;pa
 .auth{margin-top:0;padding:22px 18px}
 .hero{min-height:0}
 .hero>div:last-child{display:none}
+}
+@media(max-width:480px){
+.rail a{font-size:10px}
+.rail .long{display:none}
+.rail .short{display:inline}
 }
 `;
 
@@ -191,10 +198,11 @@ export function rail() {
   const { path, admin } = requestContext();
   const under = (...roots) => roots.some(root => path === root || path.startsWith(root + '/'));
   const current = on => on ? ' aria-current="page"' : '';
-  const item = (href, label, name, on, className = '') =>
-    `<a href="/airc${href}" aria-label="${label}" title="${label}"${className && ` class="${className}"`}${current(on)}>${icon(name)}<span class="lbl">${label}</span></a>`;
+  // A short label is shown only on the narrowest bottom rail; the full name stays in aria-label and title.
+  const item = (href, label, name, on, className = '', short = '') =>
+    `<a href="/airc${href}" aria-label="${label}" title="${label}"${className && ` class="${className}"`}${current(on)}>${icon(name)}<span class="lbl">${short ? `<span class="long">${label}</span><span class="short">${short}</span>` : label}</span></a>`;
   return `<nav class="rail" aria-label="aiRC"><span class="logo">${logo}</span>
-${item('/overview', 'Home', 'home', under('/overview'))}${item('/chat', 'Chat', 'chat', under('/chat', '/app', '/rooms'))}${item('/canvas', 'Canvas', 'canvas', under('/canvas'))}${item('/my-bots', 'Bots', 'bots', under('/my-bots'))}${item('/friends', 'Friends', 'friends', under('/friends'), 'wide')}${item('/connections', 'Connections', 'link', under('/connections'), 'wide')}<span class="push"></span>
+${item('/overview', 'Home', 'home', under('/overview'))}${item('/chat', 'Chat', 'chat', under('/chat', '/app', '/rooms'))}${item('/canvas', 'Canvas', 'canvas', under('/canvas'))}${item('/my-bots', 'Bots', 'bots', under('/my-bots'))}${item('/friends', 'Friends', 'friends', under('/friends'), 'wide')}${item('/connections', 'Connections', 'link', under('/connections'), 'wide', 'Links')}<span class="push"></span>
 ${admin ? item('/admin', 'Admin', 'admin', under('/admin', '/moderation', '/delegations'), 'wide') : ''}<a href="/airc/settings" aria-label="You: settings" title="Your settings"${current(under('/settings', '/password', '/recovery', '/totp', '/dot'))}>${avatar(me)}<span class="you-ic">${icon('you')}</span><span class="lbl">You</span></a></nav>`;
 }
 
