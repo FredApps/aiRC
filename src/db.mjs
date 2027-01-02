@@ -317,6 +317,15 @@ function initializeDb(db) {
     CREATE TRIGGER revoke_member_sessions_role
       AFTER UPDATE OF role ON members WHEN OLD.role IS NOT NEW.role
       BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
+  // ---- per-member conversation state (close, archive, mute/snooze, pin, read point) ----
+  // One row per member and conversation; every flag affects only that member's view.
+  db.exec(`CREATE TABLE IF NOT EXISTS member_conversation_state(
+    member_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    closed INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+    mute_until INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER NOT NULL DEFAULT 0,
+    read_through INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(member_id, conversation_id))`);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_mcs_conversation ON member_conversation_state(conversation_id)');
   migrateIntegrity(db);
   // A temporary loss of authority must revoke planning access even if no
   // workflow was read before the account, relationship or scope was restored.

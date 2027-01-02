@@ -4,7 +4,7 @@ import { VAPID_SUBJECT } from './config.mjs';
 import { safeFetchPublic } from './ssrf.mjs';
 import crypto from 'node:crypto';
 
-export function createPush({ db, now, memberById, canAccess, areFriends }) {
+export function createPush({ db, now, memberById, canAccess, areFriends, wakeSuppressed = () => false }) {
   function getVapid() {
     db.exec('CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT)');
     const row = db.prepare("SELECT value FROM kv WHERE key='vapid'").get();
@@ -56,6 +56,7 @@ export function createPush({ db, now, memberById, canAccess, areFriends }) {
       const m = memberById(sub.member_id);
       if (!m || !canAccess({ member: m, scopes: [], connection: null }, message.conversation_id)) continue;
       if (!areFriends(m, memberById(message.sender_id))) continue;
+      if (wakeSuppressed(m.id, message.conversation_id)) continue; // muted or snoozed: no push
       const k = sub.member_id + ':' + message.conversation_id, t = Date.now();
       if (t - (lastPush.get(k) || 0) < 60000) continue; // at most 1 push/min per conversation
       lastPush.set(k, t);

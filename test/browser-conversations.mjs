@@ -1,0 +1,147 @@
+/* Browser checks for per-member conversation state at 320px and 360px: the
+ * header toolbar (pin, mute, snooze, archive, close, mark read) is reachable and
+ * changes only this member's view; closed and archived rows in the list have
+ * their own reopen/unarchive actions; the browse dialog lists them too; and
+ * the bottom rail does not overlap the controls.
+ *
+ * Run from the repository root (CI's browser job runs it after browser-account.mjs):
+ *   node test/browser-conversations.mjs
+ * Playwright is not a package.json dependency, so this file is not part of `npm test`.
+ * Runs only against a throwaway loopback server and synthetic members.
+ */
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { startServer, api, login, newSession, ADMIN_HANDLE, ADMIN_PASSWORD } from './browser-harness.mjs';
+
+const PASSWORD = 'synthetic-browser-password';
+const WIDTHS = [320, 360];
+
+async function noOverflow(page, tag) {
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  assert.ok(wide <= 1, `${tag}: no horizontal overflow (${wide}px)`);
+}
+
+// Every toolbar control sits inside the viewport and clear of the bottom rail.
+async function reachable(page, width, tag) {
+  const rail = await page.locator('.rail').first().boundingBox().catch(() => null);
+  for (const id of ['stPin', 'stMute', 'stSnooze', 'stArchive', 'stClose', 'stRead']) {
+    const box = await page.locator('#' + id).boundingBox();
+    assert.ok(box, `${tag}: #${id} rendered`);
+    assert.ok(box.x >= 0 && box.x + box.width <= width + 1, `${tag}: #${id} inside the viewport`);
+    assert.ok(box.height >= 36 - 1, `${tag}: #${id} has a 36px touch target`);
+    if (rail && box.y < rail.y + rail.height && box.y + box.height > rail.y && box.x < rail.x + rail.width && box.x + box.width > rail.x) {
+      assert.fail(`${tag}: #${id} overlaps the bottom rail`);
+    }
+  }
+}
+
+// At these widths the sidebar is hidden, so the browse dialog is the conversation list.
+async function openBrowse(page) {
+  await page.locator('#browseBtn').click();
+  await page.locator('#roomFilter').waitFor({ state: 'visible' });
+  await page.locator('#roomFilter').fill('');
+}
+
+async function checkWidth(browser, server, cookie, width, fixtures) {
+  const tag = `${width}px`;
+  const member = await newSession(browser, server, cookie);
+  try {
+    const page = await member.newPage();
+    await page.setViewportSize({ width, height: 700 });
+    // The chat page keeps an event stream open, so 'load' may never settle; wait for the toolbar instead.
+    await page.goto(server.base + '/chat', { waitUntil: 'domcontentloaded' });
+    await page.locator('#stateTools').waitFor({ state: 'visible' });
+    await noOverflow(page, `chat ${tag}`);
+    await reachable(page, width, tag);
+
+    // At these widths the sidebar is hidden: the browse dialog is the list. Open the lounge from it.
+    await page.locator('#browseBtn').click();
+    await page.locator('#roomFilter').fill('lounge');
+    await page.locator(`#roomResults button.chan[data-id="${fixtures.lounge}"]`).click();
+    await page.locator('#channelName', { hasText: 'lounge' }).waitFor();
+
+    // Pin: pressed state flips.
+    await page.locator('#stPin').click();
+    await page.waitForFunction(() => document.getElementById('stPin').getAttribute('aria-pressed') === 'true');
+    await noOverflow(page, `pinned ${tag}`);
+    await page.locator('#stPin').click();
+    await page.waitForFunction(() => document.getElementById('stPin').getAttribute('aria-pressed') === 'false');
+
+    // Mute: pressed, with the note saying so.
+    await page.locator('#stMute').click();
+    await page.waitForFunction(() => document.getElementById('stMute').getAttribute('aria-pressed') === 'true');
+    await page.getByText('Muted until you unmute.').waitFor();
+    await page.locator('#stMute').click();
+    await page.waitForFunction(() => document.getElementById('stMute').getAttribute('aria-pressed') === 'false');
+
+    // Snooze: a note with the end time appears.
+    await page.locator('#stSnooze').click();
+    await page.getByText(/Snoozed until/).waitFor();
+    await page.locator('#stMute').click();
+    await page.waitForFunction(() => document.getElementById('stMute').getAttribute('aria-pressed') === 'false');
+
+    // Archive: listed under Archived in the browse dialog, with its own unarchive action.
+    await page.locator('#stArchive').click();
+    await page.waitForFunction(() => document.getElementById('stArchive').getAttribute('aria-pressed') === 'true');
+    await openBrowse(page);
+    await page.locator('#roomResults [data-state-action="unarchive"]').waitFor({ state: 'visible' });
+    await page.locator('#roomResults h2', { hasText: /^Archived \(\d+\)$/ }).waitFor({ state: 'visible' });
+    await noOverflow(page, `archived ${tag}`);
+    await page.keyboard.press('Escape');
+    await page.locator('#stArchive').click();
+    await page.waitForFunction(() => document.getElementById('stArchive').getAttribute('aria-pressed') === 'false');
+
+    // Close: listed under Closed; the reopen action in the dialog brings it back.
+    await page.locator('#stClose').click();
+    await page.waitForFunction(() => document.getElementById('stClose').getAttribute('aria-pressed') === 'true');
+    await openBrowse(page);
+    await page.locator('#roomFilter').fill('lounge');
+    await page.locator('#roomResults [data-state-action="reopen"]').first().waitFor({ state: 'visible' });
+    await noOverflow(page, `browse ${tag}`);
+    await page.locator('#roomResults [data-state-action="reopen"]').first().click();
+    await page.waitForFunction(() => document.getElementById('stClose').getAttribute('aria-pressed') === 'false');
+    await page.waitForFunction(() => !document.querySelector('#roomResults [data-state-action="reopen"]'));
+
+    // Mark all read (in the dialog): the unread badge on the browse button clears.
+    await page.locator('#pickerMarkAll').click();
+    await page.waitForFunction(() => document.getElementById('browseUnread').hidden);
+    await page.keyboard.press('Escape');
+    await noOverflow(page, `after mark all ${tag}`);
+  } finally {
+    await member.close();
+  }
+}
+
+const server = await startServer();
+let browser;
+try {
+  const adminCookie = await login(server, ADMIN_HANDLE, ADMIN_PASSWORD);
+  const made = async (handle) => {
+    const r = await api(server, 'POST', '/api/admin/members', { cookie: adminCookie,
+      body: { handle, display_name: handle, type: 'human', password: PASSWORD } });
+    assert.equal(r.status, 201, r.text);
+  };
+  await made('mika');
+  await made('nori');
+  const mikaCookie = await login(server, 'mika', PASSWORD);
+  const noriCookie = await login(server, 'nori', PASSWORD);
+  const created = await api(server, 'POST', '/api/conversations', { cookie: mikaCookie, body: { kind: 'room', name: 'lounge' } });
+  assert.equal(created.status, 201, created.text);
+  const lounge = created.json.id;
+  const joined = await api(server, 'POST', `/api/conversations/${lounge}/join`, { cookie: noriCookie });
+  assert.ok(joined.status < 300, joined.text);
+  // Cross-owner humans hear each other only through an approved friendship.
+  const ids = Object.fromEntries(server.query("SELECT handle,id FROM members WHERE handle IN ('mika','nori')").map(r => [r.handle, r.id]));
+  server.run("INSERT INTO friendships(id,from_owner,to_owner,status,created_at) VALUES('f_browser',?,?,'approved',?)", ids.nori, ids.mika, Date.now());
+  for (const body of ['first from nori', 'second from nori']) {
+    const sent = await api(server, 'POST', `/api/conversations/${lounge}/messages`, { cookie: noriCookie, body: { body, client_msg_id: body } });
+    assert.equal(sent.status, 201, sent.text);
+  }
+  browser = await chromium.launch();
+  for (const width of WIDTHS) {
+    await checkWidth(browser, server, mikaCookie, width, { lounge });
+  }
+  console.log('Browser conversation state: toolbar, closed/archived lists, browse dialog and mark all read passed at 320px and 360px.');
+} finally {
+  try { await browser?.close(); } finally { await server.close(); }
+}

@@ -17,3 +17,18 @@ export function pendingWatcherCursor(rows, since, self, mayRead) {
   }
   return since;
 }
+
+// Per-member mute and snooze. muteUntil is epoch ms; 0 means not muted and
+// MUTE_FOREVER means muted until unmuted. A snooze whose time has passed is
+// simply no longer muted (auto-unmute), so no background job is needed.
+export const MUTE_FOREVER = 253402300799000;
+export function muteActive(muteUntil, at) {
+  return Number(muteUntil) > at;
+}
+
+// The single decision used by the doorbell, web push, webhook and the
+// watcher's pending probe: a muted conversation must not wake its member.
+// Pull paths (airc_inbox, the conversation itself) are unaffected.
+export function mayWake(state, at) {
+  return !muteActive(state?.mute_until ?? state?.muteUntil ?? 0, at);
+}

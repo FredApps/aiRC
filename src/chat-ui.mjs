@@ -44,6 +44,15 @@ const css = `
   }
   .room-button .icon { width: 18px; height: 18px; }
   .room-button:hover { background: var(--raised); color: var(--ink); }
+  .chan-row { display: flex; align-items: center; gap: 4px; }
+  .chan-row .room-button { flex: 1 1 auto; min-width: 0; }
+  .chan-action { min-height: 36px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--dim); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; }
+  .chan-action:hover { color: var(--ink); background: var(--raised); }
+  .state-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px var(--inset); border-bottom: 1px solid var(--line); background: var(--panel); }
+  .state-tools button { min-height: 36px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--dim); font: inherit; font-size: 13px; cursor: pointer; }
+  .state-tools button:hover { color: var(--ink); background: var(--raised); }
+  .state-tools button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); font-weight: 600; }
+  .state-tools .meta { flex-basis: 100%; }
   .room-button[aria-current="true"] { color: var(--ink); background: var(--active); font-weight: 500; }
   .room-button .avatar { width: 26px; height: 26px; font-size: 12px; }
   .profile { display: flex; align-items: center; gap: 10px; margin-top: auto; padding: 12px 16px; border-top: 1px solid var(--line); }
@@ -445,13 +454,30 @@ function chatClient(fileLimits, setupPush, agentLook) {
     if(left<rooms.scrollLeft) rooms.scrollLeft=left;
     else if(right>rooms.scrollLeft+rooms.clientWidth) rooms.scrollLeft=right-rooms.clientWidth;
   }
+  // Per-member state from the server (this member's view only).
+  function convState(c){return c.state||{};}
+  function isClosed(c){return !!convState(c).closed&&!convState(c).archived;}
+  function isArchived(c){return !!convState(c).archived;}
+  function isOpen(c){return !convState(c).closed&&!convState(c).archived;}
+  function currentRoom(){return convs.find(c=>c.id===cur);}
+  // Closed and archived rows keep their conversation button and add one action (reopen / unarchive).
+  function stateGroup(label,rooms,action,verb){
+    return rooms.length?'<h2 class="group-heading">'+label+' ('+rooms.length+')</h2>'+rooms.map(c=>
+      '<div class="chan-row">'+roomButton(c,'room-button')+'<button type="button" class="chan-action" data-state-action="'+action+
+      '" data-id="'+esc(c.id)+'">'+verb+'<span class="sr-only"> '+esc(roomName(c))+'</span></button></div>').join(''):'';
+  }
   function renderChans(){
     const group=(label,rooms)=>rooms.length?'<h2 class="group-heading">'+label+'</h2>'+
       rooms.map(c=>roomButton(c,'room-button')).join(''):'';
+    const pinned=convs.filter(c=>isOpen(c)&&convState(c).pinned);
+    const open=convs.filter(c=>isOpen(c)&&!convState(c).pinned);
     updateRoomButtons('chans',
-      group('Channels',convs.filter(c=>c.kind!=='dm'&&c.mine!==false))+
-      group('Direct messages',convs.filter(c=>c.kind==='dm'&&c.mine!==false))+
-      group('Other channels (admin)',convs.filter(c=>c.mine===false)));
+      group('Pinned',pinned)+
+      group('Channels',open.filter(c=>c.kind!=='dm'&&c.mine!==false))+
+      group('Direct messages',open.filter(c=>c.kind==='dm'&&c.mine!==false))+
+      group('Other channels (admin)',open.filter(c=>c.mine===false))+
+      stateGroup('Closed',convs.filter(isClosed),'reopen','Reopen')+
+      stateGroup('Archived',convs.filter(isArchived),'unarchive','Unarchive'));
     const opened=[...openRooms].map(id=>convs.find(c=>c.id===id)).filter(Boolean);
     updateRoomButtons('openRooms',opened.map(c=>roomButton(c,'conversation-tab')).join(''));
     const room=convs.find(c=>c.id===cur);
@@ -460,10 +486,11 @@ function chatClient(fileLimits, setupPush, agentLook) {
     $('channelTopic').textContent=room?.topic||'';
     $('channelTopic').title=room?.topic||'';
     $('channelIcon').setAttribute('href','#i-'+roomIcon(room));
+    renderStateTools(room);
     $('box').placeholder='Message '+label+'…';
     $('box').setAttribute('aria-label','Message '+label);
     $('log').setAttribute('aria-label',label+' conversation');
-    const total=convs.reduce((n,c)=>n+(unread.get(c.id)||0),0);
+    const total=convs.reduce((n,c)=>n+(convState(c).archived||convState(c).muted?0:(unread.get(c.id)||0)),0);
     $('browseUnread').hidden=!total;
     $('browseUnread').textContent=total>99?'99+':total;
     $('browseBtn').setAttribute('aria-label','Browse conversations'+(total?' ('+total+' unread)':''));
@@ -599,7 +626,14 @@ function chatClient(fileLimits, setupPush, agentLook) {
   function refreshConvs(){
     if(!conversationsRequest){
       conversationsRequest=checkedJson('/airc/api/conversations',undefined,'Could not refresh channels')
-        .then(j=>{convs=j.conversations||[];renderChans();})
+        .then(j=>{
+          convs=j.conversations||[];
+          for(const c of convs){
+            if(c.id===cur||!c.state) continue;
+            if(c.state.unread) unread.set(c.id,c.state.unread); else unread.delete(c.id);
+          }
+          renderChans();
+        })
         .finally(()=>{conversationsRequest=null;});
     }
     return conversationsRequest;
@@ -638,8 +672,10 @@ function chatClient(fileLimits, setupPush, agentLook) {
   function filterRooms(){
     const query=$('roomFilter').value.trim().toLowerCase().replace(/^[#@]/,'');
     const matches=convs.filter(c=>[c.name,roomName(c),c.topic].some(s=>s?.toLowerCase().includes(query)));
-    updateRoomButtons('roomResults',matches.length?matches.map(c=>roomButton(c,'room-button')).join(''):
-      '<p class="search-note">No matching conversations.</p>');
+    const openMatches=matches.filter(isOpen).map(c=>roomButton(c,'room-button')).join('');
+    const markup=openMatches+stateGroup('Closed',matches.filter(isClosed),'reopen','Reopen')+
+      stateGroup('Archived',matches.filter(isArchived),'unarchive','Unarchive');
+    updateRoomButtons('roomResults',markup||'<p class="search-note">No matching conversations.</p>');
   }
   function showChatDialog(section,title){
     for(const id of ['roomPicker','members','commands']) $(id).hidden=id!==section;
@@ -711,6 +747,43 @@ function chatClient(fileLimits, setupPush, agentLook) {
     pickerMode=null;
     resetMessageSearch();
   });
+  function renderStateTools(room){
+    $('stateTools').hidden=!room;
+    if(!room) return;
+    const s=convState(room);
+    for(const [id,on] of [['stPin',s.pinned],['stMute',s.muted],['stArchive',s.archived],['stClose',s.closed]])
+      $(id).setAttribute('aria-pressed',String(!!on));
+    const mute=s.muted_indefinitely?'Muted until you unmute.':s.muted_until?'Snoozed until '+
+      new Date(s.muted_until).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'.':'';
+    const closedNote=s.archived?'Archived: stays searchable; a new message does not unarchive it.':s.closed?'Closed: a new message reopens it.':'';
+    $('stState').textContent=[mute,closedNote,s.unread?s.unread+' unread':''].filter(Boolean).join(' ');
+    $('stError').textContent='';
+  }
+  async function stateAction(cid,action,extra={}){
+    try{
+      await checkedJson('/airc/api/conversations/'+encodeURIComponent(cid)+'/state',jsonPost({action,...extra}),'Could not update this conversation');
+      if(action==='mark_read') unread.delete(cid);
+      $('stError').textContent='';
+      await refreshConvs();
+    }catch(e){$('stError').textContent=e.message||'Could not update this conversation';}
+  }
+  async function markEverythingRead(){
+    try{
+      await checkedJson('/airc/api/conversations/read-all',jsonPost({}),'Could not mark everything read');
+      unread.clear();
+      await refreshConvs();
+    }catch(e){$('stError').textContent=e.message||'Could not mark everything read';}
+  }
+  const stateClick=e=>{const b=e.target.closest('[data-state-action]'); if(b) stateAction(b.dataset.id,b.dataset.stateAction);};
+  $('chans').addEventListener('click',stateClick);
+  $('roomResults').addEventListener('click',stateClick);
+  $('stPin').onclick=()=>{const c=currentRoom(); if(c) stateAction(c.id,convState(c).pinned?'unpin':'pin');};
+  $('stMute').onclick=()=>{const c=currentRoom(); if(c) stateAction(c.id,convState(c).muted?'unmute':'mute');};
+  $('stSnooze').onclick=()=>stateAction(cur,'snooze',{minutes:60});
+  $('stArchive').onclick=()=>{const c=currentRoom(); if(c) stateAction(c.id,convState(c).archived?'unarchive':'archive');};
+  $('stClose').onclick=()=>{const c=currentRoom(); if(c) stateAction(c.id,convState(c).closed?'reopen':'close');};
+  $('stRead').onclick=()=>stateAction(cur,'mark_read');
+  $('markAllRead').onclick=$('pickerMarkAll').onclick=markEverythingRead;
   $('browseBtn').onclick=$('openRoom').onclick=()=>showPicker('browse');
   $('searchBtn').onclick=()=>showPicker('search');
   $('commandsBtn').onclick=()=>showChatDialog('commands','Chat commands');
@@ -847,7 +920,7 @@ ${rail()}
 <main class="chat">
   <section id="app" class="app" data-layout="workspace" role="tabpanel" aria-labelledby="layout-workspace">
     <aside class="sidebar" aria-label="Workspace">
-      <div class="sidebar-heading"><strong>Chat</strong></div>
+      <div class="sidebar-heading"><strong>Chat</strong><button id="markAllRead" class="action" type="button" title="Mark every conversation read">Mark all read</button></div>
       <nav id="chans" class="rooms" aria-label="Conversations"></nav>
       <div id="profile" class="profile" hidden></div>
     </aside>
@@ -874,6 +947,16 @@ ${rail()}
           ${tool('layoutToggle', 'Switch to Focus', 'layout', 'layout-toggle')}
         </div>
       </header>
+      <div id="stateTools" class="state-tools" role="toolbar" aria-label="Your view of this conversation" hidden>
+        <button id="stPin" type="button" aria-pressed="false">Pin</button>
+        <button id="stMute" type="button" aria-pressed="false">Mute</button>
+        <button id="stSnooze" type="button">Snooze 1 h</button>
+        <button id="stArchive" type="button" aria-pressed="false">Archive</button>
+        <button id="stClose" type="button" aria-pressed="false">Close</button>
+        <button id="stRead" type="button">Mark read</button>
+        <span id="stState" class="meta" role="status"></span>
+        <span id="stError" class="meta" role="alert"></span>
+      </div>
       <div class="history-tools">
         <button id="loadOlder" class="action" type="button" hidden>Load earlier messages</button>
         <span id="historyStatus" class="meta" role="status"></span>
@@ -910,6 +993,7 @@ ${rail()}
           <input id="roomFilter" class="search" type="search" aria-label="Find a conversation" placeholder="Find a conversation…">
           <button id="searchMessages" class="action" type="submit" hidden>Search</button>
         </form>
+        <button id="pickerMarkAll" class="action" type="button">Mark all read</button>
         <nav id="roomResults" class="results" aria-label="Matching conversations"></nav>
         <p id="searchStatus" class="search-note" role="status" hidden></p>
         <div id="messageResults" class="results" aria-label="Matching messages" role="group" hidden></div>
