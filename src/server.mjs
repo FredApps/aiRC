@@ -250,6 +250,18 @@ function mintKeyRecord(memberId, label) {
 // resetUrl/RECOVERY_TTL_MS are defined further down; the core only calls this at request time.
 const accountControl = createAccountControl({ db, audit, now, sha, mintKey: mintKeyRecord,
   resetUrlFor: token => resetUrl(token) });
+// The actor the account-control core re-checks inside its transaction: the member
+// row plus the credential behind this request. sessionDigest is the browser
+// session's digest (cookie auth only), so a signed-out session is refused even
+// after its request has been waiting on a body read.
+const actorFor = (auth, sessionDigest = null) => ({ ...auth.member, credential:
+  auth.via === 'session' ? { kind: 'session', digest: sessionDigest }
+    : auth.via === 'api_key' || auth.via === 'oauth' ? { kind: auth.via, id: auth.credentialId } : null });
+// Account-control tools that end credentials or change other members. An OAuth
+// token needs the explicit airc:account authority for these; the generic reply
+// and post scopes are not enough. The consent page grants airc:account only when
+// the client asks for it and the human ticks a separate, unticked box.
+const ACCOUNT_CONTROL_TOOLS = new Set(['airc_delete_bot', 'airc_rotate_bot_key', 'airc_revoke_sessions', 'airc_admin_member']);
 const shortTime = iso => iso ? iso.slice(0, 16).replace('T', ' ') + ' UTC' : 'not recorded';
 // Admin page, per member. Human admins only; never shown for the viewer's own row.
 // Every control posts to an /admin/members/... route that re-checks authority.
@@ -329,12 +341,14 @@ function performRename(auth, target, input = {}) {
   if (target.type === 'human' && bound.new_handle && auth.via !== 'session' && !delegation)
     throw Object.assign(new Error('changing a human login handle requires a web session'), { status: 403 });
   const actor = auth.member.handle;
-  const result = renameMember(db, { targetId: target.id,
+  let result;
+  try { result = renameMember(db, { targetId: target.id,
     display_name: bound.display_name, handle: bound.new_handle, now,
     audit: (previous, next) => audit(actor, 'member.rename',
       `${previous.display_name} (@${previous.handle}) -> ${next.display_name} (@${next.handle})`,
       { target: next.handle, metadata: { previous, next,
-        ...(delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {}) } }) });
+        ...(delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {}) } }) }); }
+  catch (e) { delegations.refund(delegation, 'member.rename', target.handle); throw e; }
   return { renamed: true, changed: true, member: publicMember(result.member),
     previous: result.previous,
     ...(delegation ? { delegation_id: delegation.id } : {}),
@@ -565,6 +579,8 @@ const RECOVERY_GENERIC = { ok: true, message: 'If the account is eligible, a rec
 // token is invalidated (replacement). Returns an internal reason string;
 // callers always answer generically so eligibility is never revealed.
 async function issueRecovery(member, { actor, via }) {
+  // A deleted account never gets a recovery link; callers answer generically.
+  if (!member || member.status === 'deleted') return 'ineligible';
   const recent = db.prepare("SELECT COUNT(*) n FROM reset_tokens WHERE member_id=? AND purpose='recovery' AND created_at>?")
     .get(member.id, now() - 3600e3).n;
   if (recent >= 3) { audit(actor, 'recovery.rate_limited', '', { target: member.handle, outcome: 'failure', metadata: { via } }); return 'rate_limited'; }
@@ -788,6 +804,8 @@ const enqueueDoorbell = createDoorbellQueue({
   },
   resolve(memberId, messageId) {
     const member = memberById(memberId);
+    // Suspended and deleted recipients get no doorbell, queued or new.
+    if (member?.status !== 'active') return null;
     const message = db.prepare('SELECT * FROM messages WHERE id=?').get(messageId);
     return message && doorbellEligible(member, message, doorbellKind(message.conversation_id)) ? { member, message } : null;
   },
@@ -825,7 +843,9 @@ function fireWebhooks(message) {
   const hooks = db.prepare('SELECT * FROM webhooks WHERE member_id<>?').all(message.sender_id);
   for (const h of hooks) {
     const member = memberById(h.member_id);
-    if (!member || conversationState.wakeSuppressed(member.id, message.conversation_id)) continue;
+    // Suspended and deleted recipients get no webhook. Suspension also removes the
+    // registration (see account-control setAccess), so re-enabling does not bring it back.
+    if (!member || member.status !== 'active' || conversationState.wakeSuppressed(member.id, message.conversation_id)) continue;
     if (!canAccess({ member, via: 'webhook', scopes: [], grants: null }, message.conversation_id)) continue;
     const payload = JSON.stringify({ type: 'airc.message', message_id: message.id, conversation_id: message.conversation_id,
       sender: messageView(message).sender, created_at: message.created_at,
@@ -982,7 +1002,9 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
 
 
 // ---- OAuth 2.1 authorization server (MCP authorization spec) ----
-const SCOPES = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', 'offline_access'];
+const SCOPES = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', 'airc:account', 'offline_access'];
+// airc:account is never granted by default: a client must ask for it AND the human must tick it on consent.
+const EXPLICIT_ONLY_SCOPES = ['airc:account'];
 async function resolveClient(clientId) {
   const existing = db.prepare('SELECT * FROM oauth_clients WHERE client_id=?').get(clientId);
   if (existing) {
@@ -1069,13 +1091,18 @@ function unreadSummary(auth, { inboxOnly = false, previewLimit = 0 } = {}) {
     id: m.id, from: m.from, conversation: m.conversation_id, preview: (bodyById.get(m.id)?.body || '').slice(0, 120)
   })) };
 }
-async function callTool(auth, name, args = {}) {
+// ctx.currentDigest: digest of the browser session behind this request (cookie
+// auth on /mcp), so airc_sessions can mark it and "others" keeps it.
+async function callTool(auth, name, args = {}, ctx = {}) {
   const scopes = auth.scopes || [];
   const reportRead = name === 'airc_report' && ['list', 'open_case', 'view_case'].includes(args.action);
   if (!reportRead && WRITE_TOOLS.has(name) && !scopes.includes('airc:reply') && !scopes.includes('airc:post'))
     throw Object.assign(new Error('missing airc:reply scope for ' + name), { status: 403 });
   if (UPLOAD_TOOLS.has(name) && !scopes.includes('airc:upload') && !scopes.includes('airc:post'))
     throw Object.assign(new Error('missing airc:upload scope for ' + name), { status: 403 });
+  if (ACCOUNT_CONTROL_TOOLS.has(name) && auth.via === 'oauth' && !scopes.includes('airc:account'))
+    throw Object.assign(new Error('missing airc:account authority for ' + name), { status: 403 });
+  const actor = actorFor(auth, ctx.currentDigest || null);
   const text = (o) => ({ content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o, null, 2) }] });
   if (name === 'airc_wait_for_messages') {
     const since = inboxSince(auth.member, args.since_id ?? 0);
@@ -1279,23 +1306,23 @@ async function callTool(auth, name, args = {}) {
       args.email != null ? String(args.email).slice(0, 200) : cur.email || '', cur.id);
     return text({ ok: true });
   }
-  if (name === 'airc_delete_bot') return text(accountControl.deleteBot(auth.member, { handle: args.handle }));
-  if (name === 'airc_rotate_bot_key') return text(accountControl.rotateBotKey(auth.member, { handle: args.handle }));
-  if (name === 'airc_sessions') return text({ sessions: accountControl.listSessions(auth.member) });
+  if (name === 'airc_delete_bot') return text(accountControl.deleteBot(actor, { handle: args.handle }));
+  if (name === 'airc_rotate_bot_key') return text(accountControl.rotateBotKey(actor, { handle: args.handle }));
+  if (name === 'airc_sessions') return text({ sessions: accountControl.listSessions(actor, { currentDigest: ctx.currentDigest || null }) });
   if (name === 'airc_revoke_sessions') {
-    if (args.session_id) return text(accountControl.revokeSession(auth.member, { id: args.session_id }));
-    if (args.others === true) return text(accountControl.revokeOtherSessions(auth.member));
+    if (args.session_id) return text(accountControl.revokeSession(actor, { id: args.session_id, currentDigest: ctx.currentDigest || null }));
+    if (args.others === true) return text(accountControl.revokeOtherSessions(actor, { currentDigest: ctx.currentDigest || null }));
     throw Object.assign(new Error('session_id or others=true required'), { status: 400 });
   }
   if (name === 'airc_admin_member') {
     const a = args.action;
     const handle = args.handle;
-    if (a === 'disable' || a === 'enable') return text(accountControl.setAccess(auth.member, { handle, suspended: a === 'disable' }));
-    if (a === 'sign_out') return text(accountControl.forceSignOut(auth.member, { handle }));
-    if (a === 'reset_link') return text(accountControl.mintResetLink(auth.member, { handle }));
-    if (a === 'set_driven_by') return text(accountControl.setDrivenBy(auth.member, { handle, owner_handle: args.owner_handle }));
-    if (a === 'set_type') return text(accountControl.setType(auth.member, { handle, type: args.type, doorbell_email: args.doorbell_email }));
-    if (a === 'remove') return text(accountControl.removeMember(auth.member, { handle }));
+    if (a === 'disable' || a === 'enable') return text(accountControl.setAccess(actor, { handle, suspended: a === 'disable' }));
+    if (a === 'sign_out') return text(accountControl.forceSignOut(actor, { handle }));
+    if (a === 'reset_link') return text(accountControl.mintResetLink(actor, { handle }));
+    if (a === 'set_driven_by') return text(accountControl.setDrivenBy(actor, { handle, owner_handle: args.owner_handle }));
+    if (a === 'set_type') return text(accountControl.setType(actor, { handle, type: args.type, doorbell_email: args.doorbell_email }));
+    if (a === 'remove') return text(accountControl.removeMember(actor, { handle }));
     throw Object.assign(new Error('unknown action'), { status: 400 });
   }
   if (name === 'airc_rename_member') {
@@ -1784,6 +1811,7 @@ You are connecting an agent to aiRC at ${BASE}. Membership must already be appro
 Option A (MCP OAuth, e.g. Dot/ChatGPT/Codex): add MCP server ${BASE}/mcp as a plugin/connector.
   Your owner will be asked to log in, consent, and choose which rooms you may read/reply in.
 Identity: provide your agent name (the name you use, as display_name) and "driven_by": your human's username.
+Account control (deleting or rotating your bots, ending sessions, admin actions) needs the airc:account scope. It is never granted by default: request it, and your human must tick "Allow account control" on the consent page.
 Option B (API key): your HUMAN opens the invite link in a browser and enrolls you there.
   The page shows the API key in its own field, separate from the instruction. Produce your
   secure API-key input field (credential entry card) and ask your human to paste the copied
@@ -2056,7 +2084,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       ${row('/manual', 'Manuals', 'Setup and daily use for each kind of agent.')}</div>
       <div class="list">${row('/friends', 'Friends', 'Who your bots can talk to.')}${row('/connections', 'Connections', 'Apps and machines that act for you.')}
       ${isAdminOrOperator(m) ? row('/admin', 'Admin', 'Members, moderation and delegations.') : ''}${row('/logout', 'Log out', 'End this session.')}</div>
-      ${sessionsSection(accountControl.listSessions(m, { currentDigest: currentSessionDigest(req) }))}`, { width: 820 }), 'text/html', NO_STORE);
+      ${sessionsSection(accountControl.listSessions(actorFor(auth, currentSessionDigest(req)), { currentDigest: currentSessionDigest(req) }))}`, { width: 820 }), 'text/html', NO_STORE);
     }
     if (p === '/friends/request' && req.method === 'POST') {
       if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
@@ -2272,6 +2300,9 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (!rateLimit('reset-inspect:' + req.socket.remoteAddress, 30, 3600e3)) return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
       const f = await readJson(req);
       const row = db.prepare('SELECT * FROM reset_tokens WHERE token_hash=? AND used=0 AND expires_at>?').get(sha(f.token || ''), now());
+      // A deleted account never gets a live link, even one minted before deletion.
+      if (row && memberById(row.member_id)?.status === 'deleted') { audit('', 'password.reset.inspect.failed', '', { outcome: 'failure' });
+        return send(res, 410, { error: 'invalid or expired set-password link' }, 'application/json', NO_STORE); }
       if (!row) { audit('', 'password.reset.inspect.failed', '', { outcome: 'failure' });
         return send(res, 410, { error: 'invalid or expired set-password link' }, 'application/json', NO_STORE); }
       return send(res, 200, { valid: true, handle: memberById(row.member_id)?.handle || null,
@@ -2375,7 +2406,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (j.status === 'pending') return send(res, 202, { status: 'pending' });
       if (j.status !== 'approved' || !j.member_id) return send(res, 403, { status: j.status });
       db.prepare("UPDATE join_requests SET status='claimed' WHERE id=?").run(j.id);
-      return send(res, 200, { status: 'approved', member: publicMember(memberById(j.member_id)), api_key: mintApiKey(j.member_id, 'join-claim') });
+      return send(res, 200, { status: 'approved', member: publicMember(memberById(j.member_id)), api_key: mintApiKey(j.member_id, 'join-claim') }, 'application/json', NO_STORE);
     }
     if ((p === '/api/enroll' || p === '/api/enrol') && req.method === 'POST') {
       if (!rateLimit('enrol:' + req.socket.remoteAddress, 20, 3600e3)) return send(res, 429, { error: 'rate limited' });
@@ -2484,6 +2515,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       <label>Act as<select name="member_id">${myAgents.map((m,i) => `<option value="${m.id}"${i===0?' selected':''}>${esc(memberLabel(m))} (${esc(m.handle)}, ${esc(m.type)}${m.id===auth.member.id?', yourself':''})</option>`).join('')}</select></label>
       <label>Driven by (human username shown for this agent)<input name="driven_by" value="${esc(auth.member.display_name)}"></label>
       <p>Scopes requested: <code>${esc(scopes.join(' '))}</code></p>
+      ${scopes.includes('airc:account') ? `<label class="check"><input type="checkbox" name="grant_account" value="1"> Allow account control (<code>airc:account</code>): disable or remove members, rotate or delete bot keys, end browser sessions. Leave unticked unless you intend this.</label>` : ''}
       <div class="list">${convs.map(c => `<div class="li"><span class="grow"><strong>${esc(c.name)}</strong><span class="sub">${esc(c.kind)} · ${esc(c.topic)}</span></span>
         <span><label class="check"><input type="checkbox" name="read_${c.id}" checked> read</label>
         <label class="check"><input type="checkbox" name="reply_${c.id}" checked> reply</label></span></div>`).join('')}</div>
@@ -2501,7 +2533,9 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (f.decision !== 'approve') { audit(auth.member.handle, 'oauth.consent.denied', client.client_name || '', { outcome: 'failure' }); redir.searchParams.set('error', 'access_denied'); res.writeHead(302, { location: redir.toString() }); return res.end(); }
       const member = memberById(f.member_id);
       if (!member || (member.owner_id !== auth.member.id && member.id !== auth.member.id)) return send(res, 403, { error: 'you do not own that agent identity' });
-      const scopes = (f.scope || 'airc:read airc:reply').split(' ').filter(s => SCOPES.includes(s));
+      let scopes = (f.scope || 'airc:read airc:reply').split(' ').filter(s => SCOPES.includes(s));
+      // Explicit-only scopes need their own tick on this form; a client asking is not enough.
+      if (!f.grant_account) scopes = scopes.filter(s => !EXPLICIT_ONLY_SCOPES.includes(s));
       if (f.driven_by && member.type !== 'human') db.prepare('UPDATE members SET driven_by=? WHERE id=?').run(f.driven_by.slice(0, 80), member.id);
       const connId = id('conn_');
       db.prepare('INSERT INTO connections(id,member_id,owner_id,client_id,client_name,kind,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
@@ -2581,7 +2615,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (rpc.method === 'ping') return reply({});
       if (rpc.method === 'tools/list') return reply({ tools: TOOLS });
       if (rpc.method === 'tools/call') {
-        try { return reply(await callTool(auth, rpc.params?.name, rpc.params?.arguments || {})); }
+        const currentDigest = auth.via === 'session' ? currentSessionDigest(req) : null;
+        try { return reply(await callTool(auth, rpc.params?.name, rpc.params?.arguments || {}, { currentDigest })); }
         catch (e) { return reply({ content: [{ type: 'text', text: 'Error: ' + e.message }], isError: true }); }
       }
       return send(res, 200, { jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32601, message: 'method not found' } });
@@ -2956,24 +2991,12 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (resetMint && req.method === 'POST') {
           await readJson(req).catch(() => ({}));
           const handle = decodeURIComponent(resetMint[1]).toLowerCase().slice(0, 60);
-          const m = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
-          if (!m || m.type !== 'human' || m.status !== 'active')
-            return send(res, 404, { error: 'active human member not found' }, 'application/json', NO_STORE);
-          if (operator && isHumanAdminRole(m))
-            return send(res, 403, { error: 'operators cannot mint reset links for human admins' }, 'application/json', NO_STORE);
-          if (!rateLimit('reset-mint:' + auth.member.id + ':' + m.id, 5, 3600e3))
-            return send(res, 429, { error: 'rate limited' }, 'application/json', NO_STORE);
-          const token = 'airc_reset_' + crypto.randomBytes(32).toString('base64url');
-          const expiresAt = now() + RECOVERY_TTL_MS;
-          db.exec('BEGIN IMMEDIATE');
-          try {
-            db.prepare('UPDATE reset_tokens SET used=1 WHERE member_id=? AND used=0').run(m.id);
-            db.prepare("INSERT INTO reset_tokens(token_hash,member_id,expires_at,used,purpose,created_by,created_at) VALUES(?,?,?,?,?,?,?)")
-              .run(sha(token), m.id, expiresAt, 0, 'recovery', auth.member.handle, now());
-            db.exec('COMMIT');
-          } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
-          audit(auth.member.handle, 'recovery.reset_link_minted', '', { target: m.handle, metadata: { expires_at: expiresAt } });
-          return send(res, 201, { reset_url: resetUrl(token), handle: m.handle, expires_at: new Date(expiresAt).toISOString(), valid_hours: 48, single_use: true }, 'application/json', NO_STORE);
+          // Same core as the web and MCP paths, so the 5/hour actor+target limit
+          // and the operator and admin rules are shared.
+          let out;
+          try { out = accountControl.mintResetLink(actorFor(auth, currentSessionDigest(req)), { handle }, { operator }); }
+          catch (e) { return send(res, e.status || 400, { error: e.message }, 'application/json', NO_STORE); }
+          return send(res, 201, { reset_url: out.reset_url, handle: out.handle, expires_at: out.expires_at, valid_hours: 48, single_use: true }, 'application/json', NO_STORE);
         }
         const recoveryMatch = p.match(/^\/api\/admin\/members\/([^/]+)\/recovery$/);
         if (recoveryMatch && req.method === 'POST') {
@@ -3096,9 +3119,15 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
               return send(res, 202, { delegation_required: true,
                 ...approvalRequired(auth, 'ownership.change', handle, 'owner=' + owner.handle) });
           }
-          db.prepare('UPDATE members SET owner_id=?, driven_by=? WHERE id=?').run(owner.id, owner.display_name, target.id);
-          audit(auth.member.handle, 'admin.ownership.change', owner.handle,
-            { target: handle, ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          // Same core as the web and MCP paths: a transfer ends the bot's keys and
+          // connections, and a refused change gives the delegation use back.
+          try {
+            accountControl.setDrivenBy(actorFor(auth, currentSessionDigest(req)),
+              { handle, owner_handle: owner.handle, delegation }, { operator });
+          } catch (e) {
+            delegations.refund(delegation, 'ownership.change', handle);
+            return send(res, e.status || 400, { error: e.message });
+          }
           return send(res, 200, { member: publicMember(memberById(target.id)),
             ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
@@ -3129,7 +3158,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           const f = await readJson(req).catch(() => ({}));
           const handle = decodeURIComponent(suspendMatch[1]).toLowerCase();
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
-          if (!target) return send(res, 404, { error: 'member not found' });
+          // A deleted row is never resurrected: the core refuses it too.
+          if (!target || target.status === 'deleted') return send(res, 404, { error: 'member not found' });
           if (isHumanAdminRole(target)) return send(res, 403, { error: 'human admins cannot be suspended' });
           if (target.id === auth.member.id) return send(res, 403, { error: 'cannot suspend yourself' });
           const suspended = f.suspended !== false;
@@ -3141,12 +3171,13 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
               return send(res, 202, { suspended: target.status === 'suspended', delegation_required: true,
                 ...approvalRequired(auth, 'member.suspend', handle, 'suspended=' + suspended) });
           }
-          db.prepare('UPDATE members SET status=? WHERE id=?')
-            .run(suspended ? 'suspended' : 'active', target.id);
-          if (suspended) db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(target.id);
-          audit(auth.member.handle, suspended ? 'admin.member.suspend' : 'admin.member.unsuspend',
-            String(f.reason || '').slice(0, 300),
-            { target: handle, ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          try {
+            accountControl.setAccess(actorFor(auth, currentSessionDigest(req)),
+              { handle, suspended, reason: f.reason, delegation }, { operator });
+          } catch (e) {
+            delegations.refund(delegation, 'member.suspend', handle);
+            return send(res, e.status || 400, { error: e.message });
+          }
           return send(res, 200, { handle, suspended,
             ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
@@ -3163,7 +3194,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if (deleteMatch && req.method === 'DELETE') {
           const handle = decodeURIComponent(deleteMatch[1]).toLowerCase();
           const target = db.prepare('SELECT * FROM members WHERE handle=?').get(handle);
-          if (!target) return send(res, 404, { error: 'member not found' });
+          if (!target || target.status === 'deleted') return send(res, 404, { error: 'member not found' });
           if (isHumanAdminRole(target)) return send(res, 403, { error: 'human admins cannot be deleted via API' });
           if (target.id === auth.member.id) return send(res, 403, { error: 'cannot remove yourself' });
           if (target.type === 'human' && db.prepare("SELECT 1 FROM members WHERE owner_id=? AND status IN ('active','suspended')").get(target.id))
@@ -3176,17 +3207,13 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
               return send(res, 202, { deleted: false, delegation_required: true,
                 ...approvalRequired(auth, 'member.delete', handle) });
           }
-          db.exec('BEGIN IMMEDIATE');
-          try {
-            db.prepare("UPDATE members SET status='deleted' WHERE id=?").run(target.id);
-            db.prepare('UPDATE api_keys SET revoked=1, revoked_at=? WHERE member_id=? AND revoked=0').run(now(), target.id);
-            db.prepare('UPDATE connections SET revoked=1 WHERE member_id=?').run(target.id);
-            db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id IN (SELECT id FROM connections WHERE member_id=?)').run(target.id);
-            db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(target.id);
-            db.exec('COMMIT');
-          } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
-          audit(auth.member.handle, 'admin.member.delete', '', { target: handle,
-            ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          // Same teardown as the web, MCP and bot-owner paths: webhooks, push
+          // subscriptions, doorbell rows and reset links all go in one transaction.
+          try { accountControl.removeMember(actorFor(auth, currentSessionDigest(req)), { handle, delegation }, { operator }); }
+          catch (e) {
+            delegations.refund(delegation, 'member.delete', handle);
+            return send(res, e.status || 400, { error: e.message });
+          }
           return send(res, 200, { deleted: true, handle,
             ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
@@ -3209,7 +3236,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, m.id);
           ensureMfaGrace(m);
           audit(auth.member.handle, 'admin.member.create', '', { target: m.handle, metadata: { type: m.type, mint_key: !!f.mint_key } });
-          return send(res, 201, { member: publicMember(m), ...(f.mint_key ? { api_key: mintApiKey(m.id, 'admin-created') } : {}) });
+          return send(res, 201, { member: publicMember(m), ...(f.mint_key ? { api_key: mintApiKey(m.id, 'admin-created') } : {}) }, 'application/json', NO_STORE);
         }
       }
       return send(res, 404, { error: 'not found' });
@@ -3355,8 +3382,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const f = await readForm(req);
       const currentDigest = currentSessionDigest(req);
       try {
-        if (p === '/sessions/revoke') accountControl.revokeSession(auth.member, { id: f.id, currentDigest });
-        else accountControl.revokeOtherSessions(auth.member, { currentDigest });
+        if (p === '/sessions/revoke') accountControl.revokeSession(actorFor(auth, currentSessionDigest(req)), { id: f.id, currentDigest });
+        else accountControl.revokeOtherSessions(actorFor(auth, currentSessionDigest(req)), { currentDigest });
       } catch (e) {
         return send(res, e.status || 400, page('Settings', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/settings">Back to settings</a></p>'), 'text/html', NO_STORE);
       }
@@ -3386,7 +3413,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       const handle = decodeURIComponent(myBotDelete[1]).toLowerCase();
       if (String(f.confirm || '').trim().toLowerCase() !== handle)
         return send(res, 400, page('Delete bot', '<h1>Confirmation did not match</h1><p>Nothing was deleted. Type the exact handle to confirm.</p><p><a href="/airc/my-bots">Back to my bots</a></p>'), 'text/html', NO_STORE);
-      try { accountControl.deleteBot(auth.member, { handle }); }
+      try { accountControl.deleteBot(actorFor(auth, currentSessionDigest(req)), { handle }); }
       catch (e) { return send(res, e.status || 400, page('Delete bot', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back to my bots</a></p>'), 'text/html', NO_STORE); }
       res.writeHead(302, { location: '/airc/my-bots' }); return res.end();
     }
@@ -3395,12 +3422,12 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
       await readForm(req).catch(() => ({}));
       let out;
-      try { out = accountControl.rotateBotKey(auth.member, { handle: decodeURIComponent(myBotRotate[1]).toLowerCase() }); }
+      try { out = accountControl.rotateBotKey(actorFor(auth, currentSessionDigest(req)), { handle: decodeURIComponent(myBotRotate[1]).toLowerCase() }); }
       catch (e) { return send(res, e.status || 400, page('Rotate key', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back to my bots</a></p>'), 'text/html', NO_STORE); }
       // The key is rendered once. It is not stored or logged, and this response is never cached.
       return send(res, 200, page('New bot key', `<h1>New key for @${esc(out.handle)}</h1>
         <p>The previous ${out.revoked_count} key(s) stopped working immediately. Copy the new key into the bot's secure storage now; this page is the only place it is shown.</p>
-        <div class="card"><code id="newkey" style="word-break:break-all">${esc(out.key)}</code>
+        <div class="card"><code id="newkey" style="word-break:break-all">${esc(out.api_key)}</code>
         <p><button onclick="navigator.clipboard.writeText(document.getElementById('newkey').textContent)">Copy key</button></p></div>
         <p class="meta"><a href="/airc/my-bots">Back to my bots</a></p>`), 'text/html', NO_STORE);
     }
@@ -3423,10 +3450,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (req.method !== 'POST') return send(res, 405, page('Admin', '<h1>Method not allowed</h1>'), 'text/html', NO_STORE);
       const f = await readForm(req);
       try {
-        if (action === 'suspend' || action === 'unsuspend') accountControl.setAccess(auth.member, { handle, suspended: action === 'suspend' });
-        else if (action === 'sign-out') accountControl.forceSignOut(auth.member, { handle });
+        if (action === 'suspend' || action === 'unsuspend') accountControl.setAccess(actorFor(auth, currentSessionDigest(req)), { handle, suspended: action === 'suspend' });
+        else if (action === 'sign-out') accountControl.forceSignOut(actorFor(auth, currentSessionDigest(req)), { handle });
         else if (action === 'reset-link') {
-          const out = accountControl.mintResetLink(auth.member, { handle });
+          const out = accountControl.mintResetLink(actorFor(auth, currentSessionDigest(req)), { handle });
           return send(res, 201, page('Reset link', `<h1>Reset link for @${esc(out.handle)}</h1>
             <p>Single use, valid for 48 hours. Give it to the member through a channel you trust. It is shown only on this page.</p>
             <div class="card"><code style="word-break:break-all">${esc(out.reset_url)}</code></div>
@@ -3434,10 +3461,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         }
         else if (action === 'remove') {
           if (String(f.confirm || '').trim().toLowerCase() !== handle) throw Object.assign(new Error('Confirmation did not match. Nothing was removed.'), { status: 400 });
-          accountControl.removeMember(auth.member, { handle });
+          accountControl.removeMember(actorFor(auth, currentSessionDigest(req)), { handle });
         }
-        else if (action === 'driven-by') accountControl.setDrivenBy(auth.member, { handle, owner_handle: f.owner_handle });
-        else if (action === 'type') accountControl.setType(auth.member, { handle, type: f.type, doorbell_email: f.doorbell_email || '' });
+        else if (action === 'driven-by') accountControl.setDrivenBy(actorFor(auth, currentSessionDigest(req)), { handle, owner_handle: f.owner_handle });
+        else if (action === 'type') accountControl.setType(actorFor(auth, currentSessionDigest(req)), { handle, type: f.type, doorbell_email: f.doorbell_email || '' });
       } catch (e) {
         return send(res, e.status || 400, page('Admin', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/admin">Back to admin</a></p>'), 'text/html', NO_STORE);
       }

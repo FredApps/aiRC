@@ -49,7 +49,11 @@ export function createAuth({ db, sha, now, sessionSecret }) {
               db.prepare('UPDATE connections SET last_used_at=? WHERE id=?').run(now(), c.id);
             }
             const m = memberById(c.member_id);
-            if (m?.status === 'active') return { member: m, scopes: t.scopes.split(' '), via: 'oauth', connection: c, credentialId: t.id };
+            // The connection must still belong to the member's current owner (or be
+            // the member's own connection). A transfer that left a live connection
+            // behind therefore stops working at once, not at the next revocation.
+            const ownerMatches = !!m && (c.owner_id === m.id || (!!m.owner_id && c.owner_id === m.owner_id));
+            if (m?.status === 'active' && ownerMatches) return { member: m, scopes: t.scopes.split(' '), via: 'oauth', connection: c, credentialId: t.id };
           }
         }
         return null;

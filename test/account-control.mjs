@@ -7,6 +7,7 @@ import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -279,4 +280,357 @@ test('account control: bots, admin member actions, sessions', async t => {
   for (const a of actions) assert.ok(sql('SELECT COUNT(*) n FROM audit WHERE action=?', a)[0].n >= 1, 'audit row for ' + a);
   assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE detail LIKE '%airc_%' OR metadata LIKE '%airc_%' OR target LIKE '%airc_%'")[0].n, 0, 'no key, token or session value in audit rows');
   assert.ok(!S.out().includes(token), 'reset token not logged');
+});
+
+// A form POST whose body is sent in two parts. The server authenticates the
+// request and then waits in its body read; the caller finishes the body later.
+function heldPost(url, { cookie, bodyHead, bodyTail }) {
+  const u = new URL(url);
+  const total = Buffer.byteLength(bodyHead) + Buffer.byteLength(bodyTail);
+  let resolveDone, rejectDone;
+  const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
+  const r = http.request({ host: u.hostname, port: u.port, path: u.pathname, method: 'POST',
+    headers: { cookie, 'content-type': 'application/x-www-form-urlencoded', 'content-length': total } }, res => {
+    let data = ''; res.on('data', c => { data += c; });
+    res.on('end', () => resolveDone({ status: res.statusCode, text: data }));
+  });
+  r.on('error', rejectDone);
+  r.write(bodyHead);
+  return { done, finish: () => r.end(bodyTail) };
+}
+
+test('account control: a held request is re-checked at commit (sign-out, parity, limits)', async t => {
+  const S = await startServer(t, 3272);
+  const { base, req, tool, login, sql } = S;
+  const fred = await login('fred', 'test-admin-password');
+  assert.ok(fred, S.out());
+  let s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+  s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'carol', display_name: 'carol', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+
+  // ---- held request: signed out while waiting in the body read -> refused, nothing changes ----
+  const bobA = await login('bob', PASSWORD, { userAgent: 'Held-A' });
+  assert.ok(bobA);
+  const held = heldPost(base + '/sessions/revoke-others', { cookie: bobA, bodyHead: 'x=', bodyTail: '1' });
+  await new Promise(r => setTimeout(r, 200));
+  s = await req('POST', base + '/admin/members/bob/sign-out', { cookie: fred, form: {} });
+  assert.equal(s.status, 302);
+  const bobC = await login('bob', PASSWORD, { userAgent: 'Fresh-C' });
+  assert.ok(bobC, 'bob can sign in again after the sign-out');
+  held.finish();
+  const heldRes = await held.done;
+  assert.equal(heldRes.status, 401, 'held request from a signed-out session is refused: ' + heldRes.text);
+  assert.equal((await req('GET', base + '/settings', { cookie: bobC })).status, 200, 'the new session survived the stale request');
+
+  // ---- MCP cookie parity: the session behind /mcp is marked and kept ----
+  const c1 = await login('carol', PASSWORD, { userAgent: 'Carol-1' });
+  const c2 = await login('carol', PASSWORD, { userAgent: 'Carol-2' });
+  let r = await tool({ cookie: c2 }, 'airc_sessions');
+  assert.equal(r.ok, true, r.text);
+  const marked = r.parsed.sessions.filter(x => x.current);
+  assert.equal(marked.length, 1, 'MCP marks the cookie session as current');
+  assert.ok(r.parsed.sessions.find(x => x.current && x.user_agent === 'Carol-2'), 'the marked session is the one making the call');
+  r = await tool({ cookie: c2 }, 'airc_revoke_sessions', { others: true });
+  assert.equal(r.ok, true, r.text);
+  assert.equal((await req('GET', base + '/settings', { cookie: c2 })).status, 200, 'MCP "others" keeps the calling cookie session');
+  assert.equal((await req('GET', base + '/settings', { cookie: c1 })).status, 302, 'MCP "others" ends the other cookie session');
+
+  // ---- reset-link limit: 5/hour per actor and target, shared by web, REST and MCP ----
+  const mint = () => req('POST', base + '/api/admin/members/carol/reset-link', { cookie: fred, body: {} });
+  let minted;
+  for (let i = 0; i < 5; i++) {
+    minted = await mint();
+    assert.equal(minted.status, 201, 'reset link ' + (i + 1) + ': ' + minted.text);
+  }
+  assert.equal(minted.cacheControl, 'no-store', 'the reset link response is never cached');
+  const resetToken = (minted.text.match(/airc_reset_[A-Za-z0-9_-]+/) || [])[0];
+  assert.ok(resetToken);
+  assert.equal((await mint()).status, 429, 'sixth REST mint refused');
+  const web = await req('POST', base + '/admin/members/carol/reset-link', { cookie: fred, form: {} });
+  assert.equal(web.status, 429, 'web mint shares the REST limit');
+  r = await tool({ cookie: fred }, 'airc_admin_member', { action: 'reset_link', handle: 'carol' });
+  assert.equal(r.ok, false, 'MCP mint shares the REST limit');
+  assert.ok(/rate limited/.test(r.text));
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='recovery.reset_link_minted' AND target='carol'")[0].n, 5, 'refused mints are not audited as minted');
+
+  // ---- legacy DELETE: one teardown; the pending reset link dies; the row stays deleted ----
+  const del = await req('DELETE', base + '/api/admin/members/carol', { cookie: fred });
+  assert.equal(del.status, 200, del.text);
+  assert.equal(sql("SELECT status FROM members WHERE handle='carol'")[0].status, 'deleted');
+  assert.equal(sql("SELECT COUNT(*) n FROM reset_tokens WHERE member_id=(SELECT id FROM members WHERE handle='carol') AND used=0")[0].n, 0, 'pending reset links invalidated at deletion');
+  const inspect = await req('POST', base + '/api/reset/inspect', { body: { token: resetToken } });
+  assert.equal(inspect.status, 410, 'a deleted account gets no live reset link');
+  s = await req('POST', base + '/api/admin/members/carol/suspend', { cookie: fred, body: { suspended: false } });
+  assert.equal(s.status, 404, 'legacy unsuspend does not resurrect a deleted row');
+  assert.equal(sql("SELECT status FROM members WHERE handle='carol'")[0].status, 'deleted');
+  assert.equal((await req('DELETE', base + '/api/admin/members/carol', { cookie: fred })).status, 404, 'double legacy delete refused');
+  assert.equal(await login('carol', PASSWORD), undefined, 'deleted member cannot sign in');
+});
+
+test('account control: transfer ends the old owner credentials', async t => {
+  const S = await startServer(t, 3273);
+  const { base, req, tool, login, sql } = S;
+  const fred = await login('fred', 'test-admin-password');
+  let s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'alice', display_name: 'alice', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+  s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+  s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'zbot', display_name: 'zbot', type: 'muse', owner_handle: 'alice', mint_key: true } });
+  assert.equal(s.status, 201, s.text);
+  const oldKey = s.json.api_key;
+  assert.equal((await tool({ bearer: oldKey }, 'airc_whoami')).ok, true, 'bot key works before transfer');
+  s = await req('POST', base + '/admin/members/zbot/driven-by', { cookie: fred, form: { owner_handle: 'bob' } });
+  assert.equal(s.status, 302, 'admin transfers the bot');
+  assert.equal((await tool({ bearer: oldKey }, 'airc_whoami')).ok, false, 'old owner bot key refused after transfer');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.change' AND target='zbot' AND metadata LIKE '%\"keys_revoked\":1%'")[0].n, 1, 'transfer audited with the revocation count');
+  s = await req('POST', base + '/admin/members/zbot/driven-by', { cookie: fred, form: { owner_handle: 'bob' } });
+  assert.equal(s.status, 302, 'same-owner reassignment is allowed and revokes nothing more');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.change' AND target='zbot' AND metadata LIKE '%\"transfer\":false%'")[0].n, 1, 'no-op reassignment recorded as not a transfer');
+});
+
+// ---- OAuth helpers for the fix-round tests: a real register -> authorize -> token flow ----
+const REDIRECT = 'http://127.0.0.1:9/airc-callback';
+const ACCOUNT_SCOPE = 'airc:read airc:reply airc:post airc:upload airc:account';
+async function oauthConnect(S, { cookie, memberId, scope, grantAccount = false, clientName = 'test client' }) {
+  const { base, req } = S;
+  const reg = await req('POST', base + '/oauth/register', { body: { client_name: clientName, redirect_uris: [REDIRECT] } });
+  assert.equal(reg.status, 201, reg.text);
+  const clientId = reg.json.client_id;
+  const verifier = 'v'.repeat(43) + 'verifierpadding0123';
+  const challenge = (await import('node:crypto')).createHash('sha256').update(verifier).digest('base64url');
+  const q = new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: REDIRECT,
+    code_challenge: challenge, code_challenge_method: 'S256', scope, state: 'st', resource: base + '/mcp' });
+  const page = await req('GET', base + '/oauth/authorize?' + q.toString(), { cookie });
+  assert.equal(page.status, 200, page.text);
+  // The account checkbox is shown only when the client asked for airc:account.
+  assert.equal(/name="grant_account"/.test(page.text), scope.split(' ').includes('airc:account'), 'account box shown only when asked');
+  const form = { client_id: clientId, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: 'S256',
+    scope, state: 'st', resource: base + '/mcp', member_id: memberId, driven_by: 'owner', decision: 'approve' };
+  if (grantAccount) form.grant_account = '1';
+  const consent = await req('POST', base + '/oauth/authorize', { cookie, form });
+  assert.equal(consent.status, 302, consent.text);
+  const code = new URL(consent.location).searchParams.get('code');
+  assert.ok(code, 'authorization code issued');
+  const tok = await req('POST', base + '/oauth/token', { form: { grant_type: 'authorization_code', code, client_id: clientId,
+    redirect_uri: REDIRECT, code_verifier: verifier, resource: base + '/mcp' } });
+  assert.equal(tok.status, 200, tok.text);
+  return { access: tok.json.access_token, refresh: tok.json.refresh_token, scope: tok.json.scope, clientId };
+}
+async function startFixtureAdmin(S, extra = {}) {
+  const fred = await S.login('fred', 'test-admin-password');
+  assert.ok(fred, S.out());
+  return { fred, S, mk: async (body) => {
+    const r = await S.req('POST', S.base + '/api/admin/members', { cookie: fred, body });
+    assert.equal(r.status, 201, r.text);
+    return r.json;
+  }, ...extra };
+}
+
+test('account control: airc:account is explicit-only; OAuth ownership is re-checked', async t => {
+  const S = await startServer(t, 3274);
+  const { base, req, tool, login, sql } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  await mk({ handle: 'alice', display_name: 'alice', type: 'human', password: PASSWORD });
+  const aliceBot = await mk({ handle: 'alicebot', display_name: 'alicebot', type: 'muse', owner_handle: 'alice', mint_key: true });
+  const aliceCookie = await login('alice', PASSWORD);
+  const aliceId = sql("SELECT id FROM members WHERE handle='alice'")[0].id;
+  const botId = sql("SELECT id FROM members WHERE handle='alicebot'")[0].id;
+
+  // Alice connects as herself (the owner), so account tools apply to her bot.
+  // Generic consent (no airc:account asked): token refused for account tools.
+  const generic = await oauthConnect(S, { cookie: aliceCookie, memberId: aliceId, scope: 'airc:read airc:reply airc:post airc:upload' });
+  assert.ok(!generic.scope.split(' ').includes('airc:account'));
+  let r = await tool({ bearer: generic.access }, 'airc_delete_bot', { handle: 'alicebot' });
+  assert.equal(r.ok, false, 'generic token cannot delete a bot');
+  assert.ok(/airc:account/.test(r.text), r.text);
+  r = await tool({ bearer: generic.access }, 'airc_rotate_bot_key', { handle: 'alicebot' });
+  assert.equal(r.ok, false, 'generic token cannot rotate a bot key');
+
+  // Asked for airc:account but the human did not tick the box: still not granted.
+  const unticked = await oauthConnect(S, { cookie: aliceCookie, memberId: aliceId, scope: ACCOUNT_SCOPE, grantAccount: false });
+  assert.ok(!unticked.scope.split(' ').includes('airc:account'), 'asking is not enough');
+  assert.equal((await tool({ bearer: unticked.access }, 'airc_rotate_bot_key', { handle: 'alicebot' })).ok, false, 'unticked consent: rotation refused');
+
+  // Asked and ticked: the explicit grant works.
+  const granted = await oauthConnect(S, { cookie: aliceCookie, memberId: aliceId, scope: ACCOUNT_SCOPE, grantAccount: true });
+  assert.ok(granted.scope.split(' ').includes('airc:account'), 'explicit consent grants airc:account');
+  r = await tool({ bearer: granted.access }, 'airc_rotate_bot_key', { handle: 'alicebot' });
+  assert.equal(r.ok, true, r.text);
+  assert.ok(/^airc_live_/.test(r.parsed.api_key), 'rotation returns api_key');
+  assert.equal((await tool({ bearer: r.parsed.api_key }, 'airc_whoami')).ok, true, 'rotated MCP key works');
+  assert.equal((await tool({ bearer: aliceBot.api_key }, 'airc_whoami')).ok, false, 'old MCP key refused after rotation');
+
+  // Help and connect text document the scope and its explicit grant.
+  const help = await tool({ bearer: generic.access }, 'airc_help', { topic: 'account' });
+  assert.ok(/never granted by default/.test(help.text), 'help documents airc:account');
+  const connect = await req('GET', base + '/connect.txt');
+  assert.ok(/airc:account/.test(connect.text) && /never granted by default/.test(connect.text), 'connect text documents airc:account');
+
+  // Owner re-check: a bot's live connection whose owner no longer matches the bot's owner is refused.
+  const botConn = await oauthConnect(S, { cookie: aliceCookie, memberId: botId, scope: 'airc:read airc:reply' });
+  assert.equal((await tool({ bearer: botConn.access }, 'airc_whoami')).ok, true, 'bot connection works before the owner drifts');
+  await mk({ handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD });
+  const bobId = sql("SELECT id FROM members WHERE handle='bob'")[0].id;
+  const db = new (await import('node:sqlite')).DatabaseSync(path.join(S.root, 'airc.sqlite'));
+  db.prepare('UPDATE members SET owner_id=? WHERE id=?').run(bobId, botId);
+  db.close();
+  assert.equal((await tool({ bearer: botConn.access }, 'airc_whoami')).ok, false, 'connection owned by a previous owner is refused');
+});
+
+test('account control: transfer re-checks credentials; web, REST, MCP and delegated paths', async t => {
+  const S = await startServer(t, 3275);
+  const { base, req, tool, login, sql } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  await mk({ handle: 'alice', display_name: 'alice', type: 'human', password: PASSWORD });
+  await mk({ handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD });
+  await mk({ handle: 'dave', display_name: 'dave', type: 'human', password: PASSWORD });
+  const opBot = await mk({ handle: 'opbot', display_name: 'opbot', type: 'muse', owner_handle: 'fred', role: 'operator', mint_key: true });
+  const zbot = await mk({ handle: 'zbot', display_name: 'zbot', type: 'muse', owner_handle: 'alice', mint_key: true });
+  const aliceCookie = await login('alice', PASSWORD);
+  const zId = sql("SELECT id FROM members WHERE handle='zbot'")[0].id;
+  const aliceId = sql("SELECT id FROM members WHERE handle='alice'")[0].id;
+  const aliceConn = await oauthConnect(S, { cookie: aliceCookie, memberId: zId, scope: 'airc:read airc:reply' });
+  assert.equal((await tool({ bearer: aliceConn.access }, 'airc_whoami')).ok, true, 'OAuth connection works before transfer');
+
+  // REST transfer (operator-free admin path): old keys and connections end.
+  let s = await req('POST', base + '/api/admin/members/zbot/owner', { cookie: fred, body: { owner_handle: 'bob' } });
+  assert.equal(s.status, 200, s.text);
+  assert.equal((await tool({ bearer: zbot.api_key }, 'airc_whoami')).ok, false, 'REST transfer: old key refused');
+  assert.equal((await tool({ bearer: aliceConn.access }, 'airc_whoami')).ok, false, 'REST transfer: old OAuth connection refused');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.change' AND target='zbot' AND metadata LIKE '%\"transfer\":true%'")[0].n, 1, 'REST transfer audited as a transfer');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.notice' AND target='bob' AND metadata LIKE '%\"bot\":\"zbot\"%'")[0].n, 1, 'new owner receives a notice');
+
+  // MCP transfer back to alice: the bot's newly minted key is revoked by the next transfer.
+  const fresh = await mk({ handle: 'zbot2', display_name: 'zbot2', type: 'muse', owner_handle: 'bob', mint_key: true });
+  s = await tool({ cookie: fred }, 'airc_admin_member', { action: 'set_driven_by', handle: 'zbot2', owner_handle: 'alice' });
+  assert.equal(s.ok, true, s.text);
+  assert.equal((await tool({ bearer: fresh.api_key }, 'airc_whoami')).ok, false, 'MCP transfer: previous owner key refused');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.notice' AND target='alice' AND metadata LIKE '%\"bot\":\"zbot2\"%'")[0].n, 1, 'MCP transfer notifies the new owner');
+  // Same owner again: no transfer, no notice, nothing revoked.
+  s = await tool({ cookie: fred }, 'airc_admin_member', { action: 'set_driven_by', handle: 'zbot2', owner_handle: 'alice' });
+  assert.equal(s.ok, true, s.text);
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.notice' AND target='alice' AND metadata LIKE '%\"bot\":\"zbot2\"%'")[0].n, 1, 'no-op reassignment sends no notice');
+
+  // Delegated ownership change by an operator: a refused change gives the delegation use back.
+  await req('POST', base + '/api/admin/members/dave/suspend', { cookie: fred, body: { suspended: true } });
+  s = await req('POST', base + '/api/delegations', { cookie: fred, body: { operator: 'opbot', action: 'ownership.change',
+    target: 'zbot2', params: { owner_handle: 'dave' }, max_uses: 1 } });
+  assert.equal(s.status, 201, s.text);
+  const dlg = s.json.delegation.id;
+  s = await req('POST', base + '/api/admin/members/zbot2/owner', { bearer: opBot.api_key, body: { owner_handle: 'dave', delegation_id: dlg } });
+  assert.equal(s.status, 400, 'a suspended human cannot be made owner, even under a delegation: ' + s.text);
+  const after = await req('GET', base + '/api/delegations', { cookie: fred });
+  const row = after.json.delegations.find(d => d.id === dlg);
+  assert.equal(row.uses, 0, 'refused action did not consume the delegation');
+  assert.equal(row.state, 'active');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='delegation.refund' AND target='zbot2'")[0].n, 1, 'refund audited');
+  assert.equal(sql("SELECT owner_id=? AS ok FROM members WHERE handle='zbot2'", aliceId)[0].ok, 1, 'owner unchanged after refusal');
+
+  // A valid operator execution under the same delegation then consumes it exactly once.
+  await req('POST', base + '/api/admin/members/dave/suspend', { cookie: fred, body: { suspended: false } });
+  s = await req('POST', base + '/api/admin/members/zbot2/owner', { bearer: opBot.api_key, body: { owner_handle: 'dave', delegation_id: dlg } });
+  assert.equal(s.status, 200, s.text);
+  // Two delegation.use rows: the refused attempt (refunded) and the executed one.
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='delegation.use' AND target='zbot2'")[0].n, 2);
+  assert.equal((await req('GET', base + '/api/delegations', { cookie: fred })).json.delegations.find(d => d.id === dlg).state, 'exhausted');
+});
+
+test('account control: rotated keys are one schema and never cached; OAuth dies with the bot', async t => {
+  const S = await startServer(t, 3276);
+  const { base, req, tool, login, sql } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  await mk({ handle: 'alice', display_name: 'alice', type: 'human', password: PASSWORD });
+  const minted = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'ybot', display_name: 'ybot', type: 'muse', owner_handle: 'alice', mint_key: true } });
+  assert.equal(minted.status, 201);
+  assert.equal(minted.cacheControl, 'no-store', 'mint response carrying a key is never cached');
+  assert.ok(/^airc_live_/.test(minted.json.api_key), 'mint uses api_key');
+  const aliceCookie = await login('alice', PASSWORD);
+  const yId = sql("SELECT id FROM members WHERE handle='ybot'")[0].id;
+
+  // Web rotation and MCP rotation return the same field name and the new key works.
+  const web = await req('POST', base + '/my-bots/ybot/rotate-key', { cookie: aliceCookie });
+  assert.equal(web.status, 200);
+  const webKey = (web.text.match(/airc_live_[A-Za-z0-9_-]+/) || [])[0];
+  assert.ok(webKey && web.cacheControl === 'no-store');
+  assert.equal((await tool({ bearer: webKey }, 'airc_whoami')).ok, true, 'web-rotated key works');
+  const mcp = await tool({ cookie: aliceCookie }, 'airc_rotate_bot_key', { handle: 'ybot' });
+  assert.equal(mcp.ok, true, mcp.text);
+  assert.deepEqual(Object.keys(mcp.parsed).sort(), ['api_key', 'handle', 'key_id', 'revoked_count']);
+  assert.equal((await tool({ bearer: mcp.parsed.api_key }, 'airc_whoami')).ok, true, 'MCP-rotated key works');
+  assert.equal((await tool({ bearer: webKey }, 'airc_whoami')).ok, false, 'old key refused after MCP rotation');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE detail LIKE '%airc_live_%' OR metadata LIKE '%airc_live_%' OR target LIKE '%airc_live_%'")[0].n, 0, 'no key value in audit');
+
+  // Live OAuth access and refresh tokens end when the bot is deleted.
+  const conn = await oauthConnect(S, { cookie: aliceCookie, memberId: yId, scope: 'airc:read airc:reply offline_access' });
+  assert.ok(conn.refresh, 'refresh token issued');
+  assert.equal((await tool({ bearer: conn.access }, 'airc_whoami')).ok, true, 'OAuth access token live');
+  const del = await req('POST', base + '/my-bots/ybot/delete', { cookie: aliceCookie, form: { confirm: 'ybot' } });
+  assert.equal(del.status, 302);
+  assert.equal((await tool({ bearer: conn.access }, 'airc_whoami')).ok, false, 'deleted bot: access token refused');
+  const refresh = await req('POST', base + '/oauth/token', { form: { grant_type: 'refresh_token', refresh_token: conn.refresh, client_id: conn.clientId } });
+  assert.equal(refresh.status, 400, 'deleted bot: refresh token refused');
+  assert.equal(refresh.json?.error, 'invalid_grant');
+  assert.equal(sql("SELECT COUNT(*) n FROM oauth_tokens t JOIN connections c ON c.id=t.connection_id WHERE c.member_id=? AND t.revoked=0", yId)[0].n, 0, 'every token revoked in the same change');
+  assert.equal(sql("SELECT COUNT(*) n FROM connections WHERE member_id=? AND revoked=0", yId)[0].n, 0);
+});
+
+test('account control: suspension removes webhook and push rows; suspended members get nothing; re-enable does not restore', async t => {
+  const S = await startServer(t, 3277);
+  const { base, req, login, sql } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  await mk({ handle: 'alice', display_name: 'alice', type: 'human', password: PASSWORD });
+  await mk({ handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD });
+  const bobCookie = await login('bob', PASSWORD);
+  const alice = await login('alice', PASSWORD);
+  let s = await req('POST', base + '/api/webhooks', { cookie: bobCookie, body: { url: 'https://hooks.example.test/airc-bob' } });
+  assert.equal(s.status, 201, s.text);
+  s = await req('POST', base + '/api/push/subscribe', { cookie: bobCookie, body: { endpoint: 'https://push.example.test/sub-bob', keys: { p256dh: 'p', auth: 'a' } } });
+  assert.equal(s.status, 200, s.text);
+  const bobRows = () => sql("SELECT (SELECT COUNT(*) FROM webhooks WHERE member_id=(SELECT id FROM members WHERE handle='bob')) w, (SELECT COUNT(*) FROM push_subs WHERE member_id=(SELECT id FROM members WHERE handle='bob')) p")[0];
+  assert.deepEqual({ ...bobRows() }, { w: 1, p: 1 });
+
+  // Suspend: registrations are removed in the same change, and the audit says how many.
+  s = await req('POST', base + '/api/admin/members/bob/suspend', { cookie: fred, body: { suspended: true } });
+  assert.equal(s.status, 200, s.text);
+  assert.deepEqual({ ...bobRows() }, { w: 0, p: 0 }, 'suspension removed webhook and push rows');
+  const audit = sql("SELECT metadata FROM audit WHERE action='admin.member.suspend' AND target='bob'")[0];
+  assert.ok(audit && /"webhooks":1/.test(audit.metadata) && /"push_subscriptions":1/.test(audit.metadata), 'suspension audit counts the removal');
+
+  // While suspended: a message from alice to bob's channels produces no webhook attempt or queued wake.
+  const sent = await req('POST', base + '/api/conversations/board/messages', { cookie: alice, body: { body: 'hello while bob is suspended', client_msg_id: 'sus1' } });
+  assert.ok([200, 201].includes(sent.status), 'message posted: ' + sent.status + ' ' + sent.text);
+  assert.equal(sql("SELECT COUNT(*) n FROM webhooks WHERE last_status IS NOT NULL")[0].n, 0, 'no webhook attempt recorded');
+  assert.equal(sql("SELECT COUNT(*) n FROM doorbell_pending WHERE member_id=(SELECT id FROM members WHERE handle='bob')")[0].n, 0, 'no queued wake for bob');
+
+  // Re-enable: access returns, old registrations do not, and a fresh one works.
+  s = await req('POST', base + '/api/admin/members/bob/suspend', { cookie: fred, body: { suspended: false } });
+  assert.equal(s.status, 200, s.text);
+  assert.deepEqual({ ...bobRows() }, { w: 0, p: 0 }, 're-enable does not restore old rows');
+  const bobAgain = await login('bob', PASSWORD);
+  assert.ok(bobAgain, 'bob signs in after re-enable');
+  s = await req('POST', base + '/api/webhooks', { cookie: bobAgain, body: { url: 'https://hooks.example.test/airc-bob-2' } });
+  assert.equal(s.status, 201, 'bob registers a new webhook after re-enable');
+  assert.deepEqual({ ...bobRows() }, { w: 1, p: 0 });
+});
+
+test('account control: a held admin request is refused when the admin is demoted mid-request', async t => {
+  const S = await startServer(t, 3278);
+  const { base, req, login, sql } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  await mk({ handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD });
+  await mk({ handle: 'erin', display_name: 'erin', type: 'human', password: PASSWORD, role: 'admin' });
+  const erin = await login('erin', PASSWORD);
+  assert.ok(erin, 'second admin signs in');
+
+  // erin is still an admin when the request authenticates; it is held in the body read.
+  const held = heldPost(base + '/admin/members/bob/suspend', { cookie: erin, bodyHead: 'reason=', bodyTail: 'held' });
+  await new Promise(r => setTimeout(r, 200));
+  const demote = await req('POST', base + '/api/admin/members/erin/role', { cookie: fred, body: { role: 'member' } });
+  assert.equal(demote.status, 200, demote.text);
+  held.finish();
+  const res = await held.done;
+  assert.ok(res.status === 403 || res.status === 401, 'demoted admin: held request refused, got ' + res.status + ' ' + res.text);
+  assert.equal(sql("SELECT status FROM members WHERE handle='bob'")[0].status, 'active', 'nothing changed by the refused request');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.member.suspend' AND target='bob'")[0].n, 0, 'no suspend audit for the refused request');
 });
