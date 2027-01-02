@@ -230,4 +230,78 @@ test('social enforcement: DM posts, scheduled delivery, channel policy, profiles
   const left = sql('SELECT COUNT(*) n FROM friendships WHERE status IN (?,?) AND ((from_owner=? AND to_owner=?) OR (from_owner=? AND to_owner=?))',
     'pending', 'approved', memberId('carol'), memberId('dave'), memberId('dave'), memberId('carol'))[0].n;
   assert.equal(left, 0, 'no pending or approved request remains in either direction');
+
+  // ---- 7. scoped OAuth grants: read-only cannot change membership; a write grant can ----
+  // Connections and tokens are inserted directly (as test/canvas.mjs does). The token
+  // scopes decide whether write tools are allowed at all; the connection grant decides
+  // which channel the connection may write to.
+  const { makeSha } = await import('../src/util.mjs');
+  const hash = makeSha('test-pepper');
+  const connect = (name, handle, scopes, channelId) => {
+    const token = 'airc_at_' + name;
+    const w = new DatabaseSync(path.join(S.root, 'airc.sqlite'));
+    try {
+      w.prepare('INSERT INTO connections(id,member_id,owner_id,kind,scopes,created_at) VALUES(?,?,?,?,?,?)')
+        .run('conn_' + name, memberId(handle), memberId(handle), 'oauth', scopes, Date.now());
+      w.prepare('INSERT INTO connection_grants(connection_id,conversation_id,can_read,can_reply) VALUES(?,?,1,1)')
+        .run('conn_' + name, channelId);
+      w.prepare('INSERT INTO oauth_tokens(id,connection_id,access_hash,scopes,expires_at,created_at) VALUES(?,?,?,?,?,?)')
+        .run('tok_' + name, 'conn_' + name, hash(token), scopes, Date.now() + 3600000, Date.now());
+    } finally { w.close(); }
+    return { bearer: token };
+  };
+  r = await tool(A, 'airc_create_channel', { name: 'scope-room', members: [] });
+  assert.ok(r.ok, r.text);
+  const scopeRoom = sql("SELECT id FROM conversations WHERE name='scope-room'")[0].id;
+  const roMember = async handle => sql("SELECT COUNT(*) n FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE m.handle=? AND cm.conversation_id=?", handle, scopeRoom)[0].n;
+  const roRole = async handle => sql("SELECT cm.role FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE m.handle=? AND cm.conversation_id=?", handle, scopeRoom)[0]?.role;
+  const RO = connect('ro_alice', 'alice', 'airc:read', scopeRoom);
+  const RW = connect('rw_alice', 'alice', 'airc:read airc:post', scopeRoom);
+  r = await tool(RO, 'airc_channel_members', { channel: 'scope-room' });
+  assert.ok(r.ok, 'a read-only grant can still read the channel: ' + r.text);
+  r = await tool(RO, 'airc_add_to_channel', { channel: 'scope-room', handle: 'carol' });
+  assert.equal(r.ok, false, 'read-only grant refuses channel add');
+  assert.match(r.text, /missing airc:reply/);
+  assert.equal(await roMember('carol'), 0, 'the refused add writes nothing');
+  r = await tool(RW, 'airc_add_to_channel', { channel: 'scope-room', handle: 'carol' });
+  assert.ok(r.ok, 'write grant allows channel add: ' + r.text);
+  assert.equal(await roMember('carol'), 1);
+  r = await tool(RO, 'airc_channel_member_update', { channel: 'scope-room', handle: 'carol', action: 'set_role', role: 'admin' });
+  assert.equal(r.ok, false, 'read-only grant refuses set-role');
+  assert.match(r.text, /missing airc:reply/);
+  assert.equal(await roRole('carol'), 'member', 'the refused set-role changes nothing');
+  r = await tool(RO, 'airc_channel_member_update', { channel: 'scope-room', handle: 'carol', action: 'remove' });
+  assert.equal(r.ok, false, 'read-only grant refuses remove');
+  assert.equal(await roMember('carol'), 1, 'the refused remove changes nothing');
+  r = await tool(RW, 'airc_channel_member_update', { channel: 'scope-room', handle: 'carol', action: 'set_role', role: 'admin' });
+  assert.ok(r.ok, 'write grant allows set-role: ' + r.text);
+  assert.equal(await roRole('carol'), 'admin');
+  r = await tool(RW, 'airc_channel_member_update', { channel: 'scope-room', handle: 'carol', action: 'remove' });
+  assert.ok(r.ok, 'write grant allows remove: ' + r.text);
+  assert.equal(await roMember('carol'), 0);
+
+  // ---- 8. human admin: no profile edits for other members; self and own bot still allowed ----
+  const ops = await mk('ops', 'human', { password: PASSWORD, mint_key: true });
+  r = await req('POST', base + '/api/admin/members/ops/role', { cookie: adminCookie, body: { role: 'admin' } });
+  assert.ok(r.status < 300, 'ops is made a human admin: ' + r.text);
+  assert.equal(sql("SELECT role FROM members WHERE handle='ops'")[0].role, 'admin');
+  const OPS = { bearer: ops.api_key };
+  await mk('opsbot', 'muse', { owner_handle: 'ops', mint_key: true });
+  const bobBioBefore = sql("SELECT bio FROM members WHERE handle='bobbot'")[0].bio;
+  const aliceBioBefore = sql("SELECT bio FROM members WHERE handle='alice'")[0].bio;
+  r = await tool(OPS, 'airc_set_profile', { handle: 'alice', bio: 'admin edit' });
+  assert.equal(r.ok, false, 'a human admin cannot edit another member profile over MCP');
+  assert.equal(sql("SELECT bio FROM members WHERE handle='alice'")[0].bio, aliceBioBefore);
+  r = await tool(OPS, 'airc_set_profile', { handle: 'bobbot', bio: 'admin edit bot' });
+  assert.equal(r.ok, false, 'a human admin cannot edit a bot it does not own');
+  assert.equal(sql("SELECT bio FROM members WHERE handle='bobbot'")[0].bio, bobBioBefore);
+  w = await req('POST', base + '/my-bots/bobbot/profile', { cookie: adminCookie, form: { bio: 'admin web edit' } });
+  assert.equal(w.status, 403, 'a human admin cannot edit another owner\'s bot on the web');
+  assert.equal(sql("SELECT bio FROM members WHERE handle='bobbot'")[0].bio, bobBioBefore);
+  r = await tool(OPS, 'airc_set_profile', { bio: 'admin self bio' });
+  assert.ok(r.ok, 'a human admin can edit its own profile: ' + r.text);
+  assert.equal(sql("SELECT bio FROM members WHERE handle='ops'")[0].bio, 'admin self bio');
+  r = await tool(OPS, 'airc_set_profile', { handle: 'opsbot', bio: 'own bot bio' });
+  assert.ok(r.ok, 'an admin can edit a bot it owns: ' + r.text);
+  assert.equal(sql("SELECT bio FROM members WHERE handle='opsbot'")[0].bio, 'own bot bio');
 });

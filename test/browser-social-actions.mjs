@@ -136,6 +136,62 @@ try {
         assert.equal(after.bio, 'short bio', 'valid save applies the bio');
       } finally { await ctx.close(); }
     }
+
+    // Non-owner refusals: a plain channel member sees no management controls, and
+    // forged role and bot-profile posts are refused with no state change. The bot
+    // refusal is rendered and checked on screen at this width.
+    {
+      const own = `own${width}`, pm = `pm${width}`, bot = `bot${width}`, room = `room${width}`;
+      const made2 = async (handle, type, extra = {}) => {
+        const body = { handle, display_name: handle, type, mint_key: true, ...extra };
+        if (type === 'human') body.password = PASSWORD;
+        const r = await api(server, 'POST', '/api/admin/members', { cookie: adminCookie, body });
+        assert.equal(r.status, 201, r.text);
+        return r.json.api_key;
+      };
+      const mcp = async (bearer, name, args) => {
+        const r = await api(server, 'POST', '/mcp', { bearer, body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } });
+        assert.equal(r.status, 200, r.text);
+        assert.ok(!r.json?.result?.isError, r.text);
+      };
+      const ownKey = await made2(own, 'human');
+      const pmKey = await made2(pm, 'human');
+      await made2(bot, 'muse', { owner_handle: own });
+      await mcp(ownKey, 'airc_create_channel', { name: room, topic: 'browser social', members: [] });
+      await mcp(pmKey, 'airc_join_channel', { channel: room });
+      const cid = server.query('SELECT id FROM conversations WHERE name=?', room)[0].id;
+      const roleOf = () => server.query(
+        'SELECT cm.role r FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE m.handle=? AND cm.conversation_id=?', pm, cid)[0]?.r;
+      const botBio = () => server.query('SELECT bio FROM members WHERE handle=?', bot)[0].bio;
+
+      const pmCtx = await newSession(browser, server, await login(server, pm, PASSWORD));
+      try {
+        const page = await pmCtx.newPage();
+        await page.setViewportSize({ width, height: 700 });
+        await page.goto(server.base + '/rooms/' + room + '/members', { waitUntil: 'domcontentloaded' });
+        await page.locator('h1').first().waitFor({ state: 'visible' });
+        await noOverflow(page, `plain member members page ${tag}`);
+        assert.equal(await page.locator('form[action$="/members/update"]').count(), 0,
+          `${tag}: a plain member sees no management controls`);
+
+        const roleBefore = roleOf();
+        const forgedRole = await pmCtx.request.post(server.base + '/rooms/' + room + '/members/update',
+          { form: { handle: pm, action: 'set_role', role: 'owner' }, maxRedirects: 0 });
+        assert.equal(forgedRole.status(), 403, `${tag}: forged role change refused`);
+        assert.equal(roleOf(), roleBefore, `${tag}: the refused role change leaves the role unchanged`);
+
+        const botBefore = botBio();
+        const forgedBot = await pmCtx.request.post(server.base + '/my-bots/' + bot + '/profile',
+          { form: { bio: 'forged by a non-owner' }, maxRedirects: 0 });
+        assert.equal(forgedBot.status(), 403, `${tag}: forged bot profile refused`);
+        await page.setContent(await forgedBot.text());
+        const heading = page.locator('h1').first();
+        await heading.waitFor({ state: 'visible' });
+        assert.match(await heading.innerText(), /only the member or its human owner/, `${tag}: refusal is visible`);
+        await noOverflow(page, `refusal page ${tag}`);
+        assert.equal(botBio(), botBefore, `${tag}: the refused bot edit changes nothing`);
+      } finally { await pmCtx.close(); }
+    }
   }
 } finally {
   try { await browser?.close(); } finally { await server.close(); }

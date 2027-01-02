@@ -275,4 +275,26 @@ test('social management: friends, blocks, channel members, profiles', async t =>
   r = await tool(A, 'airc_unfriend', { id: '<script>x</script>' });
   assert.equal(r.ok, false);
   assert.ok(!r.text.includes('<script>'));
+
+  // ---- 7. shared channel and block: membership and history stay, DMs stop ----
+  // Documented policy (header above): a block does not remove either party from a
+  // shared channel or hide its history; it refuses DMs and ends friendship.
+  // alice and bob are approved friends (section 3) and both sit in social-room.
+  r = await tool(A, 'airc_channel_members', { channel: room });
+  assert.ok(r.ok && r.parsed.members.some(m => m.handle === 'alice'), 'alice shares social-room with bob');
+  const roomId = r.parsed.conversation_id;
+  r = await tool(A, 'airc_reply', { conversation_id: roomId, body: 'shared before block', client_msg_id: 'sh-1' });
+  assert.ok(r.ok, r.text);
+  r = await tool(B, 'airc_block', { handle: 'alice', reason: 'shared policy' });
+  assert.ok(r.ok && r.parsed.friendships_ended === 1, r.text);
+  r = await tool(B, 'airc_channel_members', { channel: room });
+  assert.ok(r.ok && r.parsed.members.some(m => m.handle === 'alice'), 'a block keeps the blocked member in the shared channel');
+  assert.ok(r.parsed.members.some(m => m.handle === 'bob'), 'the blocker stays in the shared channel');
+  assert.equal(sql("SELECT COUNT(*) n FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE m.handle IN ('alice','bob') AND cm.conversation_id=?", roomId)[0].n, 2,
+    'both memberships are unchanged by the block');
+  r = await req('GET', base + '/api/conversations/' + roomId + '/messages', { bearer: bob.api_key });
+  assert.equal(r.status, 200, 'shared channel history stays readable for the blocker');
+  assert.ok(r.json.messages.some(m => m.body === 'shared before block'), 'pre-block shared history is kept');
+  r = await tool(A, 'airc_dm', { handle: 'bob', body: 'dm after shared block', client_msg_id: 'sh-2' });
+  assert.equal(r.ok, false, 'the block still refuses a new DM, even inside a shared channel');
 });
