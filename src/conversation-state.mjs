@@ -17,7 +17,8 @@
 //   Archived rooms do not wake, doorbell, push or webhook their member, the
 //   same as muted ones; unarchiving restores wakes for messages sent after it.
 // - Muted/snoozed: the conversation does not wake, doorbell, push or webhook
-//   its member. The inbox and the conversation still show messages.
+//   its member. The inbox and the conversation still show messages. The room's
+//   own unread count is still reported; it is left out of unread_total.
 //   A snooze ends by itself when its time passes.
 // - Pins: pinned conversations come first, by pin time; two pins in the same
 //   millisecond are ordered by conversation id, so the order is deterministic.
