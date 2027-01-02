@@ -301,7 +301,7 @@ function sessionsSection(sessions) {
 // the member, human admin, or an operator renaming itself / a non-human
 // member of its own owner. An operator renaming anyone else executes only
 // against a recorded member.rename delegation, else returns a proposal.
-function performRename(auth, target, input = {}) {
+function performRename(auth, target, input = {}, { authorize = null } = {}) {
   if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
   if (target.status !== 'active') throw Object.assign(new Error('member is not active'), { status: 409 });
   const normalized = normalizeRename(input, target);
@@ -344,7 +344,7 @@ function performRename(auth, target, input = {}) {
   const actor = auth.member.handle;
   let result;
   try { result = renameMember(db, { targetId: target.id,
-    display_name: bound.display_name, handle: bound.new_handle, now,
+    display_name: bound.display_name, handle: bound.new_handle, now, authorize,
     audit: (previous, next) => audit(actor, 'member.rename',
       `${previous.display_name} (@${previous.handle}) -> ${next.display_name} (@${next.handle})`,
       { target: next.handle, metadata: { previous, next,
@@ -354,6 +354,35 @@ function performRename(auth, target, input = {}) {
     previous: result.previous,
     ...(delegation ? { delegation_id: delegation.id } : {}),
     note: 'credentials, connections, conversations, friendships and doorbell preserved; old handle stays reserved; update watcher/mention references to the new handle' };
+}
+// My Bots is owner-only. Every check returns the same refusal for unknown,
+// deleted, human, foreign and suspended targets (no existence leak). Called at
+// request time and again inside the write transaction, so a transfer or
+// suspension that lands while the form body is read is seen by the final write.
+function freshOwnedBot(ownerId, botId) {
+  const owner = ownerId ? memberById(ownerId) : null;
+  const bot = botId ? memberById(botId) : null;
+  if (!owner || owner.type !== 'human' || owner.status !== 'active'
+    || !bot || bot.type === 'human' || bot.status !== 'active' || bot.owner_id !== owner.id)
+    throw Object.assign(new Error('Not one of your bots'), { status: 403 });
+  return bot;
+}
+// Web bot profile: one IMMEDIATE transaction that re-checks ownership, then writes.
+function writeOwnedBotProfile(auth, handle, fields) {
+  const profileError = profileFieldError(fields);
+  if (profileError) throw Object.assign(new Error(profileError), { status: 400 });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db.prepare('SELECT id FROM members WHERE handle=?').get(String(handle).toLowerCase());
+    const target = freshOwnedBot(auth.member.id, row?.id);
+    db.prepare('UPDATE members SET bio=?, capabilities=? WHERE id=?').run(
+      String(fields.bio ?? '').slice(0, 500), String(fields.capabilities ?? '').slice(0, 500), target.id);
+    audit(auth.member.handle, 'profile.update', target.handle);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
 }
 // Explicit read with exceptional-access delegation fallback. Participating
 // reads never consume a delegation; connection grants are never bypassed.
@@ -3559,7 +3588,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
       const f = await readForm(req);
       const handle = decodeURIComponent(myBotProfile[1]);
-      try { await callTool(auth, 'airc_set_profile', { handle, bio: f.bio ?? '', capabilities: f.capabilities ?? '' }); }
+      try { writeOwnedBotProfile(auth, handle, f); }
       catch (e) { return send(res, e.status || 400, page('Bot profile', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back</a></p>'), 'text/html', NO_STORE); }
       res.writeHead(302, { location: '/airc/my-bots' }); return res.end();
     }
@@ -3568,9 +3597,12 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (!auth || auth.via !== 'session') return send(res, 401, { error: 'login required' });
       const f = await readForm(req);
       try {
-        const target = db.prepare('SELECT * FROM members WHERE handle=?')
+        // Owner-only: the target must be this human's active bot now, and the
+        // same check runs again inside the rename transaction.
+        const row = db.prepare('SELECT id FROM members WHERE handle=?')
           .get(decodeURIComponent(myBotRename[1]).toLowerCase());
-        performRename(auth, target, f);
+        const target = freshOwnedBot(auth.member.id, row?.id);
+        performRename(auth, target, f, { authorize: t => freshOwnedBot(auth.member.id, t.id) });
       } catch (e) {
         return send(res, e.status || 400, page('Rename bot',
           '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back</a></p>'), 'text/html', NO_STORE);

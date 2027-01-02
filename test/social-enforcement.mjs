@@ -280,6 +280,61 @@ test('social enforcement: DM posts, scheduled delivery, channel policy, profiles
   assert.ok(r.ok, 'write grant allows remove: ' + r.text);
   assert.equal(await roMember('carol'), 0);
 
+  // ---- 7b. per-channel grant containment: a post scope and a write grant elsewhere do not widen ----
+  // The token has airc:read + airc:post (passes the global write-scope gate), holds can_reply=0 on
+  // scope-room, and a separate room it may write. Only the per-channel grant can refuse here.
+  const connectWith = (name, handle, scopes, grants) => {
+    const token = 'airc_at_' + name;
+    const w = new DatabaseSync(path.join(S.root, 'airc.sqlite'));
+    try {
+      w.prepare('INSERT INTO connections(id,member_id,owner_id,kind,scopes,created_at) VALUES(?,?,?,?,?,?)')
+        .run('conn_' + name, memberId(handle), memberId(handle), 'oauth', scopes, Date.now());
+      for (const g of grants)
+        w.prepare('INSERT INTO connection_grants(connection_id,conversation_id,can_read,can_reply) VALUES(?,?,?,?)')
+          .run('conn_' + name, g.channelId, g.can_read, g.can_reply);
+      w.prepare('INSERT INTO oauth_tokens(id,connection_id,access_hash,scopes,expires_at,created_at) VALUES(?,?,?,?,?,?)')
+        .run('tok_' + name, 'conn_' + name, hash(token), scopes, Date.now() + 3600000, Date.now());
+    } finally { w.close(); }
+    return { bearer: token };
+  };
+  r = await tool(A, 'airc_create_channel', { name: 'other-room', members: [] });
+  assert.ok(r.ok, r.text);
+  const otherRoom = sql("SELECT id FROM conversations WHERE name='other-room'")[0].id;
+  const MIX = connectWith('mix_alice', 'alice', 'airc:read airc:post', [
+    { channelId: scopeRoom, can_read: 1, can_reply: 0 },
+    { channelId: otherRoom, can_read: 1, can_reply: 1 }]);
+  const UNGRANTED = connectWith('nogrant_alice', 'alice', 'airc:read airc:post', [
+    { channelId: otherRoom, can_read: 1, can_reply: 1 }]);
+  r = await tool(RW, 'airc_add_to_channel', { channel: 'scope-room', handle: 'carol' });
+  assert.ok(r.ok, 'setup: write grant re-adds carol: ' + r.text);
+  const roleBefore = await roRole('carol');
+  const membersBefore = sql('SELECT COUNT(*) n FROM conversation_members WHERE conversation_id=?', scopeRoom)[0].n;
+  for (const [who, args] of [
+    [MIX, { channel: 'scope-room', handle: 'carol', action: 'set_role', role: 'admin' }],
+    [MIX, { channel: 'scope-room', handle: 'carol', action: 'remove' }],
+    [MIX, { channel: 'scope-room', handle: 'carol', action: 'set_role', role: 'owner' }],
+  ]) {
+    r = await tool(who, 'airc_channel_member_update', args);
+    assert.equal(r.ok, false, 'a can_reply=0 grant refuses ' + args.action + ': ' + r.text);
+    assert.doesNotMatch(r.text, /missing airc:/, 'the refusal is the per-channel grant, not the scope gate');
+  }
+  assert.equal(await roRole('carol'), roleBefore, 'refused role changes leave the role unchanged');
+  assert.equal(await roMember('carol'), 1, 'refused remove leaves the member in place');
+  assert.equal(sql('SELECT COUNT(*) n FROM conversation_members WHERE conversation_id=?', scopeRoom)[0].n, membersBefore);
+  r = await tool(MIX, 'airc_add_to_channel', { channel: 'scope-room', handle: 'bob' });
+  assert.equal(r.ok, false, 'a can_reply=0 grant refuses add to the granted-read-only room');
+  assert.equal(sql('SELECT COUNT(*) n FROM conversation_members WHERE conversation_id=?', scopeRoom)[0].n, membersBefore);
+  // Missing and foreignRoom channels get the same refusal as each other and never reveal existence.
+  const missingRoom = await tool(MIX, 'airc_channel_member_update', { channel: 'no-such-room', handle: 'carol', action: 'remove' });
+  const foreignRoom = await tool(UNGRANTED, 'airc_channel_member_update', { channel: 'scope-room', handle: 'carol', action: 'remove' });
+  assert.equal(missingRoom.ok, false);
+  assert.equal(foreignRoom.ok, false);
+  assert.equal(foreignRoom.text, missingRoom.text, 'missing and foreignRoom channels are indistinguishable');
+  assert.equal(await roMember('carol'), 1, 'the foreignRoom/missing forged removes change nothing');
+  // The write grant on the other room still works: containment, not a blanket refusal.
+  r = await tool(MIX, 'airc_add_to_channel', { channel: 'other-room', handle: 'carol' });
+  assert.ok(r.ok, 'the write-granted room still accepts posts/adds: ' + r.text);
+
   // ---- 8. human admin: no profile edits for other members; self and own bot still allowed ----
   const ops = await mk('ops', 'human', { password: PASSWORD, mint_key: true });
   r = await req('POST', base + '/api/admin/members/ops/role', { cookie: adminCookie, body: { role: 'admin' } });

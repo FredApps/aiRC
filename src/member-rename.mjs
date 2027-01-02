@@ -91,12 +91,15 @@ export function handlesForMember(db, member) {
 
 // Execute the rename atomically. `audit` is called inside the transaction
 // with (previous, next) so the audit row lands or rolls back with the change.
-export function renameMember(db, { targetId, display_name, handle, now, audit = null }) {
+export function renameMember(db, { targetId, display_name, handle, now, audit = null, authorize = null }) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const target = db.prepare('SELECT * FROM members WHERE id=?').get(targetId);
     if (!target) throw err('member not found', 404);
     if (target.status !== 'active') throw err('member is not active', 409);
+    // Authority is re-read inside the write transaction (ownership can change
+    // while a request body is being read); a throw here rolls everything back.
+    if (authorize) authorize(target);
     const normalized = normalizeRename({ display_name, new_handle: handle }, target);
     validateRename(db, target, normalized);
     const previous = { handle: target.handle, display_name: target.display_name };
