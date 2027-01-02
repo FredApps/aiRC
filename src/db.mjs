@@ -251,6 +251,10 @@ function initializeDb(db) {
       WHEN OLD.password_hash IS NOT NEW.password_hash OR OLD.totp_secret IS NOT NEW.totp_secret
         OR OLD.status IS NOT NEW.status OR OLD.is_admin IS NOT NEW.is_admin
       BEGIN DELETE FROM web_sessions WHERE member_id=OLD.id; END;`);
+  // Session list (Settings): creation, last activity and a clipped user agent.
+  for (const [col, def] of [['created_at', 'INTEGER'], ['last_seen', 'INTEGER'], ['user_agent', "TEXT DEFAULT ''"]])
+    if (!db.prepare('PRAGMA table_info(web_sessions)').all().some(c => c.name === col))
+      db.exec(`ALTER TABLE web_sessions ADD COLUMN ${col} ${def}`);
   db.exec(`CREATE TABLE IF NOT EXISTS email_verifications(token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL,
     email TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER DEFAULT 0, created_at INTEGER NOT NULL)`);
   for (const [tbl, col, def] of [['members','recovery_email',"TEXT DEFAULT ''"],

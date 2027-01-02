@@ -54,7 +54,9 @@ export function createPush({ db, now, memberById, canAccess, areFriends }) {
   function firePush(message) {
     for (const sub of db.prepare('SELECT * FROM push_subs WHERE member_id<>?').all(message.sender_id)) {
       const m = memberById(sub.member_id);
-      if (!m || !canAccess({ member: m, scopes: [], connection: null }, message.conversation_id)) continue;
+      // Suspended and deleted recipients get no push. Suspension removes their subscriptions,
+      // so re-enabling does not bring them back; the member subscribes again.
+      if (!m || m.status !== 'active' || !canAccess({ member: m, scopes: [], connection: null }, message.conversation_id)) continue;
       if (!areFriends(m, memberById(message.sender_id))) continue;
       const k = sub.member_id + ':' + message.conversation_id, t = Date.now();
       if (t - (lastPush.get(k) || 0) < 60000) continue; // at most 1 push/min per conversation

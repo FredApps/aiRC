@@ -224,6 +224,19 @@ test('shared server reads loaded threads without turns and skips threads unloade
   server.on('upgrade', (req, socket) => {
     assert.equal(req.headers.authorization, undefined);
     t.after(() => socket.destroy());
+    // The bridge tears its connection down when a probe times out; in the silent phase
+    // that can reset unread frames. Only that ECONNRESET in that phase is expected: any
+    // reset during the active phase, or any other socket error, fails the test as an
+    // uncaught exception.
+    // A reset is a teardown reset only in the silent phase, or once the bridge has closed its
+    // side (FIN seen as 'end', or 'close'). A reset on a live socket in the active phase fails.
+    let peerClosed = false;
+    socket.on('end', () => { peerClosed = true; });
+    socket.on('close', () => { peerClosed = true; });
+    socket.on('error', error => {
+      assert.ok(silent || peerClosed, 'unexpected socket error before the silent timeout phase: ' + error.code);
+      assert.equal(error.code, 'ECONNRESET');
+    });
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] +
       '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
