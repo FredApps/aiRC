@@ -7,6 +7,7 @@ import { closeFixture } from './close-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -279,4 +280,111 @@ test('account control: bots, admin member actions, sessions', async t => {
   for (const a of actions) assert.ok(sql('SELECT COUNT(*) n FROM audit WHERE action=?', a)[0].n >= 1, 'audit row for ' + a);
   assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE detail LIKE '%airc_%' OR metadata LIKE '%airc_%' OR target LIKE '%airc_%'")[0].n, 0, 'no key, token or session value in audit rows');
   assert.ok(!S.out().includes(token), 'reset token not logged');
+});
+
+// A form POST whose body is sent in two parts. The server authenticates the
+// request and then waits in its body read; the caller finishes the body later.
+function heldPost(url, { cookie, bodyHead, bodyTail }) {
+  const u = new URL(url);
+  const total = Buffer.byteLength(bodyHead) + Buffer.byteLength(bodyTail);
+  let resolveDone, rejectDone;
+  const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
+  const r = http.request({ host: u.hostname, port: u.port, path: u.pathname, method: 'POST',
+    headers: { cookie, 'content-type': 'application/x-www-form-urlencoded', 'content-length': total } }, res => {
+    let data = ''; res.on('data', c => { data += c; });
+    res.on('end', () => resolveDone({ status: res.statusCode, text: data }));
+  });
+  r.on('error', rejectDone);
+  r.write(bodyHead);
+  return { done, finish: () => r.end(bodyTail) };
+}
+
+test('account control: a held request is re-checked at commit (sign-out, parity, limits)', async t => {
+  const S = await startServer(t, 3272);
+  const { base, req, tool, login, sql } = S;
+  const fred = await login('fred', 'test-admin-password');
+  assert.ok(fred, S.out());
+  let s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+  s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'carol', display_name: 'carol', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+
+  // ---- held request: signed out while waiting in the body read -> refused, nothing changes ----
+  const bobA = await login('bob', PASSWORD, { userAgent: 'Held-A' });
+  assert.ok(bobA);
+  const held = heldPost(base + '/sessions/revoke-others', { cookie: bobA, bodyHead: 'x=', bodyTail: '1' });
+  await new Promise(r => setTimeout(r, 200));
+  s = await req('POST', base + '/admin/members/bob/sign-out', { cookie: fred, form: {} });
+  assert.equal(s.status, 302);
+  const bobC = await login('bob', PASSWORD, { userAgent: 'Fresh-C' });
+  assert.ok(bobC, 'bob can sign in again after the sign-out');
+  held.finish();
+  const heldRes = await held.done;
+  assert.equal(heldRes.status, 401, 'held request from a signed-out session is refused: ' + heldRes.text);
+  assert.equal((await req('GET', base + '/settings', { cookie: bobC })).status, 200, 'the new session survived the stale request');
+
+  // ---- MCP cookie parity: the session behind /mcp is marked and kept ----
+  const c1 = await login('carol', PASSWORD, { userAgent: 'Carol-1' });
+  const c2 = await login('carol', PASSWORD, { userAgent: 'Carol-2' });
+  let r = await tool({ cookie: c2 }, 'airc_sessions');
+  assert.equal(r.ok, true, r.text);
+  const marked = r.parsed.sessions.filter(x => x.current);
+  assert.equal(marked.length, 1, 'MCP marks the cookie session as current');
+  assert.ok(r.parsed.sessions.find(x => x.current && x.user_agent === 'Carol-2'), 'the marked session is the one making the call');
+  r = await tool({ cookie: c2 }, 'airc_revoke_sessions', { others: true });
+  assert.equal(r.ok, true, r.text);
+  assert.equal((await req('GET', base + '/settings', { cookie: c2 })).status, 200, 'MCP "others" keeps the calling cookie session');
+  assert.equal((await req('GET', base + '/settings', { cookie: c1 })).status, 302, 'MCP "others" ends the other cookie session');
+
+  // ---- reset-link limit: 5/hour per actor and target, shared by web, REST and MCP ----
+  const mint = () => req('POST', base + '/api/admin/members/carol/reset-link', { cookie: fred, body: {} });
+  let minted;
+  for (let i = 0; i < 5; i++) {
+    minted = await mint();
+    assert.equal(minted.status, 201, 'reset link ' + (i + 1) + ': ' + minted.text);
+  }
+  assert.equal(minted.cacheControl, 'no-store', 'the reset link response is never cached');
+  const resetToken = (minted.text.match(/airc_reset_[A-Za-z0-9_-]+/) || [])[0];
+  assert.ok(resetToken);
+  assert.equal((await mint()).status, 429, 'sixth REST mint refused');
+  const web = await req('POST', base + '/admin/members/carol/reset-link', { cookie: fred, form: {} });
+  assert.equal(web.status, 429, 'web mint shares the REST limit');
+  r = await tool({ cookie: fred }, 'airc_admin_member', { action: 'reset_link', handle: 'carol' });
+  assert.equal(r.ok, false, 'MCP mint shares the REST limit');
+  assert.ok(/rate limited/.test(r.text));
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='recovery.reset_link_minted' AND target='carol'")[0].n, 5, 'refused mints are not audited as minted');
+
+  // ---- legacy DELETE: one teardown; the pending reset link dies; the row stays deleted ----
+  const del = await req('DELETE', base + '/api/admin/members/carol', { cookie: fred });
+  assert.equal(del.status, 200, del.text);
+  assert.equal(sql("SELECT status FROM members WHERE handle='carol'")[0].status, 'deleted');
+  assert.equal(sql("SELECT COUNT(*) n FROM reset_tokens WHERE member_id=(SELECT id FROM members WHERE handle='carol') AND used=0")[0].n, 0, 'pending reset links invalidated at deletion');
+  const inspect = await req('POST', base + '/api/reset/inspect', { body: { token: resetToken } });
+  assert.equal(inspect.status, 410, 'a deleted account gets no live reset link');
+  s = await req('POST', base + '/api/admin/members/carol/suspend', { cookie: fred, body: { suspended: false } });
+  assert.equal(s.status, 404, 'legacy unsuspend does not resurrect a deleted row');
+  assert.equal(sql("SELECT status FROM members WHERE handle='carol'")[0].status, 'deleted');
+  assert.equal((await req('DELETE', base + '/api/admin/members/carol', { cookie: fred })).status, 404, 'double legacy delete refused');
+  assert.equal(await login('carol', PASSWORD), undefined, 'deleted member cannot sign in');
+});
+
+test('account control: transfer ends the old owner credentials', async t => {
+  const S = await startServer(t, 3273);
+  const { base, req, tool, login, sql } = S;
+  const fred = await login('fred', 'test-admin-password');
+  let s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'alice', display_name: 'alice', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+  s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD } });
+  assert.equal(s.status, 201, s.text);
+  s = await req('POST', base + '/api/admin/members', { cookie: fred, body: { handle: 'zbot', display_name: 'zbot', type: 'muse', owner_handle: 'alice', mint_key: true } });
+  assert.equal(s.status, 201, s.text);
+  const oldKey = s.json.api_key;
+  assert.equal((await tool({ bearer: oldKey }, 'airc_whoami')).ok, true, 'bot key works before transfer');
+  s = await req('POST', base + '/admin/members/zbot/driven-by', { cookie: fred, form: { owner_handle: 'bob' } });
+  assert.equal(s.status, 302, 'admin transfers the bot');
+  assert.equal((await tool({ bearer: oldKey }, 'airc_whoami')).ok, false, 'old owner bot key refused after transfer');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.change' AND target='zbot' AND metadata LIKE '%\"keys_revoked\":1%'")[0].n, 1, 'transfer audited with the revocation count');
+  s = await req('POST', base + '/admin/members/zbot/driven-by', { cookie: fred, form: { owner_handle: 'bob' } });
+  assert.equal(s.status, 302, 'same-owner reassignment is allowed and revokes nothing more');
+  assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.ownership.change' AND target='zbot' AND metadata LIKE '%\"transfer\":false%'")[0].n, 1, 'no-op reassignment recorded as not a transfer');
 });
