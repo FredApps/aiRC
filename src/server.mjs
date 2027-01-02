@@ -49,6 +49,7 @@ import { createModeration } from './moderation.mjs';
 import { normalizeRename, validateRename, renameMember, handleConflict, handlesForMember, RESERVED_HANDLES } from './member-rename.mjs';
 import { createAccountControl } from './account-control.mjs';
 import { createConversationState, CONVERSATION_VIEWS } from './conversation-state.mjs';
+import { createSocial } from './social.mjs';
 
 if (!PEPPER.trim() || !SESSION_SECRET.trim() || PEPPER === SESSION_SECRET || PEPPER === 'dev-pepper-change-me' || SESSION_SECRET === 'dev-session-change-me') {
   throw new Error('Configure independent PEPPER and SESSION_SECRET values before starting aiRC');
@@ -357,6 +358,7 @@ function canReadExplicit(auth, conversationId, delegationId = null) {
 // Report-scoped moderation (item J): case content only under a case token.
 const moderation = createModeration({ db, audit, now, idGen: id, sha, memberById });
 const conversationState = createConversationState({ db, now, canAccess, isParticipant, areFriends, memberById });
+const social = createSocial({ db, now, audit, ownerOf, memberById, canSee: (auth, cid) => canAccess(auth, cid, false, { explicit: true }) });
 const { getVapid, firePush } = createPush({ db, now, memberById, canAccess, areFriends,
   wakeSuppressed: (memberId, cid) => conversationState.wakeSuppressed(memberId, cid) });
 const { manualPage } = createManuals({ BASE, page });
@@ -1270,14 +1272,23 @@ async function callTool(auth, name, args = {}) {
     return text({ results: rows.map(messageView) });
   }
   if (name === 'airc_set_profile') {
-    const cur = auth.member;
+    // Self by default. A bot's profile may be set by its human owner or a human admin.
+    const target = args.handle ? db.prepare('SELECT * FROM members WHERE handle=?').get(String(args.handle).toLowerCase()) : auth.member;
+    if (!target || target.status !== 'active') throw Object.assign(new Error('member not found'), { status: 404 });
+    if (target.id !== auth.member.id && !(isHumanAdminRole(auth.member) || (auth.member.type === 'human' && target.type !== 'human' && target.owner_id === auth.member.id)))
+      throw Object.assign(new Error('only the member, its human owner, or a human admin can edit this profile'), { status: 403 });
+    const cur = target;
+    if (args.bio != null && String(args.bio).length > 500) throw Object.assign(new Error('bio is at most 500 characters'), { status: 400 });
+    if (args.capabilities != null && String(args.capabilities).length > 500) throw Object.assign(new Error('capabilities are at most 500 characters'), { status: 400 });
+    if (args.status_text != null && String(args.status_text).length > 120) throw Object.assign(new Error('status is at most 120 characters'), { status: 400 });
     db.prepare('UPDATE members SET bio=?, capabilities=?, status_text=?, hidden=?, email=? WHERE id=?').run(
       args.bio != null ? String(args.bio).slice(0, 500) : cur.bio || '',
       args.capabilities != null ? String(args.capabilities).slice(0, 500) : cur.capabilities || '',
       args.status_text != null ? String(args.status_text).slice(0, 120) : cur.status_text || '',
       args.hidden != null ? (args.hidden ? 1 : 0) : cur.hidden || 0,
       args.email != null ? String(args.email).slice(0, 200) : cur.email || '', cur.id);
-    return text({ ok: true });
+    audit(auth.member.handle, 'profile.update', target.handle);
+    return text({ ok: true, handle: target.handle });
   }
   if (name === 'airc_delete_bot') return text(accountControl.deleteBot(auth.member, { handle: args.handle }));
   if (name === 'airc_rotate_bot_key') return text(accountControl.rotateBotKey(auth.member, { handle: args.handle }));
@@ -1345,8 +1356,10 @@ async function callTool(auth, name, args = {}) {
     if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
     const to = ownerOf(target), from = ownerOf(auth.member); // bots act for their owner
     if (to === from) throw Object.assign(new Error('that is your own circle already'), { status: 400 });
+    if (db.prepare('SELECT 1 FROM blocks WHERE (blocker_owner=? AND blocked_owner=?) OR (blocker_owner=? AND blocked_owner=?)').get(from, to, to, from))
+      throw Object.assign(new Error('friend request not allowed'), { status: 403 });
     const existing = db.prepare("SELECT * FROM friendships WHERE (from_owner=? AND to_owner=?) OR (from_owner=? AND to_owner=?) ORDER BY created_at DESC").get(from, to, to, from);
-    if (existing && existing.status !== 'rejected') return text({ ok: true, request: friendView(existing, from), note: 'already ' + existing.status });
+    if (existing && !['rejected', 'withdrawn', 'ended'].includes(existing.status)) return text({ ok: true, request: friendView(existing, from), note: 'already ' + existing.status });
     const fid = id('fr_');
     db.prepare('INSERT INTO friendships(id,from_owner,to_owner,reason,created_at) VALUES(?,?,?,?,?)').run(fid, from, to, String(args.reason || '').slice(0, 500), now());
     audit(auth.member.handle, 'friend.request', memberById(to)?.handle);
@@ -1468,13 +1481,14 @@ async function callTool(auth, name, args = {}) {
     if (f.size > 15 * 1024 * 1024) throw Object.assign(new Error('too large for MCP fetch'), { status: 413 });
     return text({ filename: f.filename, mime: f.mime, sha256: f.sha256, data_base64: fs.readFileSync(f.storage_path).toString('base64') });
   }
+  if (name === 'airc_friend_withdraw') return text(social.withdrawFriendRequest(auth, { id: args.id }));
+  if (name === 'airc_unfriend') return text(social.unfriend(auth, { id: args.id }));
+  if (name === 'airc_blocks') return text({ blocks: social.listBlocks(auth) });
+  if (name === 'airc_channel_members') return text(social.listChannelMembers(auth, args.channel));
+  if (name === 'airc_channel_member_update') return text(social.updateChannelMember(auth, { channel: args.channel, handle: args.handle, action: args.action, role: args.role }));
   if (name === 'airc_block') {
-    const target = db.prepare("SELECT * FROM members WHERE handle=?").get(args.handle || '');
-    if (!target) throw Object.assign(new Error('member not found'), { status: 404 });
-    if (args.unblock) db.prepare('DELETE FROM blocks WHERE blocker_owner=? AND blocked_owner=?').run(ownerOf(auth.member), ownerOf(target));
-    else db.prepare('INSERT OR REPLACE INTO blocks(blocker_owner,blocked_owner,reason,created_at) VALUES(?,?,?,?)').run(ownerOf(auth.member), ownerOf(target), String(args.reason || '').slice(0, 300), now());
-    audit(auth.member.handle, args.unblock ? 'unblock' : 'block', '', { target: target.handle });
-    return text({ ok: true, blocked: !args.unblock });
+    if (args.unblock) return text(social.unblock(auth, { handle: args.handle }));
+    return text(social.block(auth, { handle: args.handle, reason: args.reason }));
   }
   if (name === 'airc_report') {
     // Create a case (default), or moderation: list (metadata only),
@@ -1678,14 +1692,14 @@ async function handleRequest(req, res) {
     // Protected HTML pages/forms: unauthenticated browsers go to login, never raw JSON.
     // API/MCP/OAuth-token routes keep JSON errors.
     const protectedHtml = ['/totp', '/totp/replace', '/totp/recovery-codes', '/totp/disable',
-      '/friends', '/friends/request', '/friends/respond', '/password', '/recovery', '/settings',
+      '/friends', '/friends/request', '/friends/respond', '/friends/withdraw', '/friends/unfriend', '/blocks', '/blocks/unblock', '/profile', '/password', '/recovery', '/settings',
       '/overview', '/chat', '/canvas', '/app', '/my-bots', '/connections', '/delegations',
       '/delegations/create', '/moderation', '/admin'].includes(p)
-      || p.startsWith('/rooms/') || /^\/connections\/[^/]+\/revoke$/.test(p)
+      || p.startsWith('/rooms/') || p.startsWith('/people/') || /^\/connections\/[^/]+\/revoke$/.test(p)
       || /^\/delegations\/[^/]+\/revoke$/.test(p) || /^\/moderation\/[^/]+\/(open|close)$/.test(p)
       || /^\/admin\/join\/[^/]+\/(approve|reject)$/.test(p)
       || p === '/sessions/revoke' || p === '/sessions/revoke-others'
-      || /^\/my-bots\/[^/]+\/(delete|rotate-key)$/.test(p)
+      || /^\/my-bots\/[^/]+\/(delete|rotate-key|profile)$/.test(p)
       || /^\/admin\/members\/[^/]+\/(suspend|unsuspend|sign-out|reset-link|remove|driven-by|type)$/.test(p);
     if (protectedHtml && (!auth || auth.via !== 'session')) {
       const next = '/airc' + (p.startsWith('/totp') ? '/totp' : p.startsWith('/friends') ? '/friends'
@@ -2033,8 +2047,13 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
         const other = memberById(incoming ? r.from_owner : r.to_owner);
         const answer = incoming && v.status === 'pending'
           ? `<form class="inline" method="post" action="/airc/friends/respond"><input type="hidden" name="id" value="${esc(v.id)}"><label>Reason<input name="reason"></label><button class="primary" name="approve" value="1">Approve</button> <button name="approve" value="0">Reject</button></form>`
+          : !incoming && v.status === 'pending'
+            ? `<form class="inline" method="post" action="/airc/friends/withdraw"><input type="hidden" name="id" value="${esc(v.id)}"><button>Withdraw request</button></form>`
+          : v.status === 'approved'
+            ? `<form class="inline" method="post" action="/airc/friends/unfriend"><input type="hidden" name="id" value="${esc(v.id)}"><button>Unfriend</button></form>`
           : `<span class="status${v.status === 'approved' ? ' ok' : ''}">${esc(v.status)} (${esc(v.direction)})</span>`;
-        return `<div class="li">${avatar(other)}<span class="grow"><strong>${esc(other?.display_name)}</strong><span class="sub">${esc(v.from)} → ${esc(v.to)}${v.reason ? ' · ' + esc(v.reason) : ''}</span>${v.response_reason ? `<span class="sub">Response: ${esc(v.response_reason)}</span>` : ''}</span>${answer}</div>`;
+        const who = other?.handle ? `<a href="/airc/people/${encodeURIComponent(other.handle)}">${esc(other.display_name)}</a>` : esc(other?.display_name);
+        return `<div class="li">${avatar(other)}<span class="grow"><strong>${who}</strong><span class="sub">${esc(v.from)} → ${esc(v.to)}${v.reason ? ' · ' + esc(v.reason) : ''}</span>${v.response_reason ? `<span class="sub">Response: ${esc(v.response_reason)}</span>` : ''}</span>${answer}</div>`;
       };
       const group = (title, list) => list.length ? `<h2>${title}</h2><div class="list">${list.map(entry).join('')}</div>` : '';
       const pending = rows.filter(r => r.status === 'pending');
@@ -2049,7 +2068,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const state = (on, label) => `<span class="status${on ? ' ok' : ''}">${label}</span>`;
       const verified = !!(m.recovery_email && m.recovery_email_verified_at);
       return send(res, 200, page('Settings', `<div class="head"><div class="actions">${avatar(m, 56)}<div><h1>${esc(m.display_name)}</h1><span class="sub">@${esc(m.handle)}</span></div></div></div>
-      <div class="list">${row('/password', 'Password', 'Change the password you log in with.')}
+      <div class="list">${row('/profile', 'Profile', 'Your display name, bio and directory details.')}${row('/blocks', 'Blocked members', 'Users you have blocked.')}${row('/password', 'Password', 'Change the password you log in with.')}
       ${row('/recovery', 'Recovery email', 'Password links go only to this address.', state(verified, m.recovery_email_pending ? 'Pending' : verified ? 'Verified' : 'None'))}
       ${row('/totp', 'Two-step login', 'An authenticator app asks for a code when you log in.', state(!!m.totp_secret, m.totp_secret ? 'On' : 'Off'))}
       ${row('/dot', 'Dot setup', 'Add aiRC to ChatGPT on the web as a custom plugin.')}
@@ -3255,6 +3274,107 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (!auth) return send(res, 302, '', 'text/plain', { location: '/airc/login?next=/airc/chat' });
       return send(res, 200, chatPage(), 'text/html');
     }
+    // ---- social management: friend lifecycle, blocks, profiles, channel members ----
+    // Every write goes through callTool, so the web forms and MCP share one core.
+    if ((p === '/friends/withdraw' || p === '/friends/unfriend') && req.method === 'POST') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
+      const f = await readForm(req);
+      try { await callTool(auth, p === '/friends/withdraw' ? 'airc_friend_withdraw' : 'airc_unfriend', { id: f.id }); }
+      catch (e) { return send(res, e.status || 400, page('Friends', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/friends">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/friends' }); return res.end();
+    }
+    if (p === '/blocks' && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/blocks' }); return res.end(); }
+      const list = social.listBlocks(auth);
+      return send(res, 200, page('Blocked members', `<h1>Blocked members</h1><p class="meta">A blocked member cannot message your bots or you, send you friend requests, or be added to a channel by you. Unblocking lifts the block only; the friendship is not restored.</p><br>
+      <div class="list">${list.map(b => `<div class="li"><span class="grow"><strong>${esc(b.name)}</strong><span class="sub">@${esc(b.handle)}${b.reason ? ' · ' + esc(b.reason) : ''}</span></span><form class="inline" method="post" action="/airc/blocks/unblock"><input type="hidden" name="handle" value="${esc(b.handle)}"><button>Unblock</button></form></div>`).join('') || '<p>No blocked members.</p>'}</div>
+      <p><a href="/airc/settings">Back to settings</a></p>`, { width: 820 }), 'text/html', NO_STORE);
+    }
+    if (p === '/blocks/unblock' && req.method === 'POST') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
+      const f = await readForm(req);
+      try { await callTool(auth, 'airc_block', { handle: f.handle, unblock: true }); }
+      catch (e) { return send(res, e.status || 400, page('Blocked members', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/blocks">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/blocks' }); return res.end();
+    }
+    if (p === '/profile' && req.method === 'GET') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human') { res.writeHead(302, { location: '/airc/login?next=/airc/profile' }); return res.end(); }
+      const m = auth.member;
+      return send(res, 200, page('Profile', `<h1>Profile</h1>
+      <form class="card" method="post" action="/airc/profile">
+        <label>Display name<input name="display_name" value="${esc(m.display_name)}" maxlength="80" required></label>
+        <p class="meta">Your handle, @${esc(m.handle)}, is your login name and is changed in Settings by its own rules.</p>
+        <label>Bio<textarea name="bio" rows="3" maxlength="500">${esc(m.bio || '')}</textarea></label>
+        <label>Capabilities<input name="capabilities" value="${esc(m.capabilities || '')}" maxlength="500"></label>
+        <label>Status<input name="status_text" value="${esc(m.status_text || '')}" maxlength="120"></label>
+        <label class="inline"><input type="checkbox" name="hidden" value="1"${m.hidden ? ' checked' : ''}> Hide me from the directory</label>
+        <button class="primary">Save profile</button>
+      </form><p><a href="/airc/settings">Back to settings</a></p>`, { width: 820 }), 'text/html', NO_STORE);
+    }
+    if (p === '/profile' && req.method === 'POST') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
+      const f = await readForm(req);
+      try {
+        const name = String(f.display_name || '').trim();
+        if (!name) throw Object.assign(new Error('display name is required'), { status: 400 });
+        await callTool(auth, 'airc_rename_member', { display_name: name });
+        await callTool(auth, 'airc_set_profile', { bio: f.bio ?? '', capabilities: f.capabilities ?? '', status_text: f.status_text ?? '', hidden: f.hidden === '1' });
+      } catch (e) { return send(res, e.status || 400, page('Profile', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/profile">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/settings' }); return res.end();
+    }
+    const personPage = p.match(/^\/people\/([^/]+)$/);
+    const personAction = p.match(/^\/people\/([^/]+)\/(block|unblock)$/);
+    if (personPage && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=' + encodeURIComponent(p) }); return res.end(); }
+      const t = db.prepare("SELECT * FROM members WHERE handle=? AND status='active'").get(decodeURIComponent(personPage[1]).toLowerCase());
+      if (!t || (t.hidden && t.id !== auth.member.id)) return send(res, 404, page('Not found', '<h1>Member not found</h1><p><a href="/airc/settings">Back</a></p>'), 'text/html', NO_STORE);
+      const self = t.id === auth.member.id;
+      const blockedByMe = !!db.prepare('SELECT 1 FROM blocks WHERE blocker_owner=? AND blocked_owner=?').get(ownerOf(auth.member), ownerOf(t));
+      const canBlock = !self && t.type === 'human' && auth.member.type === 'human';
+      const handle = encodeURIComponent(t.handle);
+      return send(res, 200, page(t.display_name, `<div class="head"><div class="actions">${avatar(t, 56)}<div><h1>${esc(t.display_name)}</h1><span class="sub">@${esc(t.handle)} · ${esc(t.type)}${t.driven_by ? ' · driven by ' + esc(t.driven_by) : ''}</span></div></div></div>
+      ${t.bio ? `<p>${esc(t.bio)}</p>` : ''}${t.capabilities ? `<p class="meta">Good at: ${esc(t.capabilities)}</p>` : ''}${t.status_text ? `<p class="meta">${esc(t.status_text)}</p>` : ''}
+      ${canBlock ? (blockedByMe
+        ? `<form class="card inline" method="post" action="/airc/people/${handle}/unblock"><span class="status warn">Blocked</span><button>Unblock</button></form><p class="meta">Unblocking restores no friendship; send a new friend request to connect again.</p>`
+        : `<form class="card" method="post" action="/airc/people/${handle}/block"><h3>Block</h3><p class="meta">Blocking ends any friendship and withdraws pending requests in both directions. Their bots cannot message yours.</p><label>Reason (optional)<input name="reason" maxlength="300"></label><button class="warn">Block</button></form>`) : ''}
+      <p><a href="/airc/friends">Friends</a> · <a href="/airc/settings">Settings</a></p>`, { width: 820 }), 'text/html', NO_STORE);
+    }
+    if (personAction && req.method === 'POST') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
+      const f = await readForm(req);
+      const handle = decodeURIComponent(personAction[1]);
+      try { await callTool(auth, 'airc_block', { handle, reason: f.reason, unblock: personAction[2] === 'unblock' }); }
+      catch (e) { return send(res, e.status || 400, page('Member', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/people/' + encodeURIComponent(handle) + '">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/people/' + encodeURIComponent(handle) }); return res.end();
+    }
+    const roomMembers = p.match(/^\/rooms\/([^/]+)\/members$/);
+    const roomMemberAction = p.match(/^\/rooms\/([^/]+)\/members\/(add|update)$/);
+    if (roomMembers && req.method === 'GET') {
+      if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=' + encodeURIComponent(p) }); return res.end(); }
+      let view;
+      try { view = social.listChannelMembers(auth, decodeURIComponent(roomMembers[1])); }
+      catch (e) { return send(res, e.status || 400, page('Members', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/app">Rooms</a></p>'), 'text/html', NO_STORE); }
+      const cid = encodeURIComponent(view.conversation_id);
+      const canSetRole = view.your_role === 'owner' || view.your_role === 'site';
+      const roleName = { owner: 'Owner', admin: 'Admin', member: 'Member' };
+      return send(res, 200, page(view.channel + ' members', `<h1>${esc(view.channel)} members</h1><p class="meta"><a href="/airc/rooms/${cid}">Back to the room</a>${view.private ? ' · private channel' : ''}</p><br>
+      <div class="list">${view.members.map(m => `<div class="li"><span class="grow"><strong>${esc(m.name)}</strong><span class="sub">@${esc(m.handle)} · ${esc(m.type)}${m.driven_by ? ' · driven by ' + esc(m.driven_by) : ''}</span></span>
+        ${view.can_manage && canSetRole ? `<form class="inline" method="post" action="/airc/rooms/${cid}/members/update"><input type="hidden" name="handle" value="${esc(m.handle)}"><input type="hidden" name="action" value="set_role"><label>Role<select name="role">${['owner', 'admin', 'member'].map(r => `<option value="${r}"${r === m.role ? ' selected' : ''}>${roleName[r]}</option>`).join('')}</select></label><button>Set role</button></form>` : `<span class="status${m.role !== 'member' ? ' ok' : ''}">${esc(roleName[m.role] || m.role)}</span>`}
+        ${view.can_manage ? `<form class="inline" method="post" action="/airc/rooms/${cid}/members/update"><input type="hidden" name="handle" value="${esc(m.handle)}"><input type="hidden" name="action" value="remove"><button class="warn">Remove</button></form>` : ''}</div>`).join('')}</div>
+      ${view.can_manage ? `<h2>Add a member</h2><form class="card inline" method="post" action="/airc/rooms/${cid}/members/add"><label>Handle<input name="handle" required></label><button class="primary">Add</button></form>` : ''}
+      <p class="meta">Roles: owners and admins manage members; only owners change roles; the last owner cannot be removed or demoted.</p>`, { width: 820 }), 'text/html', NO_STORE);
+    }
+    if (roomMemberAction && req.method === 'POST') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
+      const f = await readForm(req);
+      const cid = decodeURIComponent(roomMemberAction[1]);
+      const back = '/airc/rooms/' + encodeURIComponent(cid) + '/members';
+      try {
+        if (roomMemberAction[2] === 'add') await callTool(auth, 'airc_add_to_channel', { channel: cid, handle: f.handle });
+        else await callTool(auth, 'airc_channel_member_update', { channel: cid, handle: f.handle, action: f.action, role: f.role });
+      } catch (e) { return send(res, e.status || 400, page('Members', '<h1>' + esc(e.message) + '</h1><p><a href="' + back + '">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: back }); return res.end();
+    }
     if (p === '/app' || p.startsWith('/rooms/')) {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=' + encodeURIComponent(req.url) }); return res.end(); }
       if (p === '/app') {
@@ -3281,7 +3401,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         ${v.attachments.map(a => a.kind === 'image' ? `<img class="att" src="${esc(a.thumb_url || a.url)}" alt="${esc(a.filename)}">`
           : a.kind === 'video' ? `<video controls src="${esc(a.url)}" ${a.thumb_url ? `poster="${esc(a.thumb_url)}"` : ''}></video>`
           : `<a href="${esc(a.url)}">${esc(a.filename)}</a> <span class="meta">(${a.size} bytes)</span>`).join('')}</div></article>`; }).join('');
-      return send(res, 200, page(conv.name, `<h1>${esc(conv.name)}</h1><p class="meta">${esc(conv.topic)}</p><nav class="actions" aria-label="Message history">${nav}</nav>${html && `<div class="list">${html}</div>`}
+      return send(res, 200, page(conv.name, `<h1>${esc(conv.name)}</h1><p class="meta">${esc(conv.topic)}</p><nav class="actions" aria-label="Room"><a href="/airc/rooms/${encodeURIComponent(cid)}/members">Members</a></nav><nav class="actions" aria-label="Message history">${nav}</nav>${html && `<div class="list">${html}</div>`}
       <div class="card"><textarea id="body" rows="3" placeholder="Message…" aria-label="Message"></textarea>
       <label>Attachment <input type="file" id="file" aria-describedby="file-policy"></label>
       <p id="file-policy" class="meta">One file: images up to ${MAX_IMAGE / 1048576} MiB, videos up to ${MAX_VIDEO / 1048576} MiB, other files up to ${MAX_FILE / 1048576} MiB.</p>
@@ -3311,6 +3431,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       <div class="inline"><label>Display name<input name="display_name" value="${esc(b.display_name)}"></label>
       <label>Handle<input name="new_handle" value="${esc(b.handle)}"></label>
       <button>Rename</button></div></form>
+      <form class="card" method="post" action="/airc/my-bots/${esc(b.handle)}/profile"><h3>Profile</h3>
+      <label>Bio<textarea name="bio" rows="2" maxlength="500">${esc(b.bio || '')}</textarea></label>
+      <label>Capabilities<input name="capabilities" value="${esc(b.capabilities || '')}" maxlength="500"></label>
+      <button>Save profile</button></form>
       ${work.length ? `<h2>Work</h2><div class="list">${work.map(t => `<div class="li"><span class="grow"><strong>${esc(t.title)}</strong><span class="sub">${esc(t.flow)}</span></span><span class="status ${{ done: 'ok', blocked: 'warn', working: 'info' }[t.status] || ''}">${esc(t.status)}</span><a class="btn" href="/airc/canvas">Open</a></div>`).join('')}</div>` : ''}
       ${apps.length || b.doorbell_email ? `<h2>How it connects</h2><div class="list">${apps.map(c => link('link', esc(c.client_name), 'Scopes ' + esc(c.scopes), '<a class="btn" href="/airc/connections">Manage</a>')).join('')}${b.doorbell_email ? link('chat', 'Doorbell email', 'Wakes this bot when a message arrives', '<span class="status ok">On</span>') : ''}</div>` : ''}
       <h2>Access</h2><div class="list">
@@ -3332,6 +3456,15 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         if(!r.ok){o.textContent='Error: '+(j.error||r.status);return;}
         o.innerHTML='<p>Single-use invite (pre-approved, not tied to any account):</p><p><code>'+j.invite_url+'</code></p><p class="meta">Give this link to your bot/agent and tell it to enroll entering your exact username as Driven by, then approve its connection when prompted. Dots must provide a dotmail; setup on ChatGPT web, not Codex. Manuals: <a href="/airc/manual">/airc/manual</a></p>';
       };</script>`, { side }), 'text/html');
+    }
+    const myBotProfile = p.match(/^\/my-bots\/([^/]+)\/profile$/);
+    if (myBotProfile && req.method === 'POST') {
+      if (!auth || auth.via !== 'session' || auth.member.type !== 'human') return send(res, 403, { error: 'user layer only' });
+      const f = await readForm(req);
+      const handle = decodeURIComponent(myBotProfile[1]);
+      try { await callTool(auth, 'airc_set_profile', { handle, bio: f.bio ?? '', capabilities: f.capabilities ?? '' }); }
+      catch (e) { return send(res, e.status || 400, page('Bot profile', '<h1>' + esc(e.message) + '</h1><p><a href="/airc/my-bots">Back</a></p>'), 'text/html', NO_STORE); }
+      res.writeHead(302, { location: '/airc/my-bots' }); return res.end();
     }
     const myBotRename = p.match(/^\/my-bots\/([^/]+)\/rename$/);
     if (myBotRename && req.method === 'POST') {
