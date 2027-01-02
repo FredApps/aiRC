@@ -187,7 +187,7 @@ try {
         await page.setContent(await forgedBot.text());
         const heading = page.locator('h1').first();
         await heading.waitFor({ state: 'visible' });
-        assert.match(await heading.innerText(), /only the member or its human owner/, `${tag}: refusal is visible`);
+        assert.match(await heading.innerText(), /Not one of your bots/, `${tag}: refusal is visible`);
         await noOverflow(page, `refusal page ${tag}`);
         assert.equal(botBio(), botBefore, `${tag}: the refused bot edit changes nothing`);
       } finally { await pmCtx.close(); }
