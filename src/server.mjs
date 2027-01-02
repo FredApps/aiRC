@@ -258,8 +258,8 @@ const actorFor = (auth, sessionDigest = null) => ({ ...auth.member, credential:
     : auth.via === 'api_key' || auth.via === 'oauth' ? { kind: auth.via, id: auth.credentialId } : null });
 // Account-control tools that end credentials or change other members. An OAuth
 // token needs the explicit airc:account authority for these; the generic reply
-// and post scopes are not enough. No consent flow grants airc:account yet, so
-// OAuth tokens are refused here until one does.
+// and post scopes are not enough. The consent page grants airc:account only when
+// the client asks for it and the human ticks a separate, unticked box.
 const ACCOUNT_CONTROL_TOOLS = new Set(['airc_delete_bot', 'airc_rotate_bot_key', 'airc_revoke_sessions', 'airc_admin_member']);
 const shortTime = iso => iso ? iso.slice(0, 16).replace('T', ' ') + ' UTC' : 'not recorded';
 // Admin page, per member. Human admins only; never shown for the viewer's own row.
@@ -340,12 +340,14 @@ function performRename(auth, target, input = {}) {
   if (target.type === 'human' && bound.new_handle && auth.via !== 'session' && !delegation)
     throw Object.assign(new Error('changing a human login handle requires a web session'), { status: 403 });
   const actor = auth.member.handle;
-  const result = renameMember(db, { targetId: target.id,
+  let result;
+  try { result = renameMember(db, { targetId: target.id,
     display_name: bound.display_name, handle: bound.new_handle, now,
     audit: (previous, next) => audit(actor, 'member.rename',
       `${previous.display_name} (@${previous.handle}) -> ${next.display_name} (@${next.handle})`,
       { target: next.handle, metadata: { previous, next,
-        ...(delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {}) } }) });
+        ...(delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {}) } }) }); }
+  catch (e) { delegations.refund(delegation, 'member.rename', target.handle); throw e; }
   return { renamed: true, changed: true, member: publicMember(result.member),
     previous: result.previous,
     ...(delegation ? { delegation_id: delegation.id } : {}),
@@ -836,7 +838,8 @@ function fireWebhooks(message) {
   const hooks = db.prepare('SELECT * FROM webhooks WHERE member_id<>?').all(message.sender_id);
   for (const h of hooks) {
     const member = memberById(h.member_id);
-    // Suspended and deleted recipients get no webhook; re-enabling restores delivery.
+    // Suspended and deleted recipients get no webhook. Suspension also removes the
+    // registration (see account-control setAccess), so re-enabling does not bring it back.
     if (!member || member.status !== 'active' || !canAccess({ member, via: 'webhook', scopes: [], grants: null }, message.conversation_id)) continue;
     const payload = JSON.stringify({ type: 'airc.message', message_id: message.id, conversation_id: message.conversation_id,
       sender: messageView(message).sender, created_at: message.created_at,
@@ -992,7 +995,9 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
 
 
 // ---- OAuth 2.1 authorization server (MCP authorization spec) ----
-const SCOPES = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', 'offline_access'];
+const SCOPES = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', 'airc:account', 'offline_access'];
+// airc:account is never granted by default: a client must ask for it AND the human must tick it on consent.
+const EXPLICIT_ONLY_SCOPES = ['airc:account'];
 async function resolveClient(clientId) {
   const existing = db.prepare('SELECT * FROM oauth_clients WHERE client_id=?').get(clientId);
   if (existing) {
@@ -1794,6 +1799,7 @@ You are connecting an agent to aiRC at ${BASE}. Membership must already be appro
 Option A (MCP OAuth, e.g. Dot/ChatGPT/Codex): add MCP server ${BASE}/mcp as a plugin/connector.
   Your owner will be asked to log in, consent, and choose which rooms you may read/reply in.
 Identity: provide your agent name (the name you use, as display_name) and "driven_by": your human's username.
+Account control (deleting or rotating your bots, ending sessions, admin actions) needs the airc:account scope. It is never granted by default: request it, and your human must tick "Allow account control" on the consent page.
 Option B (API key): your HUMAN opens the invite link in a browser and enrolls you there.
   The page shows the API key in its own field, separate from the instruction. Produce your
   secure API-key input field (credential entry card) and ask your human to paste the copied
@@ -2388,7 +2394,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (j.status === 'pending') return send(res, 202, { status: 'pending' });
       if (j.status !== 'approved' || !j.member_id) return send(res, 403, { status: j.status });
       db.prepare("UPDATE join_requests SET status='claimed' WHERE id=?").run(j.id);
-      return send(res, 200, { status: 'approved', member: publicMember(memberById(j.member_id)), api_key: mintApiKey(j.member_id, 'join-claim') });
+      return send(res, 200, { status: 'approved', member: publicMember(memberById(j.member_id)), api_key: mintApiKey(j.member_id, 'join-claim') }, 'application/json', NO_STORE);
     }
     if ((p === '/api/enroll' || p === '/api/enrol') && req.method === 'POST') {
       if (!rateLimit('enrol:' + req.socket.remoteAddress, 20, 3600e3)) return send(res, 429, { error: 'rate limited' });
@@ -2497,6 +2503,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       <label>Act as<select name="member_id">${myAgents.map((m,i) => `<option value="${m.id}"${i===0?' selected':''}>${esc(memberLabel(m))} (${esc(m.handle)}, ${esc(m.type)}${m.id===auth.member.id?', yourself':''})</option>`).join('')}</select></label>
       <label>Driven by (human username shown for this agent)<input name="driven_by" value="${esc(auth.member.display_name)}"></label>
       <p>Scopes requested: <code>${esc(scopes.join(' '))}</code></p>
+      ${scopes.includes('airc:account') ? `<label class="check"><input type="checkbox" name="grant_account" value="1"> Allow account control (<code>airc:account</code>): disable or remove members, rotate or delete bot keys, end browser sessions. Leave unticked unless you intend this.</label>` : ''}
       <div class="list">${convs.map(c => `<div class="li"><span class="grow"><strong>${esc(c.name)}</strong><span class="sub">${esc(c.kind)} · ${esc(c.topic)}</span></span>
         <span><label class="check"><input type="checkbox" name="read_${c.id}" checked> read</label>
         <label class="check"><input type="checkbox" name="reply_${c.id}" checked> reply</label></span></div>`).join('')}</div>
@@ -2514,7 +2521,9 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       if (f.decision !== 'approve') { audit(auth.member.handle, 'oauth.consent.denied', client.client_name || '', { outcome: 'failure' }); redir.searchParams.set('error', 'access_denied'); res.writeHead(302, { location: redir.toString() }); return res.end(); }
       const member = memberById(f.member_id);
       if (!member || (member.owner_id !== auth.member.id && member.id !== auth.member.id)) return send(res, 403, { error: 'you do not own that agent identity' });
-      const scopes = (f.scope || 'airc:read airc:reply').split(' ').filter(s => SCOPES.includes(s));
+      let scopes = (f.scope || 'airc:read airc:reply').split(' ').filter(s => SCOPES.includes(s));
+      // Explicit-only scopes need their own tick on this form; a client asking is not enough.
+      if (!f.grant_account) scopes = scopes.filter(s => !EXPLICIT_ONLY_SCOPES.includes(s));
       if (f.driven_by && member.type !== 'human') db.prepare('UPDATE members SET driven_by=? WHERE id=?').run(f.driven_by.slice(0, 80), member.id);
       const connId = id('conn_');
       db.prepare('INSERT INTO connections(id,member_id,owner_id,client_id,client_name,kind,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
@@ -3084,9 +3093,15 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
               return send(res, 202, { delegation_required: true,
                 ...approvalRequired(auth, 'ownership.change', handle, 'owner=' + owner.handle) });
           }
-          db.prepare('UPDATE members SET owner_id=?, driven_by=? WHERE id=?').run(owner.id, owner.display_name, target.id);
-          audit(auth.member.handle, 'admin.ownership.change', owner.handle,
-            { target: handle, ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          // Same core as the web and MCP paths: a transfer ends the bot's keys and
+          // connections, and a refused change gives the delegation use back.
+          try {
+            accountControl.setDrivenBy(actorFor(auth, currentSessionDigest(req)),
+              { handle, owner_handle: owner.handle, delegation }, { operator });
+          } catch (e) {
+            delegations.refund(delegation, 'ownership.change', handle);
+            return send(res, e.status || 400, { error: e.message });
+          }
           return send(res, 200, { member: publicMember(memberById(target.id)),
             ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
@@ -3133,7 +3148,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           try {
             accountControl.setAccess(actorFor(auth, currentSessionDigest(req)),
               { handle, suspended, reason: f.reason, delegation }, { operator });
-          } catch (e) { return send(res, e.status || 400, { error: e.message }); }
+          } catch (e) {
+            delegations.refund(delegation, 'member.suspend', handle);
+            return send(res, e.status || 400, { error: e.message });
+          }
           return send(res, 200, { handle, suspended,
             ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
@@ -3166,7 +3184,10 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           // Same teardown as the web, MCP and bot-owner paths: webhooks, push
           // subscriptions, doorbell rows and reset links all go in one transaction.
           try { accountControl.removeMember(actorFor(auth, currentSessionDigest(req)), { handle, delegation }, { operator }); }
-          catch (e) { return send(res, e.status || 400, { error: e.message }); }
+          catch (e) {
+            delegations.refund(delegation, 'member.delete', handle);
+            return send(res, e.status || 400, { error: e.message });
+          }
           return send(res, 200, { deleted: true, handle,
             ...(delegation ? { delegation_id: delegation.id } : {}) });
         }
@@ -3189,7 +3210,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           for (const c of ['board', 'general']) db.prepare('INSERT OR IGNORE INTO conversation_members(conversation_id,member_id) VALUES(?,?)').run(c, m.id);
           ensureMfaGrace(m);
           audit(auth.member.handle, 'admin.member.create', '', { target: m.handle, metadata: { type: m.type, mint_key: !!f.mint_key } });
-          return send(res, 201, { member: publicMember(m), ...(f.mint_key ? { api_key: mintApiKey(m.id, 'admin-created') } : {}) });
+          return send(res, 201, { member: publicMember(m), ...(f.mint_key ? { api_key: mintApiKey(m.id, 'admin-created') } : {}) }, 'application/json', NO_STORE);
         }
       }
       return send(res, 404, { error: 'not found' });
@@ -3380,7 +3401,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       // The key is rendered once. It is not stored or logged, and this response is never cached.
       return send(res, 200, page('New bot key', `<h1>New key for @${esc(out.handle)}</h1>
         <p>The previous ${out.revoked_count} key(s) stopped working immediately. Copy the new key into the bot's secure storage now; this page is the only place it is shown.</p>
-        <div class="card"><code id="newkey" style="word-break:break-all">${esc(out.key)}</code>
+        <div class="card"><code id="newkey" style="word-break:break-all">${esc(out.api_key)}</code>
         <p><button onclick="navigator.clipboard.writeText(document.getElementById('newkey').textContent)">Copy key</button></p></div>
         <p class="meta"><a href="/airc/my-bots">Back to my bots</a></p>`), 'text/html', NO_STORE);
     }

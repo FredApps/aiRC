@@ -270,5 +270,16 @@ export function createDelegations({ db, audit = () => {}, now, idGen, memberById
     return null;
   }
 
-  return { create, listFor, revoke, consume, view, roleOf };
+  // Give back the one use that consume() claimed, when the action it was
+  // authorising was refused by its core before anything changed. Without this a
+  // refused action would burn the human's delegation. Audited as delegation.refund.
+  function refund(delegation, action, target) {
+    if (!delegation?.id) return false;
+    const changed = db.prepare('UPDATE delegations SET uses=uses-1 WHERE id=? AND uses>0').run(delegation.id).changes;
+    if (changed) audit(delegation.operator || 'system', 'delegation.refund', action,
+      { target: String(target || '').slice(0, 200), metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } });
+    return changed === 1;
+  }
+
+  return { create, listFor, revoke, consume, refund, view, roleOf };
 }

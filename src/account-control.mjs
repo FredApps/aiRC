@@ -159,7 +159,8 @@ export function createAccountControl({ db, audit, now = Date.now, mintKey, sha, 
     },
 
     // Old keys stop working in the same transaction; the new key is returned to
-    // the caller once and is neither stored nor logged.
+    // the caller once as `api_key` (the same field name as every other mint path)
+    // and is neither stored nor logged.
     rotateBotKey(actor, { handle }) {
       return tx(actor, (log, me) => {
         const target = byHandle(handle);
@@ -170,7 +171,7 @@ export function createAccountControl({ db, audit, now = Date.now, mintKey, sha, 
         const minted = mintKey(target.id, 'rotated-by-owner');
         log(me.handle, 'api_key.rotate', 'owner rotated bot key', { target: target.handle,
           metadata: { revoked_count: revoked, key_id: minted.id } });
-        return { handle: target.handle, key: minted.key, key_id: minted.id, revoked_count: revoked };
+        return { handle: target.handle, api_key: minted.key, key_id: minted.id, revoked_count: revoked };
       });
     },
 
@@ -188,9 +189,19 @@ export function createAccountControl({ db, audit, now = Date.now, mintKey, sha, 
         if (isHumanAdminRole(target)) throw err('human admins cannot be disabled', 403);
         const next = suspended ? 'suspended' : 'active';
         db.prepare('UPDATE members SET status=? WHERE id=?').run(next, target.id);
-        if (suspended) db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(target.id);
+        // Suspension ends the member's sessions and its outbound-notification
+        // registrations (webhooks, web push, queued doorbell wakes). Re-enabling
+        // does not restore them: the member registers again if it wants them.
+        let removed = { sessions: 0, webhooks: 0, push_subscriptions: 0, doorbell_pending: 0 };
+        if (suspended) {
+          removed.sessions = db.prepare('DELETE FROM web_sessions WHERE member_id=?').run(target.id).changes;
+          removed.webhooks = db.prepare('DELETE FROM webhooks WHERE member_id=?').run(target.id).changes;
+          removed.push_subscriptions = db.prepare('DELETE FROM push_subs WHERE member_id=?').run(target.id).changes;
+          removed.doorbell_pending = db.prepare('DELETE FROM doorbell_pending WHERE member_id=?').run(target.id).changes;
+        }
         log(me.handle, suspended ? 'admin.member.suspend' : 'admin.member.unsuspend', String(reason || '').slice(0, 300), { target: target.handle,
-          ...(delegation ? { metadata: { delegation_id: delegation.id, authorizer: delegation.authorizer } } : {}) });
+          metadata: { ...(suspended ? { removed } : {}),
+            ...(delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {}) } });
         return { handle: target.handle, status: next };
       }, { admin: !operator, operator });
     },
@@ -235,7 +246,9 @@ export function createAccountControl({ db, audit, now = Date.now, mintKey, sha, 
     // active human. A transfer to a different owner ends the bot's existing
     // credentials: its API keys, and its OAuth connections and tokens, which
     // the old owner granted. The new owner mints or authorises afresh.
-    setDrivenBy(actor, { handle, owner_handle }) {
+    // `delegation` is set only when an operator executes a recorded human
+    // delegation; the caller restores the use if this core refuses.
+    setDrivenBy(actor, { handle, owner_handle, delegation = null }, { operator = false } = {}) {
       return tx(actor, (log, me) => {
         const target = byHandle(handle);
         if (!target || target.status === 'deleted') throw err('member not found', 404);
@@ -252,11 +265,18 @@ export function createAccountControl({ db, audit, now = Date.now, mintKey, sha, 
           db.prepare('UPDATE oauth_tokens SET revoked=1 WHERE connection_id IN (SELECT id FROM connections WHERE member_id=?)').run(target.id);
         }
         db.prepare('UPDATE members SET owner_id=?, driven_by=? WHERE id=?').run(owner.id, owner.display_name, target.id);
+        const delegationMeta = delegation ? { delegation_id: delegation.id, authorizer: delegation.authorizer } : {};
         log(me.handle, 'admin.ownership.change', owner.handle, { target: target.handle,
           metadata: { transfer, previous_owner_id: transfer ? target.owner_id : null,
-            keys_revoked: revoked.keys, connections_revoked: revoked.connections } });
-        return { handle: target.handle, owner_handle: owner.handle, keys_revoked: revoked.keys, connections_revoked: revoked.connections };
-      }, { admin: true });
+            keys_revoked: revoked.keys, connections_revoked: revoked.connections, ...delegationMeta } });
+        // Notice path for a transfer: the new owner gets an audit row addressed to
+        // them (target = their handle), written in the same transaction as the change.
+        if (transfer)
+          log(me.handle, 'admin.ownership.notice', 'bot now driven by you: ' + target.handle, { target: owner.handle,
+            metadata: { bot: target.handle, previous_owner_id: target.owner_id, keys_revoked: revoked.keys,
+              connections_revoked: revoked.connections } });
+        return { handle: target.handle, owner_handle: owner.handle, transfer, keys_revoked: revoked.keys, connections_revoked: revoked.connections };
+      }, { admin: !operator, operator });
     },
 
     // Metadata correction between bot types. Humans are never retyped, and a
