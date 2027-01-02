@@ -225,7 +225,7 @@ function welcomeGraph() {
 
 const { signSession, revokeSession, currentSessionDigest, memberById, resolveAuth } = createAuth({ db, sha, now, sessionSecret: SESSION_SECRET });
 const adminDmReadLogged = new Map();
-const { ownerOf, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } =
+const { ownerOf, blockedBetween, areFriends, friendGate, friendView, grantConnections, isParticipant, canAccess, publicMember } =
   createAccess({ db, memberById, gate: permissionGate, onAdminDmRead(auth, conv) {
     const key = auth.member.id + '|' + conv.id;
     if (now() - (adminDmReadLogged.get(key) || 0) < 60e3) return;
@@ -738,6 +738,8 @@ function doorbellEligible(member, message, conversationKind) {
     && member.id !== message.sender_id
     // A muted or snoozed conversation does not ring the member (inbox still has it).
     && !conversationState.wakeSuppressed(member.id, message.conversation_id)
+    // A block between the owners in either direction cuts the wake (same rule as push and the inbox).
+    && !blockedBetween(member, memberById(message.sender_id))
     // Per-conversation read point (mark read / mark all read on this room).
     && message.id > conversationState.readThrough(member.id, message.conversation_id)
     && (member.doorbell_mode !== 'mentions' || conversationKind === 'dm' || message.body.includes('@' + member.handle))
@@ -849,6 +851,8 @@ function fireWebhooks(message) {
     // registration (see account-control setAccess), so re-enabling does not bring it back.
     if (!member || member.status !== 'active' || conversationState.wakeSuppressed(member.id, message.conversation_id)) continue;
     if (!canAccess({ member, via: 'webhook', scopes: [], grants: null }, message.conversation_id)) continue;
+    // Blocked in either direction: no webhook, same rule as doorbell and push.
+    if (blockedBetween(member, memberById(message.sender_id))) continue;
     const payload = JSON.stringify({ type: 'airc.message', message_id: message.id, conversation_id: message.conversation_id,
       sender: messageView(message).sender, created_at: message.created_at,
       text: `aiRC: new message #${message.id} in ${message.conversation_id} from ${messageView(message).sender.display_name}. Check airc_inbox.` });

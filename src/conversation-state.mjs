@@ -12,7 +12,8 @@
 //   message in a closed conversation reopens it for every member whose row is
 //   closed.
 // - Archived: leaves the open list and the closed list; stays searchable. A
-//   new message does NOT unarchive it; it keeps counting as unread.
+//   new message does NOT unarchive it. Its own unread count is still reported
+//   (Archived list), but it is left out of unread_total, as are muted rooms.
 // - Muted/snoozed: the conversation does not wake, doorbell, push or webhook
 //   its member. The inbox and the conversation still show messages.
 //   A snooze ends by itself when its time passes.

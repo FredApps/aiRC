@@ -253,7 +253,15 @@ test('conversation state: per-member close, archive, mute, pin, unread', async t
   // archived and muted conversations keep their own count but leave the total
   await act('bob', lounge, 'archive');
   assert.equal((await stateOf('bob', lounge)).unread, 1, 'archived lounge still counts itself');
+  // The Archived list shows the room's own count, and the total leaves the room out.
+  const archivedView = await list('bob', 'archived');
+  assert.deepEqual(archivedView.conversations.map(c => c.id), [lounge], 'archived view holds only the archived room');
+  assert.equal(archivedView.conversations[0].state.unread, 1, 'archived list shows per-room unread');
+  const totalWithArchived = (await list('bob')).unread_total;
+  assert.equal(totalWithArchived, (await list('bob')).conversations.reduce((n, c) => n + (c.state.archived || c.state.muted ? 0 : c.state.unread), 0),
+    'archived room is excluded from unread_total');
   await act('bob', lounge, 'unarchive');
+  assert.equal((await list('bob')).unread_total - totalWithArchived, 1, 'unarchive adds the room back to the total');
   await act('bob', garden, 'mute');
   await say('alice', garden, 'muted garden');
   const gardenState = await stateOf('bob', garden);
