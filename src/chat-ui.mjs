@@ -401,6 +401,8 @@ function chatClient(fileLimits, setupPush, agentLook) {
       updateHistoryControls(getView());
     }
     openRooms.add(id);
+    // Opening a room reads it on the server too, so the badge and the server count agree.
+    if(unread.get(id)) stateAction(id,'mark_read');
     unread.delete(id);
     renderChans();
     renderMembers();
@@ -755,7 +757,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
       $(id).setAttribute('aria-pressed',String(!!on));
     const mute=s.muted_indefinitely?'Muted until you unmute.':s.muted_until?'Snoozed until '+
       new Date(s.muted_until).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'.':'';
-    const closedNote=s.archived?'Archived: stays searchable; a new message does not unarchive it.':s.closed?'Closed: a new message reopens it.':'';
+    const closedNote=s.archived?'Archived: stays searchable and does not wake you; a new message does not unarchive it. Unarchive to get wakes for new messages.':s.closed?'Closed: a new message reopens it.':'';
     $('stState').textContent=[mute,closedNote,s.unread?s.unread+' unread':''].filter(Boolean).join(' ');
     $('stError').textContent='';
   }
@@ -833,7 +835,12 @@ function chatClient(fileLimits, setupPush, agentLook) {
         unread.set(m.conversation_id,(unread.get(m.conversation_id)||0)+1);
         renderChans();
         if(!convs.some(c=>c.id===m.conversation_id)) refreshConvs().catch(()=>{});
-      }});
+      }
+      // The server reopens a room this member had closed when a message lands,
+      // in the open room or not; refresh so the list, the closed group and the badge match.
+      const known=convs.find(c=>c.id===m.conversation_id);
+      if(known&&isClosed(known)) refreshConvs().catch(()=>{});
+      });
     es.addEventListener('presence',e=>{
       const members=JSON.parse(e.data);
       const identitiesChanged=members.length!==presence?.length||members.some((m,i)=>

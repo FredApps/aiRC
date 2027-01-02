@@ -133,6 +133,11 @@ export function createDoorbellQueue({
     }
     try {
       const targets = [];
+      // True once every overflowed message is known to be ineligible: no overflow
+      // at all, or an evicted range scanned exhaustively with nothing eligible.
+      // Retained overflow identities are resolved below; evicted ones count in
+      // batchOverflow but are only known through that scan.
+      let overflowAccounted = !batchOverflow;
       for (const messageId of [...batchIds, ...batchOverflowIds]) {
         const target = resolve(recipientId, messageId);
         if (target) targets.push(target);
@@ -161,13 +166,22 @@ export function createDoorbellQueue({
           persist(recipientId, state);
           return;
         }
-        if (!targets.length) { state.discardedMin = 0; state.discardedMax = 0; }
+        if (!targets.length) { state.discardedMin = 0; state.discardedMax = 0; overflowAccounted = true; }
       }
       if (!targets.length && !batchOverflow && !state.discardedMin) {
         // Everything pending was read, deleted or revoked meanwhile.
         state.attempts = 0;
         state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
         state.discardedMin = 0; state.discardedMax = 0;
+        persist(recipientId, state);
+        return;
+      }
+      if (!targets.length && batchOverflow && overflowAccounted) {
+        // Every overflowed message now resolves ineligible (e.g. all muted or read
+        // since the wake was queued): no delivery. Pending arrivals after the
+        // snapshot stay queued and keep their own wake.
+        state.attempts = 0;
+        state.inFlightIds = []; state.inFlightOverflow = 0; state.inFlightOverflowIds = [];
         persist(recipientId, state);
         return;
       }

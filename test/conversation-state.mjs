@@ -14,8 +14,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 const PASSWORD = 'conversation-state-password';
 
-async function startServer(t, port) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'airc-convstate-'));
+async function startServer(t, port, existingRoot = null) {
+  const root = existingRoot || fs.mkdtempSync(path.join(os.tmpdir(), 'airc-convstate-'));
   const base = `http://127.0.0.1:${port}/airc`;
   const srv = spawn('node', ['src/server.mjs'], { env: { ...fixtureEnv(), PORT: port, HOST: '127.0.0.1',
     BASE_URL: base, DATA_DIR: root, MEDIA_DIR: path.join(root, 'media'), PEPPER: 'test-pepper',
@@ -23,7 +23,9 @@ async function startServer(t, port) {
     ADMIN_PASSWORD: 'test-admin-password' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => closeFixture(srv, root));
+  // Only the server that owns the data directory removes it; restarts on the same
+  // directory just stop their own child, so no cleanup races a live server.
+  t.after(() => (existingRoot ? stop() : closeFixture(srv, root)));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));
@@ -59,7 +61,14 @@ async function startServer(t, port) {
     const db = new DatabaseSync(path.join(root, 'airc.sqlite'));
     try { return db.prepare(query).run(...args); } finally { db.close(); }
   };
-  return { base, root, req, tool, login, sql, exec, out: () => out };
+  // Stop this server but keep its data directory (for reopen/migration tests).
+  const stop = async () => {
+    if (srv.exitCode === null && srv.signalCode === null) {
+      const stopped = new Promise(resolve => srv.once('close', resolve));
+      srv.kill(); await stopped;
+    }
+  };
+  return { base, root, req, tool, login, sql, exec, stop, out: () => out };
 }
 
 test('conversation state: per-member close, archive, mute, pin, unread', async t => {
@@ -166,9 +175,16 @@ test('conversation state: per-member close, archive, mute, pin, unread', async t
   assert.equal(archivedState.archived, true, 'new message does not unarchive');
   assert.ok(archivedState.unread >= 1, 'archived conversation keeps counting unread');
   assert.ok((await ids('bob', 'archived')).includes(lounge));
+  // Archived rooms do not wake the watcher (same as mute); the inbox still lists them.
+  const archivedFrom = maxId();
+  await say('alice', lounge, 'archived lounge message');
+  assert.equal((await watcherPending('bob', archivedFrom)).json.pending, false, 'archived conversation does not wake the watcher');
   r = await act('bob', lounge, 'unarchive');
   assert.equal(r.status, 200);
   assert.ok((await ids('bob', 'open')).includes(lounge), 'unarchive restores to open list');
+  const unarchivedFrom = maxId();
+  await say('alice', lounge, 'lounge wakes again after unarchive');
+  assert.equal((await watcherPending('bob', unarchivedFrom)).json.pending, true, 'unarchive restores the watcher wake for a new message');
   assert.ok((await stateOf('bob', lounge)).unread >= 1, 'unread preserved through archive');
 
   // ---- 4. pin order: pinned first by pin time, stable when messages arrive ----
@@ -244,7 +260,15 @@ test('conversation state: per-member close, archive, mute, pin, unread', async t
   // archived and muted conversations keep their own count but leave the total
   await act('bob', lounge, 'archive');
   assert.equal((await stateOf('bob', lounge)).unread, 1, 'archived lounge still counts itself');
+  // The Archived list shows the room's own count, and the total leaves the room out.
+  const archivedView = await list('bob', 'archived');
+  assert.deepEqual(archivedView.conversations.map(c => c.id), [lounge], 'archived view holds only the archived room');
+  assert.equal(archivedView.conversations[0].state.unread, 1, 'archived list shows per-room unread');
+  const totalWithArchived = (await list('bob')).unread_total;
+  assert.equal(totalWithArchived, (await list('bob')).conversations.reduce((n, c) => n + (c.state.archived || c.state.muted ? 0 : c.state.unread), 0),
+    'archived room is excluded from unread_total');
   await act('bob', lounge, 'unarchive');
+  assert.equal((await list('bob')).unread_total - totalWithArchived, 1, 'unarchive adds the room back to the total');
   await act('bob', garden, 'mute');
   await say('alice', garden, 'muted garden');
   const gardenState = await stateOf('bob', garden);
@@ -299,4 +323,155 @@ test('conversation state: per-member close, archive, mute, pin, unread', async t
   // ---- 10. the new core and the wake decision agree ----
   assert.equal(mayWake({ mute_until: MUTE_FOREVER }, Date.now()), false);
   assert.equal(mayWake({ mute_until: 0 }, Date.now()), true);
+});
+
+// Limited OAuth connections, summaries that agree with the list, the watcher probe,
+// the doorbell's read point, and state that survives a reopen.
+async function oauthGrant(S, { cookie, memberId, scope, readIds = [], replyIds = [] }) {
+  const REDIRECT = 'http://127.0.0.1:9/airc-callback';
+  const reg = await S.req('POST', S.base + '/oauth/register', { body: { client_name: 'limited test', redirect_uris: [REDIRECT] } });
+  assert.equal(reg.status, 201, reg.text);
+  const clientId = reg.json.client_id;
+  const verifier = 'v'.repeat(43) + 'verifierpadding0123';
+  const challenge = (await import('node:crypto')).createHash('sha256').update(verifier).digest('base64url');
+  const q = new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: REDIRECT,
+    code_challenge: challenge, code_challenge_method: 'S256', scope, state: 'st', resource: S.base + '/mcp' });
+  const page = await S.req('GET', S.base + '/oauth/authorize?' + q.toString(), { cookie });
+  assert.equal(page.status, 200, page.text);
+  const form = { client_id: clientId, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: 'S256',
+    scope, state: 'st', resource: S.base + '/mcp', member_id: memberId, driven_by: 'owner', decision: 'approve' };
+  for (const c of readIds) form['read_' + c] = '1';
+  for (const c of replyIds) form['reply_' + c] = '1';
+  const formPost = async (url, body, extraCookie) => {
+    const r = await fetch(url, { method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', ...(extraCookie ? { cookie: extraCookie } : {}) },
+      body: new URLSearchParams(body).toString() });
+    return { status: r.status, location: r.headers.get('location'), text: await r.text() };
+  };
+  const consent = await formPost(S.base + '/oauth/authorize', form, cookie);
+  assert.equal(consent.status, 302, consent.text);
+  const code = new URL(consent.location).searchParams.get('code');
+  const tok = await formPost(S.base + '/oauth/token', { grant_type: 'authorization_code', code, client_id: clientId,
+    redirect_uri: REDIRECT, code_verifier: verifier, resource: S.base + '/mcp' });
+  assert.equal(tok.status, 200, tok.text);
+  return JSON.parse(tok.text).access_token;
+}
+
+test('conversation state: limited OAuth, write scope, summaries, watcher, reopen', async t => {
+  const S = await startServer(t, 3294);
+  const { base, req, tool, login, sql, exec } = S;
+  const adminCookie = await login('admin', 'test-admin-password');
+  assert.ok(adminCookie, S.out());
+  const mk = async handle => {
+    const r = await req('POST', base + '/api/admin/members', { cookie: adminCookie,
+      body: { handle, display_name: handle, type: 'human', password: PASSWORD, mint_key: true } });
+    assert.equal(r.status, 201, r.text);
+    return r.json;
+  };
+  const alice = await mk('alice'), bob = await mk('bob');
+  const cookieAlice = await login('alice', PASSWORD), cookieBob = await login('bob', PASSWORD);
+  assert.ok(cookieAlice && cookieBob);
+  const idOf = h => sql('SELECT id FROM members WHERE handle=?', h)[0].id;
+  exec("INSERT INTO friendships(id,from_owner,to_owner,status,created_at) VALUES('f_ab',?,?,'approved',?)", idOf('alice'), idOf('bob'), Date.now());
+  assert.ok((await tool(alice.api_key, 'airc_create_channel', { name: 'lounge' })).ok);
+  assert.ok((await tool(alice.api_key, 'airc_create_channel', { name: 'garden' })).ok);
+  const lounge = sql("SELECT id FROM conversations WHERE name='lounge'")[0].id;
+  const garden = sql("SELECT id FROM conversations WHERE name='garden'")[0].id;
+  for (const c of ['lounge', 'garden']) assert.ok((await tool(bob.api_key, 'airc_join_channel', { channel: c })).ok);
+  let n = 0;
+  const say = async (cid, body) => {
+    const r = await tool(alice.api_key, 'airc_reply', { conversation_id: cid, body, client_msg_id: 'limited-' + (++n) });
+    assert.ok(r.ok, r.text);
+  };
+  const cursorOf = h => sql('SELECT read_cursor c FROM members WHERE handle=?', h)[0].c;
+  const unreadIn = async (cid) => (await req('GET', base + '/api/conversations', { cookie: cookieBob }))
+    .json.conversations.find(c => c.id === cid).state.unread;
+  const bobBearer = bob.api_key;
+
+  // ---- limited read-all: only the rooms the connection may read move ----
+  await say(lounge, 'l-one'); await say(garden, 'g-one');
+  const limitedToken = await oauthGrant(S, { cookie: cookieBob, memberId: idOf('bob'), scope: 'airc:read airc:reply',
+    readIds: [lounge], replyIds: [lounge] });
+  const cursorBefore = cursorOf('bob');
+  assert.equal(await unreadIn(garden) >= 1, true, 'garden unread before limited read-all');
+  let r = await req('POST', base + '/api/conversations/read-all', { bearer: limitedToken, body: {} });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(cursorOf('bob'), cursorBefore, 'limited read-all does not advance the global cursor');
+  assert.equal(await unreadIn(garden) >= 1, true, 'garden stays unread for a limited connection');
+  assert.equal(await unreadIn(lounge), 0, 'readable room is marked read');
+
+  // ---- read-only connection: writes refused before any change ----
+  const readOnly = await oauthGrant(S, { cookie: cookieBob, memberId: idOf('bob'), scope: 'airc:read', readIds: [garden] });
+  const before = { cursor: cursorOf('bob'), unread: await unreadIn(garden) };
+  r = await req('POST', base + '/api/conversations/read-all', { bearer: readOnly, body: {} });
+  assert.equal(r.status, 403, 'read-only bearer cannot read-all');
+  r = await req('POST', base + '/api/conversations/' + encodeURIComponent(garden) + '/state', { bearer: readOnly, body: { action: 'mark_read' } });
+  assert.equal(r.status, 403, 'read-only bearer cannot change state');
+  assert.equal(cursorOf('bob'), before.cursor, 'refused read-all leaves the cursor alone');
+  assert.equal(await unreadIn(garden), before.unread, 'refused state change leaves unread alone');
+
+  // ---- malformed JSON is rejected before mutation ----
+  const malformed = await fetch(base + '/api/conversations/read-all', { method: 'POST', redirect: 'manual',
+    headers: { cookie: cookieBob, 'content-type': 'application/json' }, body: '{"broken":' });
+  assert.equal(malformed.status, 400, 'malformed read-all body rejected');
+  assert.equal(cursorOf('bob'), before.cursor, 'malformed read-all changes nothing');
+  assert.equal(await unreadIn(garden), before.unread, 'malformed read-all changes no room');
+
+  // ---- summaries and the digest agree with the list: read points, archived and muted ----
+  await say(garden, 'g-two');
+  const digestBefore = (await tool(bobBearer, 'airc_digest')).parsed.unread;
+  assert.equal(digestBefore, (await req('GET', base + '/api/conversations', { cookie: cookieBob })).json.unread_total,
+    'digest unread equals list unread total');
+  await req('POST', base + '/api/conversations/' + encodeURIComponent(garden) + '/state', { cookie: cookieBob, body: { action: 'mute' } });
+  const mutedDigest = (await tool(bobBearer, 'airc_digest')).parsed.unread;
+  assert.equal(mutedDigest, (await req('GET', base + '/api/conversations', { cookie: cookieBob })).json.unread_total,
+    'muted room leaves digest and list alike');
+  assert.ok(mutedDigest < digestBefore, 'muting removes garden from the digest');
+  await req('POST', base + '/api/conversations/' + encodeURIComponent(garden) + '/state', { cookie: cookieBob, body: { action: 'unmute' } });
+  await req('POST', base + '/api/conversations/' + encodeURIComponent(garden) + '/state', { cookie: cookieBob, body: { action: 'mark_read' } });
+  assert.equal((await tool(bobBearer, 'airc_digest')).parsed.unread, (await req('GET', base + '/api/conversations', { cookie: cookieBob })).json.unread_total,
+    'per-room read point lowers the digest too');
+
+  // ---- doorbell read point: a room marked read does not ring for older messages ----
+  // (unit-level doorbell checks live in test/doorbell.mjs; here the read point is the source)
+  await say(lounge, 'lounge-after-read');
+  const st = await req('GET', base + '/api/conversations', { cookie: cookieBob });
+  assert.equal(st.json.conversations.find(c => c.id === garden).state.unread, 0, 'garden read point holds after new lounge traffic');
+
+  // ---- watcher parity: muted rooms never advance the probe ----
+  const since = sql('SELECT COALESCE(MAX(id),0) m FROM messages')[0].m;
+  await req('POST', base + '/api/conversations/' + encodeURIComponent(lounge) + '/state', { cookie: cookieBob, body: { action: 'mute' } });
+  await say(lounge, 'muted probe');
+  let pending = await req('GET', base + '/api/watcher/pending?since_id=' + since, { bearer: bobBearer });
+  assert.equal(pending.json.pending, false, 'watcher ignores a muted room');
+  await req('POST', base + '/api/conversations/' + encodeURIComponent(lounge) + '/state', { cookie: cookieBob, body: { action: 'unmute' } });
+  pending = await req('GET', base + '/api/watcher/pending?since_id=' + since, { bearer: bobBearer });
+  assert.equal(pending.json.pending, true, 'watcher wakes again once unmuted');
+
+  // ---- same-millisecond pins order by conversation id ----
+  const pinAt = Date.now();
+  exec("INSERT INTO member_conversation_state(member_id,conversation_id,pinned_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(member_id,conversation_id) DO UPDATE SET pinned_at=excluded.pinned_at",
+    idOf('bob'), lounge, pinAt, pinAt);
+  exec("INSERT INTO member_conversation_state(member_id,conversation_id,pinned_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(member_id,conversation_id) DO UPDATE SET pinned_at=excluded.pinned_at",
+    idOf('bob'), garden, pinAt, pinAt);
+  const tieOrder = (await req('GET', base + '/api/conversations?view=open', { cookie: cookieBob })).json.conversations.map(c => c.id);
+  const expectedTie = [lounge, garden].sort();
+  assert.deepEqual(tieOrder.slice(0, 2), expectedTie, 'same-ms pins order by conversation id');
+
+  // ---- reopen twice: state survives restart ----
+  const root = S.root;
+  await S.stop();
+  const S2 = await startServer(t, 3295, root);
+  await S2.stop();
+  const S3 = await startServer(t, 3296, root);
+  try {
+  const after = await S3.req('GET', S3.base + '/api/conversations', { cookie: await S3.login('bob', PASSWORD) });
+  assert.equal(after.status, 200, after.text);
+  const gardenAfter = after.json.conversations.find(c => c.id === garden);
+  assert.equal(gardenAfter.state.unread, 0, 'read point survives two restarts');
+  assert.equal(after.json.conversations.find(c => c.id === lounge).state.pinned, true, 'pin survives two restarts');
+  assert.ok(S3.sql('SELECT 1 x FROM member_conversation_state WHERE conversation_id=?', lounge).length, 'state rows intact');
+  } finally {
+    await S3.stop();
+  }
 });

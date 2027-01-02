@@ -75,3 +75,12 @@ test('mute decision: indefinite mute, snooze boundary and unmuted rows', () => {
   assert.equal(muteActive('500', 499), true, 'stored values compare numerically');
   assert.equal(mayWake({ muteUntil: MUTE_FOREVER }, at), false, 'camel-case state is accepted too');
 });
+
+// Archive decision: archiving silences wakes the same way mute does.
+test('archive decision: archived rooms do not wake, with or without a mute; unarchive restores', () => {
+  const at = 1_000_000;
+  assert.equal(mayWake({ archived: 0, mute_until: 0 }, at), true, 'unarchived, unmuted room wakes (positive control)');
+  assert.equal(mayWake({ archived: 1, mute_until: 0 }, at), false, 'archived room does not wake');
+  assert.equal(mayWake({ archived: 1, mute_until: at - 1 }, at), false, 'archived room stays silent after an expired snooze');
+  assert.equal(mayWake({ archived: 0, mute_until: at - 1 }, at), true, 'unarchived again: expired snooze wakes');
+});

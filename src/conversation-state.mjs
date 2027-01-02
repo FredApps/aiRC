@@ -12,14 +12,20 @@
 //   message in a closed conversation reopens it for every member whose row is
 //   closed.
 // - Archived: leaves the open list and the closed list; stays searchable. A
-//   new message does NOT unarchive it; it keeps counting as unread.
+//   new message does NOT unarchive it. Its own unread count is still reported
+//   (Archived list), but it is left out of unread_total, as are muted rooms.
+//   Archived rooms do not wake, doorbell, push or webhook their member, the
+//   same as muted ones; unarchiving restores wakes for messages sent after it.
 // - Muted/snoozed: the conversation does not wake, doorbell, push or webhook
-//   its member. The inbox and the conversation still show messages.
+//   its member. The inbox and the conversation still show messages. The room's
+//   own unread count is still reported; it is left out of unread_total.
 //   A snooze ends by itself when its time passes.
+// - Pins: pinned conversations come first, by pin time; two pins in the same
+//   millisecond are ordered by conversation id, so the order is deterministic.
 // - Unread: messages from others that the inbox would return, after the
 //   member's global read cursor and this conversation's read point.
 //   unread_total sums conversations that are neither archived nor muted.
-import { MUTE_FOREVER, muteActive } from './wake-state.mjs';
+import { MUTE_FOREVER, muteActive, mayWake } from './wake-state.mjs';
 
 export const CONVERSATION_VIEWS = ['open', 'closed', 'archived', 'all'];
 export const STATE_ACTIONS = ['close', 'reopen', 'archive', 'unarchive', 'mute', 'unmute', 'snooze', 'pin', 'unpin', 'mark_read', 'mark_all_read'];
@@ -128,10 +134,25 @@ export function createConversationState({ db, now = Date.now, canAccess, isParti
     return { id: conv.id, state: stateOf(memberById(auth.member.id), conv.id, at) };
   }
 
+  // Mark everything read. The global read cursor moves only when the caller can
+  // read every conversation; a limited connection (scoped OAuth grants) instead
+  // moves the per-conversation read point of each conversation it may read, so
+  // conversations outside its grants keep their unread state.
   function markAllRead(auth) {
     const at = now();
-    const maxId = db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
-    db.prepare('UPDATE members SET read_cursor=MAX(read_cursor,?) WHERE id=?').run(maxId, auth.member.id);
+    const all = db.prepare('SELECT id FROM conversations').all();
+    const visible = all.filter(c => canAccess(auth, c.id));
+    if (visible.length === all.length) {
+      const maxId = db.prepare('SELECT COALESCE(MAX(id),0) id FROM messages').get().id;
+      db.prepare('UPDATE members SET read_cursor=MAX(read_cursor,?) WHERE id=?').run(maxId, auth.member.id);
+    } else {
+      const upsert = db.prepare(`INSERT INTO member_conversation_state(member_id,conversation_id,read_through,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(member_id,conversation_id) DO UPDATE SET read_through=MAX(read_through,excluded.read_through), updated_at=excluded.updated_at`);
+      for (const c of visible) {
+        const top = maxIdIn(c.id);
+        if (top) upsert.run(auth.member.id, c.id, top, at);
+      }
+    }
     return { marked_all_read: true, unread_total: list(auth, 'all').unread_total, at };
   }
 
@@ -141,9 +162,9 @@ export function createConversationState({ db, now = Date.now, canAccess, isParti
     db.prepare('UPDATE member_conversation_state SET closed=0 WHERE conversation_id=? AND closed=1').run(conversationId);
   }
 
-  // True when this member's conversation is muted at `at`; used by every wake path.
+  // True when this member's conversation is muted or archived at `at`; used by every wake path.
   function wakeSuppressed(memberId, conversationId, at = now()) {
-    return muteActive(rowFor(memberId, conversationId).mute_until, at);
+    return !mayWake(rowFor(memberId, conversationId), at);
   }
 
   // Read points for the inbox and the pending probe.
@@ -151,5 +172,11 @@ export function createConversationState({ db, now = Date.now, canAccess, isParti
     return rowFor(memberId, conversationId).read_through;
   }
 
-  return { list, apply, conversationFor, stateOf, reopenOnMessage, wakeSuppressed, readThrough, unreadCount };
+  // Per-conversation flags used by summaries, so they agree with list().
+  function flagsFor(memberId, conversationId, at = now()) {
+    const row = rowFor(memberId, conversationId);
+    return { read_through: row.read_through, archived: !!row.archived, muted: muteActive(row.mute_until, at) };
+  }
+
+  return { list, apply, conversationFor, stateOf, reopenOnMessage, wakeSuppressed, readThrough, flagsFor, unreadCount };
 }
