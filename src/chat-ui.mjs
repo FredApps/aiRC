@@ -757,7 +757,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
       $(id).setAttribute('aria-pressed',String(!!on));
     const mute=s.muted_indefinitely?'Muted until you unmute.':s.muted_until?'Snoozed until '+
       new Date(s.muted_until).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'.':'';
-    const closedNote=s.archived?'Archived: stays searchable; a new message does not unarchive it.':s.closed?'Closed: a new message reopens it.':'';
+    const closedNote=s.archived?'Archived: stays searchable and does not wake you; a new message does not unarchive it. Unarchive to get wakes for new messages.':s.closed?'Closed: a new message reopens it.':'';
     $('stState').textContent=[mute,closedNote,s.unread?s.unread+' unread':''].filter(Boolean).join(' ');
     $('stError').textContent='';
   }

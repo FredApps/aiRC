@@ -14,6 +14,8 @@
 // - Archived: leaves the open list and the closed list; stays searchable. A
 //   new message does NOT unarchive it. Its own unread count is still reported
 //   (Archived list), but it is left out of unread_total, as are muted rooms.
+//   Archived rooms do not wake, doorbell, push or webhook their member, the
+//   same as muted ones; unarchiving restores wakes for messages sent after it.
 // - Muted/snoozed: the conversation does not wake, doorbell, push or webhook
 //   its member. The inbox and the conversation still show messages.
 //   A snooze ends by itself when its time passes.
@@ -22,7 +24,7 @@
 // - Unread: messages from others that the inbox would return, after the
 //   member's global read cursor and this conversation's read point.
 //   unread_total sums conversations that are neither archived nor muted.
-import { MUTE_FOREVER, muteActive } from './wake-state.mjs';
+import { MUTE_FOREVER, muteActive, mayWake } from './wake-state.mjs';
 
 export const CONVERSATION_VIEWS = ['open', 'closed', 'archived', 'all'];
 export const STATE_ACTIONS = ['close', 'reopen', 'archive', 'unarchive', 'mute', 'unmute', 'snooze', 'pin', 'unpin', 'mark_read', 'mark_all_read'];
@@ -159,9 +161,9 @@ export function createConversationState({ db, now = Date.now, canAccess, isParti
     db.prepare('UPDATE member_conversation_state SET closed=0 WHERE conversation_id=? AND closed=1').run(conversationId);
   }
 
-  // True when this member's conversation is muted at `at`; used by every wake path.
+  // True when this member's conversation is muted or archived at `at`; used by every wake path.
   function wakeSuppressed(memberId, conversationId, at = now()) {
-    return muteActive(rowFor(memberId, conversationId).mute_until, at);
+    return !mayWake(rowFor(memberId, conversationId), at);
   }
 
   // Read points for the inbox and the pending probe.

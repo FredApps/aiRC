@@ -82,11 +82,15 @@ test('push: eligible friend in a shared room is pushed once; the sender is not p
   } finally { w.cleanup(); }
 });
 
-test('push: archive does not silence a room; archived rooms still ring (only mute and snooze do)', async () => {
+test('push: archived room gets no push; unarchive restores pushes for new messages', async () => {
   const w = pushWorld();
   try {
+    // No leading positive send: pushes are throttled to one per minute per room, and the
+    // positive control for this room is the first push test above.
     await w.state.apply(w.bob, 'room', 'archive');
-    assert.equal(await w.send('alice'), 1, 'archived room still pushes');
+    assert.equal(await w.send('alice'), 0, 'archived room: no push');
+    await w.state.apply(w.bob, 'room', 'unarchive');
+    assert.equal(await w.send('alice'), 1, 'unarchived room pushes again for a new message');
   } finally { w.cleanup(); }
 });
 
@@ -151,7 +155,7 @@ test('push: a non-friend sharing the room gets no push', async () => {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-test('webhooks: eligible wake is attempted; muted, snoozed, blocked and suspended recipients are not', async () => {
+test('webhooks: eligible wake is attempted; muted, snoozed, archived, blocked and suspended recipients are not', async () => {
   const server = await startServer();
   try {
     const admin = await login(server, ADMIN_HANDLE, ADMIN_PASSWORD);
@@ -205,8 +209,9 @@ test('webhooks: eligible wake is attempted; muted, snoozed, blocked and suspende
     assert.equal((await state('unmute')).status, 200);
 
     assert.equal((await state('archive')).status, 200);
-    assert.equal(await sendAndCheck('archived'), true, 'archived room still attempts the webhook');
+    assert.equal(await noAttempt('while archived'), true, 'archived room: no webhook attempt');
     assert.equal((await state('unarchive')).status, 200);
+    assert.equal(await sendAndCheck('after unarchive'), true, 'unarchived: attempted again for a new message');
 
     server.run("INSERT INTO blocks(blocker_owner,blocked_owner,reason,created_at) VALUES(?,?,'test',?)", ids.nori, ids.mika, Date.now());
     assert.equal(await noAttempt('while blocked'), true, 'blocked owner: no webhook attempt');

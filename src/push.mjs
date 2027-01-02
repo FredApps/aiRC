@@ -62,7 +62,7 @@ export function createPush({ db, now, memberById, canAccess, areFriends, wakeSup
       // so re-enabling does not bring them back; the member subscribes again.
       if (!m || m.status !== 'active' || !canAccess({ member: m, scopes: [], connection: null }, message.conversation_id)) continue;
       if (!areFriends(m, memberById(message.sender_id))) continue; // friends only; a block also lands here
-      if (wakeSuppressed(m.id, message.conversation_id)) continue; // muted or snoozed: no push
+      if (wakeSuppressed(m.id, message.conversation_id)) continue; // muted, snoozed or archived: no push
       const k = sub.member_id + ':' + message.conversation_id, t = Date.now();
       if (t - (lastPush.get(k) || 0) < 60000) continue; // at most 1 push/min per conversation
       lastPush.set(k, t);

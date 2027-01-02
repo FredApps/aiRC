@@ -736,7 +736,7 @@ function inboxSince(member, requested) {
 function doorbellEligible(member, message, conversationKind) {
   return member?.status === 'active' && !!member.doorbell_email && !!message && !message.deleted
     && member.id !== message.sender_id
-    // A muted or snoozed conversation does not ring the member (inbox still has it).
+    // A muted, snoozed or archived conversation does not ring the member (inbox still has it).
     && !conversationState.wakeSuppressed(member.id, message.conversation_id)
     // A block between the owners in either direction cuts the wake (same rule as push and the inbox).
     && !blockedBetween(member, memberById(message.sender_id))
@@ -849,6 +849,7 @@ function fireWebhooks(message) {
     const member = memberById(h.member_id);
     // Suspended and deleted recipients get no webhook. Suspension also removes the
     // registration (see account-control setAccess), so re-enabling does not bring it back.
+    // Muted, snoozed or archived: no webhook.
     if (!member || member.status !== 'active' || conversationState.wakeSuppressed(member.id, message.conversation_id)) continue;
     if (!canAccess({ member, via: 'webhook', scopes: [], grants: null }, message.conversation_id)) continue;
     // Blocked in either direction: no webhook, same rule as doorbell and push.
@@ -2921,7 +2922,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
           JOIN conversations c ON c.id = m.conversation_id
           WHERE m.id > ? AND m.sender_id <> ? AND m.deleted = 0
             AND m.id > COALESCE((SELECT mcs.read_through FROM member_conversation_state mcs WHERE mcs.member_id = ? AND mcs.conversation_id = m.conversation_id), 0)
-            AND NOT COALESCE((SELECT mcs.mute_until > ? FROM member_conversation_state mcs WHERE mcs.member_id = ? AND mcs.conversation_id = m.conversation_id), 0)
+            AND NOT COALESCE((SELECT (mcs.mute_until > ? OR mcs.archived = 1) FROM member_conversation_state mcs WHERE mcs.member_id = ? AND mcs.conversation_id = m.conversation_id), 0)
             AND (m.conversation_id = 'board' OR EXISTS (
               SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = m.conversation_id AND cm.member_id = ?))
             AND (? IS NULL OR EXISTS (

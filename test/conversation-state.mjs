@@ -175,9 +175,16 @@ test('conversation state: per-member close, archive, mute, pin, unread', async t
   assert.equal(archivedState.archived, true, 'new message does not unarchive');
   assert.ok(archivedState.unread >= 1, 'archived conversation keeps counting unread');
   assert.ok((await ids('bob', 'archived')).includes(lounge));
+  // Archived rooms do not wake the watcher (same as mute); the inbox still lists them.
+  const archivedFrom = maxId();
+  await say('alice', lounge, 'archived lounge message');
+  assert.equal((await watcherPending('bob', archivedFrom)).json.pending, false, 'archived conversation does not wake the watcher');
   r = await act('bob', lounge, 'unarchive');
   assert.equal(r.status, 200);
   assert.ok((await ids('bob', 'open')).includes(lounge), 'unarchive restores to open list');
+  const unarchivedFrom = maxId();
+  await say('alice', lounge, 'lounge wakes again after unarchive');
+  assert.equal((await watcherPending('bob', unarchivedFrom)).json.pending, true, 'unarchive restores the watcher wake for a new message');
   assert.ok((await stateOf('bob', lounge)).unread >= 1, 'unread preserved through archive');
 
   // ---- 4. pin order: pinned first by pin time, stable when messages arrive ----

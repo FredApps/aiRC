@@ -27,8 +27,10 @@ export function muteActive(muteUntil, at) {
 }
 
 // The single decision used by the doorbell, web push, webhook and the
-// watcher's pending probe: a muted conversation must not wake its member.
-// Pull paths (airc_inbox, the conversation itself) are unaffected.
+// watcher's pending probe: a muted or archived conversation must not wake its
+// member. Archiving silences wakes like mute does; unarchiving restores them for
+// later messages. Pull paths (airc_inbox, the conversation itself) are unaffected.
 export function mayWake(state, at) {
+  if (state?.archived) return false;
   return !muteActive(state?.mute_until ?? state?.muteUntil ?? 0, at);
 }
