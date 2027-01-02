@@ -8,6 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -49,7 +50,7 @@ async function startServer(t, port) {
       { body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, ...auth });
     const raw = r.json?.result?.content?.[0]?.text ?? '';
     let parsed = null; try { parsed = JSON.parse(raw); } catch {}
-    return { status: r.status, ok: r.status === 200 && !r.json?.result?.isError, text: raw, parsed };
+    return { status: r.status, ok: r.status === 200 && !r.json?.result?.isError, text: raw, parsed, cacheControl: r.cacheControl };
   };
   const login = async (handle, password, extra = {}) => (await req('POST', base + '/login', { form: { handle, password }, ...extra })).cookie;
   const sql = (query, ...args) => {
@@ -633,4 +634,194 @@ test('account control: a held admin request is refused when the admin is demoted
   assert.ok(res.status === 403 || res.status === 401, 'demoted admin: held request refused, got ' + res.status + ' ' + res.text);
   assert.equal(sql("SELECT status FROM members WHERE handle='bob'")[0].status, 'active', 'nothing changed by the refused request');
   assert.equal(sql("SELECT COUNT(*) n FROM audit WHERE action='admin.member.suspend' AND target='bob'")[0].n, 0, 'no suspend audit for the refused request');
+});
+
+// ---- fix round: MCP secret responses, REST account scope, transfer cleanup ----
+const writeDb = (root, query, ...args) => {
+  const db = new DatabaseSync(path.join(root, 'airc.sqlite'));
+  try { return db.prepare(query).run(...args); } finally { db.close(); }
+};
+
+test('account control: MCP secret responses carry Cache-Control: no-store', async t => {
+  const S = await startServer(t, 3280);
+  const { tool } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  const bob = await mk({ handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD, mint_key: true });
+  await mk({ handle: 'bobbot', display_name: 'bobbot', type: 'muse', owner_handle: 'bob', mint_key: true });
+  await mk({ handle: 'erin', display_name: 'erin', type: 'human', password: PASSWORD });
+
+  // Rotated bot key: a one-time secret returned through MCP.
+  let r = await tool({ bearer: bob.api_key }, 'airc_rotate_bot_key', { handle: 'bobbot' });
+  assert.equal(r.ok, true, r.text);
+  assert.ok(r.parsed?.api_key, 'rotated key is returned');
+  assert.equal(r.cacheControl, 'no-store', 'MCP rotated key response is not cacheable');
+  const bobbotKey = r.parsed.api_key;
+
+  // Reset link: a one-time secret returned through the MCP admin tool.
+  r = await tool({ cookie: fred }, 'airc_admin_member', { action: 'reset_link', handle: 'erin' });
+  assert.equal(r.ok, true, r.text);
+  assert.ok(r.parsed?.reset_url, 'reset link is returned');
+  assert.equal(r.cacheControl, 'no-store', 'MCP reset link response is not cacheable');
+
+  // Webhook secret: shown once through MCP.
+  r = await tool({ bearer: bobbotKey }, 'airc_register_webhook', { url: 'https://example.com/airc-hook' });
+  assert.equal(r.ok, true, r.text);
+  assert.ok(r.parsed?.secret, 'webhook secret is returned');
+  assert.equal(r.cacheControl, 'no-store', 'MCP webhook secret response is not cacheable');
+
+  // Every MCP JSON response is no-store, including non-secret ones.
+  r = await tool({ bearer: bobbotKey }, 'airc_whoami');
+  assert.equal(r.cacheControl, 'no-store', 'ordinary MCP responses are no-store too');
+});
+
+test('account control: destructive REST admin routes need airc:account for OAuth tokens', async t => {
+  const S = await startServer(t, 3281);
+  const { base, req, login, sql } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  await mk({ handle: 'erin', display_name: 'erin', type: 'human', password: PASSWORD });
+  await mk({ handle: 'frank', display_name: 'frank', type: 'human', password: PASSWORD });
+  await mk({ handle: 'erinbot', display_name: 'erinbot', type: 'muse', owner_handle: 'erin', mint_key: true });
+  await mk({ handle: 'delbot', display_name: 'delbot', type: 'muse', owner_handle: 'frank' });
+  const opBot = await mk({ handle: 'opbot', display_name: 'opbot', type: 'muse', owner_handle: 'fred', role: 'operator', mint_key: true });
+  const id = h => sql('SELECT id FROM members WHERE handle=?', h)[0].id;
+  const erinCookie = await login('erin', PASSWORD);
+  const erinbotConn = await oauthConnect(S, { cookie: erinCookie, memberId: id('erinbot'), scope: 'airc:read airc:reply' });
+  const connId = sql('SELECT id FROM connections WHERE member_id=? ORDER BY created_at DESC LIMIT 1', id('erinbot'))[0].id;
+  assert.equal(erinbotConn.access.length > 0, true);
+  // Same admin, two OAuth tokens: one generic (no account grant), one with airc:account.
+  const fredNo = await oauthConnect(S, { cookie: fred, memberId: id('fred'), scope: 'airc:read airc:reply' });
+  const fredAcc = await oauthConnect(S, { cookie: fred, memberId: id('fred'), scope: ACCOUNT_SCOPE, grantAccount: true });
+  const opConn = await oauthConnect(S, { cookie: fred, memberId: id('opbot'), scope: 'airc:read airc:reply' });
+  const snapshot = () => JSON.stringify({
+    members: sql('SELECT handle, status, role, type, owner_id FROM members ORDER BY handle'),
+    resets: sql('SELECT COUNT(*) n FROM reset_tokens')[0].n,
+    connections: sql('SELECT id, revoked FROM connections ORDER BY id'),
+    audit: sql('SELECT COUNT(*) n FROM audit')[0].n,
+  });
+  // The seven destructive routes (route, method, path, body).
+  const routes = [
+    ['member suspend', 'POST', '/api/admin/members/erin/suspend', { suspended: true }],
+    ['role change', 'POST', '/api/admin/members/erin/role', { role: 'operator' }],
+    ['ownership change', 'POST', '/api/admin/members/erinbot/owner', { owner_handle: 'frank' }],
+    ['member type change', 'POST', '/api/admin/members/erinbot/type', { type: 'agent' }],
+    ['reset link', 'POST', '/api/admin/members/erin/reset-link', {}],
+    ['connection revoke', 'POST', `/api/admin/connections/${connId}/revoke`, {}],
+    ['member delete', 'DELETE', '/api/admin/members/delbot', undefined],
+  ];
+
+  // Deny: a token without airc:account is refused on every route, before any lookup or write.
+  for (const [name, method, url, body] of routes) {
+    const before = snapshot();
+    const r = await req(method, base + url, { bearer: fredNo.access, body });
+    assert.equal(r.status, 403, name + ': ' + r.text);
+    assert.ok(/missing airc:account authority/.test(r.text), name + ': ' + r.text);
+    assert.equal(snapshot(), before, name + ': refused token changed nothing');
+  }
+  // Operator OAuth token without a delegation and without airc:account: refused too.
+  let s = await req('POST', base + '/api/admin/members/frank/suspend', { bearer: opConn.access, body: { suspended: true } });
+  assert.equal(s.status, 403, 'operator OAuth without airc:account refused: ' + s.text);
+  assert.equal(sql("SELECT status FROM members WHERE handle='frank'")[0].status, 'active');
+
+  // Delegated operator path (API key, recorded delegation) is unchanged: it still works.
+  s = await req('POST', base + '/api/delegations', { cookie: fred, body: { operator: 'opbot', action: 'member.suspend',
+    target: 'frank', params: { suspended: true }, max_uses: 2 } });
+  assert.equal(s.status, 201, s.text);
+  const dlg = s.json.delegation.id;
+  s = await req('POST', base + '/api/admin/members/frank/suspend', { bearer: opBot.api_key, body: { suspended: true, delegation_id: dlg } });
+  assert.equal(s.status, 200, 'delegated operator API-key path unchanged: ' + s.text);
+  assert.equal(sql("SELECT status FROM members WHERE handle='frank'")[0].status, 'suspended');
+  // An operator OAuth token presenting the delegation keeps the delegated path too.
+  s = await req('POST', base + '/api/admin/members/frank/suspend', { bearer: opConn.access, body: { suspended: true, delegation_id: dlg } });
+  assert.equal(s.status, 200, 'delegated operator OAuth path unchanged: ' + s.text);
+
+  // Allow: airc:account tokens and browser sessions work on all seven routes.
+  // frank was suspended above, and a suspended human cannot take ownership: reactivate first.
+  s = await req('POST', base + '/api/admin/members/frank/suspend', { cookie: fred, body: { suspended: false } });
+  assert.equal(s.status, 200, s.text);
+  s = await req('POST', base + '/api/admin/members/erin/reset-link', { bearer: fredAcc.access, body: {} });
+  assert.equal(s.status, 201, 'account token: reset link allowed: ' + s.text);
+  s = await req('POST', base + '/api/admin/members/erin/suspend', { cookie: fred, body: { suspended: true } });
+  assert.equal(s.status, 200, 'session cookie: suspend allowed: ' + s.text);
+  s = await req('POST', base + '/api/admin/members/erin/role', { bearer: fredAcc.access, body: { role: 'operator' } });
+  assert.equal(s.status, 200, 'account token: role change allowed: ' + s.text);
+  s = await req('POST', base + '/api/admin/members/erinbot/owner', { bearer: fredAcc.access, body: { owner_handle: 'frank' } });
+  assert.equal(s.status, 200, 'account token: ownership change allowed: ' + s.text);
+  s = await req('POST', base + '/api/admin/members/erinbot/type', { bearer: fredAcc.access, body: { type: 'agent' } });
+  assert.equal(s.status, 200, 'account token: type change allowed: ' + s.text);
+  s = await req('POST', `${base}/api/admin/connections/${connId}/revoke`, { bearer: fredAcc.access, body: {} });
+  assert.equal(s.status, 200, 'account token: connection revoke allowed: ' + s.text);
+  s = await req('DELETE', base + '/api/admin/members/delbot', { bearer: fredAcc.access });
+  assert.equal(s.status, 200, 'account token: member delete allowed: ' + s.text);
+  assert.equal(sql("SELECT revoked FROM connections WHERE id=?", connId)[0].revoked, 1);
+  assert.equal(sql("SELECT owner_id=? AS ok FROM members WHERE handle='erinbot'", id('frank'))[0].ok, 1);
+});
+
+test('account control: transfer retires signing keys and drops notification rows, atomically', async t => {
+  const S = await startServer(t, 3282);
+  const { base, req, tool, login, sql, root } = S;
+  const { fred, mk } = await startFixtureAdmin(S);
+  await mk({ handle: 'alice', display_name: 'alice', type: 'human', password: PASSWORD });
+  const bob = await mk({ handle: 'bob', display_name: 'bob', type: 'human', password: PASSWORD, mint_key: true });
+  const sigbot = await mk({ handle: 'sigbot', display_name: 'sigbot', type: 'muse', owner_handle: 'alice', mint_key: true });
+  const id = h => sql('SELECT id FROM members WHERE handle=?', h)[0].id;
+  const pem = (await import('node:crypto')).generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' });
+  let r = await tool({ bearer: sigbot.api_key }, 'airc_register_key', { public_key_pem: pem });
+  assert.equal(r.ok, true, r.text);
+  const now = Date.now();
+  const seedNotifications = (owner) => {
+    writeDb(root, 'INSERT INTO webhooks(id,member_id,url,secret,created_at) VALUES(?,?,?,?,?)', 'wh_' + owner, id(owner), 'https://example.com/' + owner, 'whsec_' + owner, now);
+    writeDb(root, 'INSERT INTO push_subs(id,member_id,endpoint,p256dh,auth,created_at) VALUES(?,?,?,?,?,?)', 'ps_' + owner, id(owner), 'https://push.example/' + owner, 'p', 'a', now);
+    writeDb(root, 'INSERT INTO doorbell_pending(member_id,message_ids,next_attempt_at,updated_at) VALUES(?,?,?,?)', id(owner), '[1]', now, now);
+  };
+  seedNotifications('sigbot');
+  writeDb(root, 'INSERT INTO webhooks(id,member_id,url,secret,created_at) VALUES(?,?,?,?,?)', 'wh_bob_own', id('bob'), 'https://example.com/bob-own', 'whsec_bob', now);
+  const counts = h => ({ ...sql(`SELECT (SELECT COUNT(*) FROM webhooks WHERE member_id=?) w, (SELECT COUNT(*) FROM push_subs WHERE member_id=?) p,
+    (SELECT COUNT(*) FROM doorbell_pending WHERE member_id=?) d`, id(h), id(h), id(h))[0] });
+  assert.deepEqual(counts('sigbot'), { w: 1, p: 1, d: 1 }, 'seeded');
+
+  // Transfer alice -> bob: signing key retired and notification rows removed in the same change.
+  let s = await req('POST', base + '/api/admin/members/sigbot/owner', { cookie: fred, body: { owner_handle: 'bob' } });
+  assert.equal(s.status, 200, s.text);
+  assert.deepEqual(counts('sigbot'), { w: 0, p: 0, d: 0 }, 'old owner notification registrations and pending rows gone');
+  const ck = sql('SELECT retired_at, retire_reason FROM client_keys WHERE member_id=?', id('sigbot'));
+  assert.equal(ck.length, 1);
+  assert.ok(ck[0].retired_at, 'signing key retired');
+  assert.equal(ck[0].retire_reason, 'ownership_transfer');
+  assert.deepEqual(counts('bob'), { w: 1, p: 0, d: 0 }, 'new owner registrations unaffected');
+  assert.equal((await tool({ bearer: bob.api_key }, 'airc_whoami')).ok, true, 'new owner key unaffected');
+  assert.equal((await tool({ bearer: sigbot.api_key }, 'airc_whoami')).ok, false, 'old owner key refused');
+  const meta = JSON.parse(sql("SELECT metadata FROM audit WHERE action='admin.ownership.change' AND target='sigbot' ORDER BY id DESC LIMIT 1")[0].metadata);
+  assert.equal(meta.signing_keys_retired, 1);
+  assert.equal(meta.notification_registrations_removed, 2);
+  assert.equal(meta.doorbell_pending_removed, 1);
+
+  // The old signing key is refused: bob mints a fresh bot key and signs a post with the retired key.
+  r = await tool({ bearer: bob.api_key }, 'airc_rotate_bot_key', { handle: 'sigbot' });
+  assert.equal(r.ok, true, r.text);
+  const fresh = r.parsed.api_key;
+  r = await tool({ bearer: fresh }, 'airc_reply', { conversation_id: 'board', body: 'signed after transfer', client_msg_id: 'sig1', client_signature: 'AAAA' });
+  assert.equal(r.ok, false, 'signed post with retired signing key refused');
+  assert.ok(/no active client key/.test(r.text), r.text);
+
+  // Forced failure: the new owner's notice cannot be written, so the whole transfer rolls back.
+  // Re-seed the bot's live state, then transfer back to alice and fail on the notice row.
+  r = await tool({ bearer: fresh }, 'airc_register_key', { public_key_pem: pem });
+  assert.equal(r.ok, true, r.text);
+  seedNotifications('sigbot');
+  writeDb(root, "CREATE TRIGGER fail_notice BEFORE INSERT ON audit WHEN NEW.action='admin.ownership.notice' BEGIN SELECT RAISE(ABORT, 'forced failure'); END");
+  const owner = () => sql("SELECT owner_id=? AS ok FROM members WHERE handle='sigbot'", id('bob'))[0].ok;
+  const keysBefore = sql("SELECT COUNT(*) n FROM api_keys WHERE member_id=? AND revoked=0", id('sigbot'))[0].n;
+  const auditBefore = sql('SELECT COUNT(*) n FROM audit')[0].n;
+  s = await req('POST', base + '/api/admin/members/sigbot/owner', { cookie: fred, body: { owner_handle: 'alice' } });
+  assert.equal(s.status, 400, 'forced failure refuses the transfer: ' + s.text);
+  assert.equal(owner(), 1, 'owner unchanged after rollback');
+  assert.deepEqual(counts('sigbot'), { w: 1, p: 1, d: 1 }, 'notification rows intact after rollback');
+  assert.equal(sql("SELECT COUNT(*) n FROM client_keys WHERE member_id=? AND retired_at IS NULL", id('sigbot'))[0].n, 1, 'new signing key still active');
+  assert.equal(sql("SELECT COUNT(*) n FROM api_keys WHERE member_id=? AND revoked=0", id('sigbot'))[0].n, keysBefore, 'api keys intact after rollback');
+  assert.equal(sql('SELECT COUNT(*) n FROM audit')[0].n, auditBefore, 'no audit rows from the rolled-back transfer');
+  assert.equal((await tool({ bearer: fresh }, 'airc_whoami')).ok, true, 'bot key still works after rollback');
+  writeDb(root, 'DROP TRIGGER fail_notice');
+  s = await req('POST', base + '/api/admin/members/sigbot/owner', { cookie: fred, body: { owner_handle: 'alice' } });
+  assert.equal(s.status, 200, 'same transfer succeeds once the fault is gone: ' + s.text);
+  assert.deepEqual(counts('sigbot'), { w: 0, p: 0, d: 0 });
 });
