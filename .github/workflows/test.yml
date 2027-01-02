@@ -38,3 +38,5 @@ jobs:
       - run: node test/browser-account.mjs
       - run: node test/browser-conversations.mjs
       - run: node test/browser-social.mjs
+      - run: node test/browser-chat.mjs
+      - run: node test/browser-breakpoints.mjs

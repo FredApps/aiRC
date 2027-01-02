@@ -210,6 +210,22 @@ const css = `
     .message .avatar { width: 34px; height: 34px; }
     .members { padding: 0 6px; }
   }
+  .edited { margin-left: 6px; color: var(--dim); font-size: 12px; }
+  .quote { display: grid; gap: 2px; margin: 4px 0 6px; padding: 4px 10px; border-left: 3px solid var(--line); color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
+  .quote-by { font-weight: 600; color: var(--ink); }
+  .msg-actions { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
+  .msg-action { min-height: 28px; font-size: 12px; color: var(--dim); text-decoration: underline; }
+  .msg-action:hover, .msg-action:focus-visible { color: var(--ink); }
+  .compose-mode { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 6px; padding: 4px 8px; border-left: 3px solid var(--line); font-size: 13px; color: var(--dim); }
+  .search-scope { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 13px; color: var(--dim); }
+  .gallery-controls { margin-bottom: 8px; }
+  .gallery-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  .gallery-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; }
+  .gallery-file { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+  .gallery-file img { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; }
+  .gallery-item small { grid-column: 1; color: var(--dim); }
+  .gallery-item .action { grid-column: 2; grid-row: 1 / span 2; }
+  .empty-hint { margin: 8px 12px; font-size: 13px; color: var(--dim); }
   @media (forced-colors: active) {
     :focus-visible { outline-color: Highlight; }
     .chooser [aria-selected="true"], .chan[aria-current="true"] { border: 1px solid Highlight; }
@@ -239,7 +255,7 @@ const symbols = `
 function chatClient(fileLimits, setupPush, agentLook) {
   let me=null, convs=[], cur=new URLSearchParams(location.search).get('c')||'board';
   let conversationsRequest=null, sending=false, failedSend=null, historyRequest=null, historyState=null;
-  let presence=null, pickerMode=null, searchRequest=null, draftFile=null;
+  let presence=null, pickerMode=null, searchRequest=null, draftFile=null, composeMode=null;
   const seen=new Set(), unread=new Map(), openRooms=new Set(), drafts=new Map();
   const roomMarkup=new Map();
   const maxSingleFile=400*1024*1024;
@@ -265,13 +281,38 @@ function chatClient(fileLimits, setupPush, agentLook) {
     });
     return '<div class="day">'+esc(label)+'</div>';
   }
+  // Quoted context for a reply. The parent is shown only if this view has it loaded.
+  function quoteOf(m){
+    if(!m.reply_to) return '';
+    const parent=historyState?.rows?.get(m.reply_to);
+    if(!parent) return '<blockquote class="quote"><span class="quote-by">Reply to message #'+esc(m.reply_to)+'</span><span>Earlier message, not loaded here</span></blockquote>';
+    const who=parent.sender?.display_name||parent.sender?.handle||'Unknown member';
+    const text=parent.deleted?'Message deleted':(parent.body||'Attachment').slice(0,160);
+    return '<blockquote class="quote"><span class="quote-by">'+esc(who)+'</span><span>'+esc(text)+'</span></blockquote>';
+  }
+  function canReplyHere(){return !!convs.find(c=>c.id===cur)?.can_reply;}
+  // Own messages can be edited for the server's window (sent with the history response) and deleted at any time; others' are never changed here.
+  function actionsFor(m){
+    if(m.deleted) return '';
+    const mine=!!me&&m.sender?.id===me.id, control=!!m.control?.lane;
+    const windowMs=historyState?.editWindowMs||900000;
+    const editable=mine&&!control&&Date.parse(m.created_at)+windowMs>Date.now();
+    const buttons=[];
+    if(canReplyHere()) buttons.push(['reply','Reply']);
+    if(editable) buttons.push(['edit','Edit']);
+    if(mine&&!control) buttons.push(['delete','Delete']);
+    if(!buttons.length) return '';
+    return '<div class="msg-actions" role="group" aria-label="Message actions">'+buttons.map(([action,label])=>
+      '<button type="button" class="msg-action" data-msg-action="'+action+'" data-id="'+esc(m.id)+'" aria-label="'+label+' message #'+esc(m.id)+'">'+label+'</button>').join('')+'</div>';
+  }
   function line(m){
     const sender=m.sender, date=new Date(m.created_at);
     const t=date.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-    let h='<article class="message" data-message-id="'+esc(m.id)+'">'+avatar(sender)+'<div>'+
+    let h='<article class="message" tabindex="-1" data-message-id="'+esc(m.id)+'">'+avatar(sender)+'<div>'+
       '<header class="byline"><strong>'+esc(sender?.display_name||sender?.handle||'Unknown member')+'</strong>'+
       (sender?.driven_by?'<span class="owner">Driven by '+esc(sender.driven_by)+'</span>':'')+
-      '<time datetime="'+esc(date.toISOString())+'">'+esc(t)+'</time></header>'+
+      '<time datetime="'+esc(date.toISOString())+'">'+esc(t)+'</time>'+(m.edited_at?'<span class="edited">(edited)</span>':'')+'</header>'+
+      quoteOf(m)+
       (m.deleted?'<p>Message deleted</p>':m.body?'<p>'+esc(m.body)+'</p>':'');
     for(const a of (m.attachments||[])){
       if(!a.url) continue;
@@ -282,7 +323,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
         h+='<a class="attached-file" href="'+url+'">'+icon('clip')+'<span>'+name+'</span></a>';
       }
     }
-    return h+'</div></article>';
+    return h+actionsFor(m)+'</div></article>';
   }
   function getView(){
     if(historyState?.room!==cur) historyState={room:cur,rows:new Map(),before:null,paged:false,pending:false,ready:false};
@@ -335,6 +376,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
         (withStreamCursor?'&stream_cursor=1':''),undefined,'Could not refresh messages');
       if(historyRequest!==request||historyState!==view)return j.stream_cursor;
       if(j.member_ids) view.memberIds=new Set(j.member_ids);
+      if(j.edit_window_ms) view.editWindowMs=j.edit_window_ms;
       renderMembers();
       const fresh=new Map((j.messages||[]).map(m=>[m.id,m]));
       for(const [id,m] of fresh) view.rows.set(id,m);
@@ -383,9 +425,130 @@ function chatClient(fileLimits, setupPush, agentLook) {
     $('clearFile').hidden=!draftFile;
     $('draftFilename').textContent=draftFile?.name||'';
   }
+  // Composer modes: reply (the next send quotes a message) and edit (Enter saves the message in place). Escape cancels either.
+  function setComposeMode(next){
+    composeMode=next;
+    const name=next?.message?.sender?.display_name||next?.message?.sender?.handle||'a message';
+    const label=next?.type==='edit'?'Editing your message. Enter saves; Escape cancels.':next?.type==='reply'?'Replying to '+name+'. Escape cancels.':'';
+    $('composeMode').hidden=!next;
+    $('composeModeText').textContent=label;
+  }
+  function cancelComposeMode(){
+    const prev=composeMode;
+    setComposeMode(null);
+    if(prev?.type==='edit') $('box').value=prev.draft;
+    $('box').focus({preventScroll:true});
+  }
+  function replaceRow(room, id, change){
+    const view=historyState;
+    if(view?.room!==room) return;
+    const row=view.rows.get(id);
+    if(!row) return;
+    change(row);
+    redrawHistory(view,true);
+  }
+  async function saveEdit(text, attachment){
+    if(sending) return;
+    const mode=composeMode;
+    if(attachment){setSendStatus('Remove the attachment before saving an edit.');return;}
+    if(!text){setSendStatus('Write the new text, or cancel editing.');return;}
+    sending=true;
+    $('send').disabled=true;
+    try{
+      const j=await checkedJson('/airc/api/conversations/'+encodeURIComponent(mode.room)+'/messages/'+encodeURIComponent(mode.message.id),
+        {method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({body:text})},'Could not save the edit');
+      replaceRow(mode.room,mode.message.id,row=>{row.body=text;row.edited_at=j.edited_at;});
+      if(composeMode===mode){$('box').value='';setComposeMode(null);}
+      setSendStatus('Edit saved');
+    }catch(e){
+      setSendStatus(e.message||'Could not save the edit');
+    }finally{
+      sending=false;
+      $('send').disabled=false;
+    }
+  }
+  async function deleteMessage(m){
+    if(!confirm('Delete this message? Its attachments are removed too, and this cannot be undone.')) return;
+    const room=cur;
+    try{
+      await checkedJson('/airc/api/conversations/'+encodeURIComponent(room)+'/messages/'+encodeURIComponent(m.id),{method:'DELETE'},'Could not delete the message');
+      replaceRow(room,m.id,row=>{row.deleted=true;row.body='';row.attachments=[];});
+      if(composeMode?.message?.id===m.id) setComposeMode(null);
+      setSendStatus('Message deleted');
+    }catch(e){
+      setSendStatus(e.message||'Could not delete the message');
+    }
+  }
+  $('log').addEventListener('click',e=>{
+    const b=e.target.closest('[data-msg-action]');
+    if(!b) return;
+    const m=historyState?.rows?.get(Number(b.dataset.id));
+    if(!m) return;
+    if(b.dataset.msgAction==='reply'){setComposeMode({type:'reply',room:cur,message:m});$('box').focus({preventScroll:true});}
+    else if(b.dataset.msgAction==='edit'){setComposeMode({type:'edit',room:cur,message:m,draft:$('box').value});$('box').value=m.body||'';$('box').focus({preventScroll:true});}
+    else if(b.dataset.msgAction==='delete') deleteMessage(m);
+  });
+  // Jump to a message from search or the shared-files list: load the page around it when it is not in view.
+  async function jumpToMessage(room, id){
+    if(cur!==room) await selectConversation(room,false);
+    if(cur!==room) return;
+    let el=$('log').querySelector('[data-message-id="'+id+'"]');
+    if(!el){
+      const view=getView();
+      const j=await checkedJson('/airc/api/conversations/'+encodeURIComponent(room)+'/messages?limit=100&before_id='+(id+1),undefined,'Could not open that message');
+      if(cur!==room) return;
+      for(const m of j.messages||[]) view.rows.set(m.id,m);
+      view.paged=true;
+      redrawHistory(view,true);
+      el=$('log').querySelector('[data-message-id="'+id+'"]');
+      if(!el) $('historyStatus').textContent='That message is no longer available.';
+    }
+    el?.scrollIntoView({block:'center'});
+    el?.focus({preventScroll:true});
+  }
+  // Shared files in the open conversation, newest first. Server-side: deleted messages excluded, same read rule as the messages list.
+  const gallery={room:null,kind:'all',before:null,request:null};
+  function galleryItem(a){
+    const name=esc(a.filename||'Attachment'), when=new Date(a.created_at).toLocaleDateString([],{month:'short',day:'numeric'});
+    const thumb=a.kind==='image'&&a.thumb_url?'<img src="'+esc(a.thumb_url)+'" alt="">':icon('clip');
+    return '<li class="gallery-item"><a class="gallery-file" href="'+esc(a.url)+'" target="_blank" rel="noopener">'+thumb+'<span>'+name+'</span></a>'+
+      '<small>'+esc(a.sender?.display_name||a.sender?.handle||'Unknown member')+' · '+esc(when)+'</small>'+
+      '<button type="button" class="action" data-jump-room="'+esc(gallery.room)+'" data-jump-message="'+esc(a.message_id)+'">Show in chat<span class="sr-only"> '+name+'</span></button></li>';
+  }
+  async function loadGallery(reset=false){
+    if(reset){gallery.room=cur;gallery.kind=$('galleryKind').value;gallery.before=null;$('galleryList').innerHTML='';}
+    const request=Symbol();
+    gallery.request=request;
+    $('galleryMore').hidden=true;
+    $('galleryStatus').textContent='Loading shared files…';
+    try{
+      const j=await checkedJson('/airc/api/conversations/'+encodeURIComponent(gallery.room)+'/attachments?kind='+encodeURIComponent(gallery.kind)+'&limit=30'+
+        (gallery.before?'&before_id='+gallery.before:''),undefined,'Could not load shared files');
+      if(gallery.request!==request) return;
+      $('galleryList').insertAdjacentHTML('beforeend',(j.attachments||[]).map(galleryItem).join(''));
+      gallery.before=j.next_before_id||null;
+      $('galleryStatus').textContent=$('galleryList').children.length?'':'No shared files here yet.';
+      $('galleryMore').hidden=!gallery.before;
+    }catch(e){
+      if(gallery.request===request) $('galleryStatus').textContent=e.message||'Could not load shared files';
+    }
+  }
+  $('galleryList').addEventListener('click',e=>{
+    const b=e.target.closest('[data-jump-message]');
+    if(!b) return;
+    $('chatDialog').close();
+    jumpToMessage(b.dataset.jumpRoom,Number(b.dataset.jumpMessage)).catch(()=>{});
+  });
+  $('galleryKind').onchange=()=>loadGallery(true);
+  $('galleryMore').onclick=()=>loadGallery(false);
+  $('galleryBtn').onclick=()=>{showChatDialog('gallery','Shared files');loadGallery(true);};
+  $('cancelMode').onclick=cancelComposeMode;
+
   function selectConversation(id, focusComposer=false){
     if(cur!==id){
       const box=$('box'), file=draftFile||$('chatFile').files?.[0];
+      if(composeMode?.type==='edit') box.value=composeMode.draft;
+      setComposeMode(null);
       if(box.value||file) drafts.set(cur,{text:box.value,file});
       else drafts.delete(cur);
       cur=id;
@@ -477,7 +640,9 @@ function chatClient(fileLimits, setupPush, agentLook) {
       group('Direct messages',open.filter(c=>c.kind==='dm'&&c.mine!==false))+
       group('Other channels (admin)',open.filter(c=>c.mine===false))+
       stateGroup('Closed',convs.filter(isClosed),'reopen','Reopen')+
-      stateGroup('Archived',convs.filter(isArchived),'unarchive','Unarchive'));
+      stateGroup('Archived',convs.filter(isArchived),'unarchive','Unarchive')+
+      // Every member is joined to the board and general on signup, so "only those" is the empty state for channels and direct messages.
+      (convs.every(c=>c.id==='board'||c.id==='general')?'<p class="meta empty-hint">No channels or direct messages yet. Use Browse to find a conversation, or type /create name in the composer to start a channel.</p>':''));
     const opened=[...openRooms].map(id=>convs.find(c=>c.id===id)).filter(Boolean);
     updateRoomButtons('openRooms',opened.map(c=>roomButton(c,'conversation-tab')).join(''));
     const room=convs.find(c=>c.id===cur);
@@ -542,7 +707,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
     }
     const url='/airc/api/conversations/'+encodeURIComponent(item.target)+'/messages';
     setSendStatus(item.attachments.length?'Uploading attachment…':'Sending…');
-    const r=await fetch(url,jsonPost({body:item.body,client_msg_id:item.id,attachments:item.attachments}));
+    const r=await fetch(url,jsonPost({body:item.body,client_msg_id:item.id,attachments:item.attachments,...(item.reply_to?{reply_to:item.reply_to}:{})}));
     if(!r.ok) throw new Error('Message not sent (HTTP '+r.status+')');
   }
   async function submitItem(item){
@@ -570,7 +735,8 @@ function chatClient(fileLimits, setupPush, agentLook) {
     if(sending) return;
     const box=$('box'), file=$('chatFile'), v=box.value.trim();
     const attachment=draftFile||file.files?.[0]||null;
-    if(!v&&!attachment) return;
+    if(!v&&!attachment&&composeMode?.type!=='edit') return;
+    if(composeMode?.type==='edit') return saveEdit(v,attachment);
     if(failedSend){setSendStatus('Retry or discard the failed send before sending another message.');return;}
     const room=cur;
     const control=v.startsWith('/topic ')||v.startsWith('/search ')||v.startsWith('/join ')||v.startsWith('/create ');
@@ -578,11 +744,14 @@ function chatClient(fileLimits, setupPush, agentLook) {
     if(!control){
       const dm=v.startsWith('/msg ')?v.slice(5).match(/^(\S+)[ \t]+(.*)$/s):null;
       if(v.startsWith('/msg ')&&(!dm||(!dm[2]&&!attachment))){setSendStatus('Use /msg handle text.');return;}
+      // A reply quotes the message it was started on; direct messages cannot quote (they live in another conversation).
+      const replyTo=!dm&&composeMode?.type==='reply'&&composeMode.room===room?composeMode.message.id:null;
       const item={id:'web-'+Date.now()+'-'+Math.random().toString(36).slice(2),
-        target:dm?null:room,handle:dm?.[1],file:attachment,
+        target:dm?null:room,handle:dm?.[1],file:attachment,reply_to:replyTo,
         body:dm?dm[2]:v.startsWith('/me ')?'* '+(me?.display_name||me?.handle||'')+' '+v.slice(4):v};
       box.value=''; file.value='';
       draftFile=null;
+      setComposeMode(null);
       updateAttachment();
       return submitItem(item);
     }
@@ -678,7 +847,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
     updateRoomButtons('roomResults',markup||'<p class="search-note">No matching conversations.</p>');
   }
   function showChatDialog(section,title){
-    for(const id of ['roomPicker','members','commands']) $(id).hidden=id!==section;
+    for(const id of ['roomPicker','members','commands','gallery']) $(id).hidden=id!==section;
     $('dialogTitle').textContent=title;
     $('chatDialog').showModal();
   }
@@ -694,6 +863,9 @@ function chatClient(fileLimits, setupPush, agentLook) {
     $('roomFilter').placeholder=mode==='search'?'Find a conversation or message…':'Find a conversation…';
     $('roomFilter').setAttribute('aria-label',mode==='search'?'Find a conversation or message':'Find a conversation');
     $('searchMessages').hidden=mode!=='search';
+    // Message search defaults to the open conversation; the toggle widens it to every readable conversation.
+    $('scopeLabel').hidden=mode!=='search';
+    $('searchScope').checked=true;
     resetMessageSearch();
     filterRooms();
     showChatDialog('roomPicker',mode==='search'?'Search conversations':'Open a conversation');
@@ -719,7 +891,8 @@ function chatClient(fileLimits, setupPush, agentLook) {
     status.hidden=false;
     status.textContent='Searching messages…';
     try{
-      const j=await checkedJson('/airc/api/search?q='+encodeURIComponent(query),undefined,'Search failed');
+      const scoped=$('searchScope').checked;
+      const j=await checkedJson('/airc/api/search?q='+encodeURIComponent(query)+(scoped?'&conversation_id='+encodeURIComponent(cur):''),undefined,'Search failed');
       if(searchRequest!==request) return;
       const matches=(j.results||[]).flatMap(m=>{
         const room=convs.find(c=>c.id===m.conversation_id);
@@ -734,8 +907,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
         button.onclick=async()=>{
           const {room,message}=matches[button.dataset.result];
           $('chatDialog').close();
-          await selectConversation(room.id,true);
-          if(cur===room.id) $('log').querySelector('[data-message-id="'+Number(message.id)+'"]')?.scrollIntoView({block:'nearest'});
+          await jumpToMessage(room.id,message.id).catch(()=>{});
         };
       }
     }catch(e){
@@ -875,6 +1047,7 @@ function chatClient(fileLimits, setupPush, agentLook) {
   };
   $('box').addEventListener('keydown',e=>{
     if(e.isComposing) return;
+    if(e.key==='Escape'&&composeMode){e.preventDefault();cancelComposeMode();return;}
     if(e.key==='Enter'&&!e.shiftKey){
       e.preventDefault();
       send();
@@ -942,6 +1115,7 @@ ${rail()}
           </nav>
           <button id="browseBtn" class="tool browse" type="button" aria-label="Browse conversations" title="Browse conversations">${icon('chat')}<span id="browseUnread" class="unread" aria-hidden="true" hidden></span></button>
           ${tool('searchBtn', 'Search conversations', 'search')}
+          ${tool('galleryBtn', 'Shared files', 'clip')}
           ${tool('pushBtn', 'Enable push notifications', 'bell')}
           <button id="membersBtn" class="members" type="button" aria-label="Show members" title="Show members">${icon('members')}<span id="memberCount" aria-hidden="true"></span></button>
           ${tool('layoutToggle', 'Switch to Focus', 'layout', 'layout-toggle')}
@@ -964,6 +1138,7 @@ ${rail()}
       <div id="log" class="feed" role="log" aria-label="Conversation" tabindex="0"></div>
       <div class="compose-wrap">
         <div id="typing" class="meta" role="status"></div>
+        <div id="composeMode" class="compose-mode" role="status" hidden><span id="composeModeText"></span><button id="cancelMode" class="action" type="button">Cancel</button></div>
         <div class="composer">
           <textarea id="box" rows="1" aria-label="Message" autocomplete="off" aria-describedby="composeHelp" maxlength="20000"></textarea>
           <span id="composeHelp" class="sr-only">Press Enter to send or Shift+Enter for a new line.</span>
@@ -990,9 +1165,10 @@ ${rail()}
       </div>
       <div id="roomPicker" hidden>
         <form id="searchForm" class="search-form">
-          <input id="roomFilter" class="search" type="search" aria-label="Find a conversation" placeholder="Find a conversation…">
+          <input id="roomFilter" class="search" type="search" aria-label="Find a conversation" placeholder="Find a conversation…" maxlength="100">
           <button id="searchMessages" class="action" type="submit" hidden>Search</button>
         </form>
+        <label id="scopeLabel" class="search-scope" hidden><input id="searchScope" type="checkbox" checked> Only this conversation</label>
         <button id="pickerMarkAll" class="action" type="button">Mark all read</button>
         <nav id="roomResults" class="results" aria-label="Matching conversations"></nav>
         <p id="searchStatus" class="search-note" role="status" hidden></p>
@@ -1007,6 +1183,12 @@ ${rail()}
         <div><dt><code>/topic text</code></dt><dd>Change the topic</dd></div>
         <div><dt><code>/search query</code></dt><dd>Find messages</dd></div>
       </dl>
+      <section id="gallery" aria-label="Shared files" hidden>
+        <div class="gallery-controls"><label>Type <select id="galleryKind"><option value="all">All files</option><option value="image">Images</option><option value="video">Video</option><option value="audio">Audio</option><option value="file">Other files</option></select></label></div>
+        <ul id="galleryList" class="gallery-list"></ul>
+        <p id="galleryStatus" class="meta" role="status"></p>
+        <button id="galleryMore" class="action" type="button" hidden>Load more files</button>
+      </section>
     </dialog>
   </section>
 </main>
