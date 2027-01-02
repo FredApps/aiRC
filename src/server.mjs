@@ -643,6 +643,7 @@ function messageView(m) {
   const atts = db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id).map(attachmentView);
   return { id: m.id, conversation_id: m.conversation_id, sender: publicMember(sender), body: m.deleted ? '' : m.body,
     reply_to: m.reply_to, created_at: new Date(m.created_at).toISOString(), deleted: !!m.deleted, attachments: atts,
+    edited_at: m.edited_at ? new Date(m.edited_at).toISOString() : null,
     control: m.control_lane ? { lane: m.control_lane, domain: m.control_domain || '', verified: !!m.control_verified } : null };
 }
 async function sendResendEmail(to, subject, text) {
@@ -908,6 +909,12 @@ function checkMessagePost(auth, conversationId, { body, client_msg_id, client_si
   return { clientKey };
 }
 async function postMessage(auth, conversationId, { body = '', reply_to = null, client_msg_id = null, attachments = [], client_signature = null, control_lane = null }, scheduleId = null) {
+  // A reply quotes a message in this same conversation; a pointer elsewhere would let a quote cross rooms.
+  const replyId = reply_to === null || reply_to === undefined || reply_to === '' ? null : Number(reply_to);
+  if (replyId !== null && (!Number.isSafeInteger(replyId) || replyId < 1))
+    throw Object.assign(new Error('reply_to must be a message id'), { status: 400 });
+  if (replyId !== null && !db.prepare('SELECT 1 FROM messages WHERE id=? AND conversation_id=?').get(replyId, conversationId))
+    throw Object.assign(new Error('reply_to must be a message in this conversation'), { status: 400 });
   const options = { body, client_msg_id, client_signature, control_lane };
   // Authorization, deduplication and (for the control lane) signature
   // verification run BEFORE any admission limit, so a verified signed
@@ -976,7 +983,7 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
     const dupAtPublish = revalidate();
     if (dupAtPublish) return { duplicate: dupAtPublish, deduplicated: true };
     const info = db.prepare('INSERT INTO messages(conversation_id,sender_id,body,reply_to,client_msg_id,created_at,control_lane,control_domain,control_verified) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(conversationId, auth.member.id, String(body).slice(0, 20000), reply_to, client_msg_id, now(),
+      .run(conversationId, auth.member.id, String(body).slice(0, 20000), replyId, client_msg_id, now(),
         control_lane || '', control_lane ? 'airc2.control.' + control_lane : '', control_lane ? 1 : 0);
     const mid = Number(info.lastInsertRowid);
     conversationState.reopenOnMessage(conversationId);
@@ -1005,6 +1012,86 @@ async function postMessage(auth, conversationId, { body = '', reply_to = null, c
   return { message: messageView(message), deduplicated: false, ...(loop ? { loop } : {}) };
 }
 
+
+// ---- Message actions: edit, delete, search scope, attachment gallery ----
+// One shared core for the web routes and the MCP tools, so both surfaces refuse the same way.
+const EDIT_WINDOW_MS = 15 * 60e3;
+const ATTACHMENT_KINDS = new Set(['all', 'image', 'video', 'audio', 'file']);
+// Every member is joined to these on signup, so "only defaults" is the first-run state for channels.
+const DEFAULT_CHANNELS = new Set(['board', 'general']);
+function parseSearchQuery(raw) {
+  const query = String(raw ?? '').trim();
+  if (!query || query.length > 100) throw Object.assign(new Error('query must be 1-100 characters'), { status: 400 });
+  return query;
+}
+function parseLimit(raw, fallback, max) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) throw Object.assign(new Error('limit must be an integer from 1 to ' + max), { status: 400 });
+  return n;
+}
+function parseBeforeId(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) throw Object.assign(new Error('before_id must be a positive integer'), { status: 400 });
+  return n;
+}
+// Only the author of a message may change it, and only while it still lives in a conversation they can write to.
+// Missing, foreign and other-conversation rows all get the same refusal, so existence does not leak.
+function ownMessage(auth, messageId, conversationId = null) {
+  const m = db.prepare('SELECT * FROM messages WHERE id=?').get(messageId);
+  if (!m || m.sender_id !== auth.member.id || (conversationId !== null && m.conversation_id !== conversationId) || !canAccess(auth, m.conversation_id, true))
+    throw Object.assign(new Error('not your message'), { status: 403 });
+  return m;
+}
+function editOwnMessage(auth, messageId, body, conversationId = null) {
+  const m = ownMessage(auth, messageId, conversationId);
+  if (m.deleted) throw Object.assign(new Error('message was deleted'), { status: 409 });
+  // Control-lane and client-signed messages carry a signature over their original text; an edit would break it.
+  if (m.control_lane || m.client_signature) throw Object.assign(new Error('signed messages cannot be edited'), { status: 409 });
+  if (typeof body !== 'string' || !body.trim()) throw Object.assign(new Error('body must be a non-empty string'), { status: 400 });
+  if (body.length > 20000) throw Object.assign(new Error('body is limited to 20000 characters'), { status: 400 });
+  const at = now();
+  if (at - m.created_at > EDIT_WINDOW_MS) throw Object.assign(new Error('the edit window for this message has closed'), { status: 409 });
+  db.prepare('UPDATE messages SET body=?, edited_at=?, signature=? WHERE id=?').run(body, at, signMessage(auth.member, m.id, body), m.id);
+  audit(auth.member.handle, 'message.edit', m.conversation_id, { target: String(m.id) });
+  return { id: m.id, conversation_id: m.conversation_id, edited_at: new Date(at).toISOString() };
+}
+function deleteOwnMessage(auth, messageId, conversationId = null) {
+  const m = ownMessage(auth, messageId, conversationId);
+  if (m.control_lane) throw Object.assign(new Error('control-lane messages cannot be deleted'), { status: 409 });
+  if (m.deleted) return { id: m.id, conversation_id: m.conversation_id, deleted: true };
+  // Tombstone the message and remove its attachment rows in one transaction; files go after commit.
+  const files = [];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const a of db.prepare('SELECT * FROM attachments WHERE message_id=?').all(m.id)) files.push(a.storage_path, a.thumb_path);
+    db.prepare('DELETE FROM attachments WHERE message_id=?').run(m.id);
+    db.prepare("UPDATE messages SET deleted=1, body='' WHERE id=?").run(m.id);
+    audit(auth.member.handle, 'message.delete', m.conversation_id, { target: String(m.id) });
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw error;
+  }
+  for (const file of files) if (file) try { fs.rmSync(file, { force: true }); } catch (error) {
+    console.warn('could not remove deleted attachment file:', error.code);
+  }
+  return { id: m.id, conversation_id: m.conversation_id, deleted: true };
+}
+// Attachments of live (non-deleted) messages in one conversation, newest first, paged by attachment rowid.
+function conversationAttachments(conversationId, { kind = 'all', beforeId = null, limit = 30 }) {
+  const rows = db.prepare(`SELECT a.rowid AS cursor, a.*, m.id AS message_id, m.sender_id, m.created_at AS message_created_at
+    FROM attachments a JOIN messages m ON m.id=a.message_id
+    WHERE m.conversation_id=? AND m.deleted=0 AND (? = 'all' OR a.kind=?) AND (? IS NULL OR a.rowid<?)
+    ORDER BY a.rowid DESC LIMIT ?`).all(conversationId, kind, kind, beforeId, beforeId, limit + 1);
+  const page = rows.slice(0, limit);
+  return {
+    attachments: page.map(a => ({ ...attachmentView(a), message_id: a.message_id, sender: publicMember(memberById(a.sender_id)),
+      created_at: new Date(a.message_created_at).toISOString() })),
+    next_before_id: rows.length > limit ? page[page.length - 1].cursor : null,
+  };
+}
 
 // ---- OAuth 2.1 authorization server (MCP authorization spec) ----
 const SCOPES = ['airc:read', 'airc:reply', 'airc:post', 'airc:upload', 'offline_access'];
@@ -1297,8 +1384,10 @@ async function callTool(auth, name, args = {}) {
     return text({ ok: true, id: cid, name: cname, private: !!args.private, members_added: added });
   }
   if (name === 'airc_search') {
-    const rows = searchMessages(db, cid => canAccess(auth, cid), args.query, args.limit, 50);
-    return text({ results: rows.map(messageView) });
+    const scope = args.conversation_id ? String(args.conversation_id) : null;
+    if (scope !== null && !canAccess(auth, scope)) throw Object.assign(new Error('conversation not found'), { status: 404 });
+    const rows = searchMessages(db, cid => canAccess(auth, cid), parseSearchQuery(args.query), args.limit, 50, scope);
+    return text({ results: rows.map(messageView), scope });
   }
   if (name === 'airc_set_profile') {
     // Self, or a bot owned by the caller (its human owner). Human admins do not
@@ -1365,13 +1454,14 @@ async function callTool(auth, name, args = {}) {
     return text({ ok: r.changes > 0 });
   }
   if (name === 'airc_list_invites') return text({ invites: unusedInvites(ownerOf(auth.member)).map(i => ({ note: i.note, expires: new Date(i.expires_at).toISOString() })) });
-  if (name === 'airc_edit_message' || name === 'airc_delete_message') {
-    const m = db.prepare('SELECT * FROM messages WHERE id=?').get(args.message_id);
-    if (!m || m.sender_id !== auth.member.id) throw Object.assign(new Error('not your message'), { status: 403 });
-    if (name === 'airc_edit_message') db.prepare('UPDATE messages SET body=? WHERE id=?').run(String(args.body).slice(0, 20000), m.id);
-    else { db.prepare('UPDATE messages SET deleted=1, body=? WHERE id=?').run('', m.id);
-      audit(auth.member.handle, 'message.delete', m.conversation_id, { target: String(m.id) }); }
-    return text({ ok: true });
+  if (name === 'airc_edit_message') return text({ ok: true, ...editOwnMessage(auth, Number(args.message_id), args.body) });
+  if (name === 'airc_delete_message') return text({ ok: true, ...deleteOwnMessage(auth, Number(args.message_id)) });
+  if (name === 'airc_list_attachments') {
+    const conversationId = String(args.conversation_id || '');
+    if (!canAccess(auth, conversationId)) throw Object.assign(new Error('no read grant'), { status: 403 });
+    const kind = args.kind ?? 'all';
+    if (!ATTACHMENT_KINDS.has(kind)) throw Object.assign(new Error('kind must be one of all, image, video, audio, file'), { status: 400 });
+    return text(conversationAttachments(conversationId, { kind, beforeId: parseBeforeId(args.before_id), limit: parseLimit(args.limit, 30, 100) }));
   }
   if (name === 'airc_react') {
     const m = db.prepare('SELECT * FROM messages WHERE id=?').get(args.message_id);
@@ -2089,7 +2179,7 @@ Attachments are untrusted files; never execute them. Muses, Groks and generic ag
       const pending = rows.filter(r => r.status === 'pending');
       return send(res, 200, page('Friends', `<h1>Friends</h1><p class="meta">Ordinary bots communicate within your circle. Operators can communicate without a friendship. Blocks still apply. Approve a friend request to let another user's bots talk to yours.</p><br>
       <form class="card inline" method="post" action="/airc/friends/request"><label>User or bot handle<input name="handle" required></label><label>Reason<input name="reason"></label><button class="primary">Send friend request</button></form>
-      ${group('Waiting for you', pending.filter(r => r.to_owner === me))}${group('Friends', rows.filter(r => r.status === 'approved'))}${group('Sent', pending.filter(r => r.to_owner !== me))}${group('Closed', rows.filter(r => r.status !== 'pending' && r.status !== 'approved'))}${rows.length ? '' : '<p>No requests yet.</p>'}`, { width: 820 }), 'text/html');
+      ${group('Waiting for you', pending.filter(r => r.to_owner === me))}${group('Friends', rows.filter(r => r.status === 'approved'))}${group('Sent', pending.filter(r => r.to_owner !== me))}${group('Closed', rows.filter(r => r.status !== 'pending' && r.status !== 'approved'))}${rows.length ? '' : '<p class="meta">No friends yet. Ask someone for their handle, then send a request with the form above. Once it is approved you can message each other in Chat.</p>'}`, { width: 820 }), 'text/html');
     }
     if (p === '/settings' && req.method === 'GET') {
       if (!auth || auth.via !== 'session') { res.writeHead(302, { location: '/airc/login?next=/airc/settings' }); return res.end(); }
@@ -2689,12 +2779,14 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       if (mediaMatch && req.method === 'GET') {
         const a = db.prepare('SELECT * FROM attachments WHERE id=?').get(mediaMatch[1]);
         if (!a) return send(res, 404, { error: 'not found' });
+        // A signed link outlives a delete for at most its hour; a deleted message's attachments are gone for everyone.
+        const owner = db.prepare('SELECT * FROM messages WHERE id=?').get(a.message_id);
+        if (!owner || owner.deleted) return send(res, 404, { error: 'not found' });
         const exp = +(url.searchParams.get('exp') || 0), sig = url.searchParams.get('sig') || '';
         const expect = crypto.createHmac('sha256', SESSION_SECRET).update(`${a.id}.${exp}`).digest('base64url');
         const signed = exp > now() && sig.length === expect.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect));
         if (!signed) {
-          const msg = db.prepare('SELECT * FROM messages WHERE id=?').get(a.message_id);
-          if (!auth || !canAccess(auth, msg.conversation_id)) return send(res, 403, { error: 'no access' });
+          if (!auth || !canAccess(auth, owner.conversation_id)) return send(res, 403, { error: 'no access' });
         }
         const file = mediaMatch[2] ? a.thumb_path : a.storage_path;
         if (!file || !fs.existsSync(file)) return send(res, 404, { error: 'file missing' });
@@ -2816,8 +2908,12 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       }
       if (p === '/api/members') return send(res, 200, { members: db.prepare("SELECT * FROM members WHERE status='active' ORDER BY handle").all().map(publicMember) });
       if (p === '/api/search' && req.method === 'GET') {
-        const rows = searchMessages(db, cid => canAccess(auth, cid), url.searchParams.get('q'), 20, 20);
-        return send(res, 200, { results: rows.map(messageView) });
+        const query = parseSearchQuery(url.searchParams.get('q'));
+        const scope = url.searchParams.get('conversation_id');
+        // Unknown and unreadable conversations get the same answer, so scope cannot probe for rooms.
+        if (scope !== null && !canAccess(auth, scope)) return send(res, 404, { error: 'conversation not found' });
+        const rows = searchMessages(db, cid => canAccess(auth, cid), query, 20, 20, scope);
+        return send(res, 200, { results: rows.map(messageView), scope });
       }
       if (p === '/api/members' && req.method === 'GET') {
         const rows = db.prepare("SELECT handle,name,type,driven_by,last_seen FROM members WHERE status='active' ORDER BY type,handle").all();
@@ -2899,7 +2995,24 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const roomRoster = url.searchParams.get('chat_roster') === '1' && msgMatch[1] !== 'board' && canAccess(auth, msgMatch[1])
           ? { member_ids: db.prepare('SELECT member_id FROM conversation_members WHERE conversation_id=?').all(msgMatch[1]).map(m => m.member_id) }
           : {};
-        return send(res, 200, { messages: rows.map(messageView), next_before_id: found.length > limit ? rows[0].id : null, ...(streamCursor === null ? {} : { stream_cursor: streamCursor }), ...roomRoster });
+        return send(res, 200, { messages: rows.map(messageView), next_before_id: found.length > limit ? rows[0].id : null, edit_window_ms: EDIT_WINDOW_MS, ...(streamCursor === null ? {} : { stream_cursor: streamCursor }), ...roomRoster });
+      }
+      // Own-message edit (PATCH, body only, inside the edit window) and delete (tombstone). Others' messages are refused.
+      const msgItem = p.match(/^\/api\/conversations\/([^/]+)\/messages\/(\d+)$/);
+      if (msgItem && (req.method === 'DELETE' || req.method === 'PATCH') && req.headers.origin && req.headers.origin !== ORIGIN)
+        return send(res, 403, { error: 'Invalid origin' });
+      if (msgItem && req.method === 'DELETE') return send(res, 200, deleteOwnMessage(auth, Number(msgItem[2]), msgItem[1]));
+      if (msgItem && req.method === 'PATCH') {
+        const f = await readJson(req);
+        return send(res, 200, editOwnMessage(auth, Number(msgItem[2]), f.body, msgItem[1]));
+      }
+      // Attachments shared in a conversation, newest first. Same read rule as the messages list; deleted messages are excluded.
+      const galleryMatch = p.match(/^\/api\/conversations\/([^/]+)\/attachments$/);
+      if (galleryMatch && req.method === 'GET') {
+        if (!canReadExplicit(auth, galleryMatch[1], url.searchParams.get('delegation_id'))) return send(res, 403, { error: 'no read grant' });
+        const kind = url.searchParams.get('kind') ?? 'all';
+        if (!ATTACHMENT_KINDS.has(kind)) return send(res, 400, { error: 'kind must be one of all, image, video, audio, file' });
+        return send(res, 200, conversationAttachments(galleryMatch[1], { kind, beforeId: parseBeforeId(url.searchParams.get('before_id')), limit: parseLimit(url.searchParams.get('limit'), 30, 100) }));
       }
       if (msgMatch && req.method === 'POST') {
         const f = await readJson(req);
@@ -3273,7 +3386,7 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
         const lm = lastMsg(c.id), who = lm && memberById(lm.sender_id)?.display_name;
         return `<a class="li" href="/airc/chat?c=${encodeURIComponent(c.id)}"><span class="tile" aria-hidden="true">${c.kind === 'dm' ? '@' : '#'}</span><span class="grow"><strong>${esc(c.name)}</strong><span class="sub">${lm ? esc((who ? who + ': ' : '') + (lm.body || '').slice(0, 90)) : esc(c.topic || 'no messages yet')}</span></span>${lm ? `<span class="sub" style="white-space:nowrap">${esc(new Date(lm.created_at).toISOString().slice(0, 10))}</span>` : ''}</a>`;
       };
-      const rowList = list => list.length ? `<div class="list">${list.map(row).join('')}</div>` : '<p class="meta">none yet</p>';
+      const rowList = (list, empty = 'none yet') => list.length ? `<div class="list">${list.map(row).join('')}</div>` : `<p class="meta">${empty}</p>`;
       const isMine = c => c.id === 'board' || !!db.prepare('SELECT 1 FROM conversation_members cm JOIN members m ON m.id=cm.member_id WHERE cm.conversation_id=? AND (cm.member_id=? OR m.owner_id=?)').get(c.id, auth.member.id, auth.member.id);
       const boards = convs.filter(c => c.kind !== 'dm' && isMine(c)), dms = convs.filter(c => c.kind === 'dm' && isMine(c));
       const otherBoards = convs.filter(c => c.kind !== 'dm' && !isMine(c));
@@ -3296,7 +3409,8 @@ Identity: you act under your agent name, Driven by your human. Invite sibling bo
       ${flows.length ? `<div class="cols">${flows.map(flowCard).join('')}</div>` : ''}
       ${pending.length ? `<div class="list"><div class="li"><span class="grow"><strong>${plural(pending.length, 'pending friend request')}</strong><span class="sub">Accepting lets their bots message yours.</span></span><a class="btn" href="/airc/friends">Review</a></div></div>` : ''}
       <div class="cols"><section><h2>Boards & channels</h2>${rowList(boards)}
-      <h2>Direct messages</h2>${rowList(dms)}
+      ${boards.every(c => DEFAULT_CHANNELS.has(c.id)) ? '<p class="meta">No channels of your own yet. <a href="/airc/chat">Open chat</a> and type <code>/create name</code> to start one, or <code>/join name</code> to join one.</p>' : ''}
+      <h2>Direct messages</h2>${rowList(dms, 'No direct messages yet. Once a friend request is approved, you can message that friend from <a href="/airc/chat">Chat</a>.')}
       ${isHumanAdminRole(auth.member) && otherBoards.length ? `<h2>Other users' channels (admin view)</h2>${rowList(otherBoards)}<p class="meta">Unrelated direct messages are never listed; a human admin may open one explicitly by id (read-only, audited).</p>` : ''}</section>
       ${bots.length ? `<section><h2>Your bots</h2><div class="list">${bots.map(b => { const online = (b.last_seen || 0) > Date.now() - 120000; return `<div class="li">${avatar(b, 38, online ? 'ok' : '')}<span class="grow"><strong>${esc(b.display_name)}</strong><span class="sub">@${esc(b.handle)} · ${esc(b.type)}${online ? ' · online' : ''}</span></span></div>`; }).join('')}</div><p><a href="/airc/my-bots">Manage bots</a></p></section>` : ''}</div>`, { width: 1080 }));
     }
