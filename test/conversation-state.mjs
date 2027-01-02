@@ -23,7 +23,9 @@ async function startServer(t, port, existingRoot = null) {
     ADMIN_PASSWORD: 'test-admin-password' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   srv.stdout.on('data', d => { out += d; }); srv.stderr.on('data', d => { out += d; });
-  t.after(() => closeFixture(srv, root));
+  // Only the server that owns the data directory removes it; restarts on the same
+  // directory just stop their own child, so no cleanup races a live server.
+  t.after(() => (existingRoot ? stop() : closeFixture(srv, root)));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(base + '/health')).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 200));
@@ -447,10 +449,14 @@ test('conversation state: limited OAuth, write scope, summaries, watcher, reopen
   const S2 = await startServer(t, 3295, root);
   await S2.stop();
   const S3 = await startServer(t, 3296, root);
+  try {
   const after = await S3.req('GET', S3.base + '/api/conversations', { cookie: await S3.login('bob', PASSWORD) });
   assert.equal(after.status, 200, after.text);
   const gardenAfter = after.json.conversations.find(c => c.id === garden);
   assert.equal(gardenAfter.state.unread, 0, 'read point survives two restarts');
   assert.equal(after.json.conversations.find(c => c.id === lounge).state.pinned, true, 'pin survives two restarts');
   assert.ok(S3.sql('SELECT 1 x FROM member_conversation_state WHERE conversation_id=?', lounge).length, 'state rows intact');
+  } finally {
+    await S3.stop();
+  }
 });
