@@ -228,8 +228,13 @@ test('shared server reads loaded threads without turns and skips threads unloade
     // that can reset unread frames. Only that ECONNRESET in that phase is expected: any
     // reset during the active phase, or any other socket error, fails the test as an
     // uncaught exception.
+    // A reset is a teardown reset only in the silent phase, or once the bridge has closed its
+    // side (FIN seen as 'end', or 'close'). A reset on a live socket in the active phase fails.
+    let peerClosed = false;
+    socket.on('end', () => { peerClosed = true; });
+    socket.on('close', () => { peerClosed = true; });
     socket.on('error', error => {
-      assert.ok(silent, 'unexpected socket error before the silent timeout phase: ' + error.code);
+      assert.ok(silent || peerClosed, 'unexpected socket error before the silent timeout phase: ' + error.code);
       assert.equal(error.code, 'ECONNRESET');
     });
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] +
