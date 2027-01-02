@@ -66,6 +66,9 @@ test('the shell follows who is viewing and where', async t => {
   const member = await get('/overview', 'm');
   assert.equal(member.status, 200);
   assert.match(rail(member.html), /href="\/airc\/settings"/);
+  assert.match(rail(member.html), /href="\/airc\/friends"/);
+  assert.match(rail(member.html), /href="\/airc\/connections"/);
+  assert.doesNotMatch(themeCss, /\.rail \.wide\{display:none\}/, 'phone navigation keeps every section reachable');
   assert.doesNotMatch(rail(member.html), /href="\/airc\/admin"/);
   assert.match(rail((await get('/overview', 'a')).html), /href="\/airc\/admin"/);
 

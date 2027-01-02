@@ -18,14 +18,52 @@ export function publicAddress(address) {
   return isIP(address) === 6 && globalV6.check(address, 'ipv6') && !excluded.check(address, 'ipv6');
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 export function validRedirects(list) {
   return Array.isArray(list) && list.length > 0 && list.every(value => {
     if (typeof value !== 'string' || /[\s\\#]/.test(value) || !URL.canParse(value)) return false;
     const url = new URL(value);
     if (url.username || url.password) return false;
     return url.protocol === 'https:' || (url.protocol === 'http:' &&
-      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname));
+      LOOPBACK_HOSTS.has(url.hostname));
   });
+}
+
+// RFC 8252 section 7.3: a native client registers a loopback redirect URI
+// without a port and listens on an ephemeral port, so the authorization
+// server must accept any port for that redirect. Only the port is relaxed,
+// and only for HTTP loopback: the raw scheme, host, path and query must be
+// byte-identical, so URL-parser canonicalisation (alternate IPv4 spellings,
+// host case, dot segments, an empty '?' versus no query) never widens the
+// match. HTTPS and non-loopback redirects stay fully exact.
+const RAW_REDIRECT = /^(https?):\/\/(\[[^\]]+\]|[^/?#@:]+)(?::([0-9]+))?([^?#]*)(\?[^#]*)?$/;
+function rawRedirectParts(value) {
+  const match = RAW_REDIRECT.exec(value);
+  if (!match) return null;
+  const [, scheme, host, , path, query] = match;
+  // Ambiguous path spellings never take the port exception, even when both
+  // sides spell them the same way.
+  if (path.split('/').some(segment => /^(\.|%2e){1,2}$/i.test(segment))) return null;
+  return { scheme, host, path, query: query ?? '' };
+}
+export function redirectUriMatches(registered, requested) {
+  if (typeof registered !== 'string' || typeof requested !== 'string') return false;
+  if (registered === requested) return validRedirects([registered]);
+  if (!validRedirects([registered, requested])) return false;
+  const want = rawRedirectParts(registered);
+  const got = rawRedirectParts(requested);
+  return !!want && !!got &&
+    want.scheme === 'http' && got.scheme === 'http' &&
+    LOOPBACK_HOSTS.has(want.host) &&
+    want.host === got.host &&
+    want.path === got.path &&
+    want.query === got.query;
+}
+
+export function redirectUriAllowed(registeredList, requested) {
+  return Array.isArray(registeredList) &&
+    registeredList.some(registered => redirectUriMatches(registered, requested));
 }
 
 export async function assertPublicHttps(value, lookup = dns.lookup) {

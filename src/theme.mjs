@@ -125,7 +125,7 @@ header.top a:not(.btn){display:inline-flex;align-items:center;min-height:44px;pa
 @media(max-width:820px){
 .shell{flex-direction:column;align-items:stretch}
 .rail{position:fixed;top:auto;left:0;right:0;bottom:0;flex-direction:row;justify-content:space-around;gap:4px;width:auto;height:var(--bar);margin:0;padding:6px 8px calc(6px + env(safe-area-inset-bottom));border-width:1px 0 0;border-radius:0}
-.rail .logo,.rail .push,.rail .wide{display:none}
+.rail .logo,.rail .push{display:none}
 .rail a{flex:1 1 0;width:auto;height:52px;min-width:0;font-size:12px}
 .rail .lbl,.rail .you-ic{display:block}
 .rail .av{display:none}
